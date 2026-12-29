@@ -1393,3 +1393,34 @@ async fn app_tools_session_accepts_only_the_replies_it_asked_for() {
         assert_eq!(context["data"], json!({"used_tokens":41, "window_tokens":1000}));
     }
 }
+
+/// A context reply passes the guard's mode and replay checks before it is taken.
+#[tokio::test]
+async fn app_tools_session_checks_a_context_reply_before_it_takes_it() {
+    let asked = || json!({"expect":{"type":"control_request", "request":{"subtype":"get_context_usage"}},
+        "capture":{"context":"/request_id"}, "defer":[poll()]});
+    for (other_mode, status) in [(false, "closed"), (true, "failed")] {
+        let fake = playing(|fake| {
+            let id = json!({"$var":"context"});
+            let mut first = context_reply(&id);
+            if other_mode {
+                first["send"]["response"]["response"]["permissionMode"] = json!("bypassPermissions");
+            } else {
+                // A replay must neither report nor take the open request.
+                first["send"]["isReplay"] = json!(true);
+                first["send"]["response"]["response"]["totalTokens"] = json!(99);
+            }
+            vec![prompt("first"), init(fake, &[]), session_result(), asked(), first, context_reply(&id)]
+        });
+        let mut steps = vec![("awaiting_attestation", send("first"))];
+        if !other_mode {
+            steps.push(("\"context\"", json!({"type":"close"})));
+        }
+        let (finished, events) = chat_with(&fake, json!({"context_events":true}), &steps).await;
+        assert_eq!(finished["session"]["status"], status, "{finished} {events:?}");
+        let read: Vec<&Value> = events.iter().filter(|event| event["kind"] == "context")
+            .map(|event| &event["data"]["used_tokens"]).collect();
+        let expected: &[u64] = if other_mode { &[] } else { &[41] };
+        assert_eq!(json!(read), json!(expected), "{events:?}");
+    }
+}

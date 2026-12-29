@@ -126,6 +126,10 @@ impl Connection<'_> {
         let Some(mut checked) = Checked::of(frame, native, &self.result_ids, relayed) else {
             return Ok(None);
         };
+        // Without the consent a compaction record is any other record.
+        if checked.kind == Kind::Compaction && !self.settings.context_events {
+            checked.kind = Kind::Other;
+        }
         if checked["type"] == "control_request" {
             let id = codec::id(&checked["request_id"])?.to_owned();
             checked.delivered = self.replace(&id).await?;

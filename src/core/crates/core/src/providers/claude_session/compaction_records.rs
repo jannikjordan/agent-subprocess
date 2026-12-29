@@ -71,7 +71,7 @@ impl Connection<'_> {
         let attribution::Lane::Cli(cli) = &mut self.turns.lane else {
             return Ok(());
         };
-        let data = read(&mut cli.compaction, frame, Some(Trigger::Automatic), false);
+        let data = read(&mut cli.compaction, frame, Some(Trigger::Automatic), cli.interrupted);
         let id = cli.turn;
         self.report_compaction(id, data).await
     }

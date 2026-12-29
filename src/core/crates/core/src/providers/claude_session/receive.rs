@@ -21,6 +21,11 @@ impl<'a> Connection<'a> {
         let Some(frame) = self.admit(frame, closing).await? else {
             return self.finish_turn().await;
         };
+        // Its mode and session are checked as it arrives, before anything holds,
+        // places or consumes the record.
+        if frame["type"] == "system" && frame["subtype"] == "status" && !self.failed && !closing {
+            self.observe_status(&frame)?;
+        }
         // In the order of arrival: a held frame is acted on later.
         Box::pin(self.observe_answers(&frame)).await?;
         if self.settings.configured.is_some() {
@@ -84,9 +89,6 @@ impl<'a> Connection<'a> {
                 self.turns.init();
                 self.observe_init(&frame, deadline)?;
                 self.publish_inventory(&frame).await?;
-            }
-            Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
-                self.observe_status(&frame)?;
             }
             Some("control_response") if self.unassigned_settled(&frame).await? => {}
             Some("control_response") if self.context_reply(&frame).await? => {}

@@ -7,7 +7,7 @@ from unittest.mock import patch
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
 from _scenarios import observations
-from agent_subprocess import CompactionUpdate, ContextUpdate, SessionFinished, TurnFinished
+from agent_subprocess import CompactionUpdate, ContextUpdate, SessionFinished, TurnFinished, TurnStarted
 from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, claude_control, claude_input, claude_interrupt, claude_response,
@@ -63,9 +63,9 @@ def codex_usage(used, turn=CODEX_TURN, thread=CODEX_ID, window=95000):
                               tokenUsage={"total": total, "last": last, "modelContextWindow": window})
 
 
-def codex_item(phase, turn=CODEX_TURN, thread=CODEX_ID):
+def codex_item(phase, turn=CODEX_TURN, thread=CODEX_ID, item=None):
     return codex_notification(f"item/{phase}", threadId=thread, turnId=turn,
-                              item={"type": "contextCompaction", "id": f"compact-{turn}"})
+                              item={"type": "contextCompaction", "id": item or f"compact-{turn}"})
 
 
 def codex_failed(message, turn=CODEX_TURN):
@@ -90,6 +90,9 @@ def shown(events):
 
 
 class ContextCase(sessions.NativeSessionCase):
+    async def rest(self, events):
+        return [event async for event in events]
+
     async def read(self, events, ends=1, contexts=0):
         """Read until that many turns ended and readings arrived."""
         seen = []
@@ -237,6 +240,59 @@ class ClaudeContextTest(ContextCase):
         self.assertNotEqual(own[0].turn_id, own[1].turn_id)
 
     @needs_debug_core
+    async def test_a_status_record_of_another_mode_fails_the_chat_before_it_is_placed(self):
+        # The record starts a turn of Claude's own, which takes it.
+        other = record("status", 1, status="compacting", permissionMode="bypassPermissions")
+        script = self.script(answered(1), native("claude.system_init"), other, {"touch": "sent"})
+        async with self.client("claude", script) as client:
+            async with await self.open(client, "claude") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.written("sent")
+                seen = await asyncio.wait_for(self.rest(events), 10)
+        self.assertEqual((seen[-1].result.status, seen[-1].result.error.code),
+                         ("failed", "unsupported_setting"))
+
+    @needs_debug_core
+    async def test_without_the_consent_a_record_starts_no_turn_of_claudes_own(self):
+        script = self.script(answered(1), native("claude.system_init"), compacting(), {"touch": "sent"})
+        with patch.object(_handshake, "CHAT_CONTEXT_FEATURE", "absent"):
+            async with self.client("claude", script) as client:
+                async with await self.open(client, "claude") as session:
+                    events = session.events()
+                    await self.accepted(session.send("First"))
+                    await self.written("sent")
+                    await asyncio.sleep(0.5)
+                    await self.accepted(session.close())
+                    seen = [event async for event in events]
+        self.assertEqual(sum(isinstance(event, TurnStarted) for event in seen), 1, seen)
+
+    @needs_debug_core
+    async def test_an_interrupted_turn_of_claudes_own_ends_its_compaction_as_interrupted(self):
+        script = self.script(
+            answered(1), native("claude.system_init"), compacting(), *claude_interrupt(1),
+            verdict("failed", compact_error="aborted"), native("claude.result_interrupted"),
+        )
+
+        async def stop(session, events, seen):
+            async for event in events:
+                seen.append(event)
+                if isinstance(event, CompactionUpdate):
+                    break
+            await self.accepted(session.interrupt())
+
+        async with self.client("claude", script) as client:
+            async with await self.open(client, "claude") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                seen = await self.read(events)
+                await stop(session, events, seen)
+                seen += await self.read(events)
+                await self.accepted(session.close())
+        self.assertEqual(shown(seen), [("turn", "completed"), ("started", "automatic"),
+                                       ("interrupted", None), ("turn", "interrupted")])
+
+    @needs_debug_core
     async def test_an_error_reply_ends_the_asking(self):
         script = self.script(
             answered(1), asked(1),
@@ -327,6 +383,18 @@ class CodexContextTest(ContextCase):
         seen = await self.chat("codex", script, [("First", 1, 0)], stop)
         self.assertEqual(shown(seen), [
             ("started", "automatic"), ("interrupted", "automatic"), ("turn", "interrupted")])
+
+    @needs_debug_core
+    async def test_the_end_of_another_item_ends_nothing(self):
+        script = self.script(
+            *codex_turn(7, "First"), codex_item("started", item="one"), codex_item("completed", item="one"),
+            codex_item("started", item="two"), codex_item("completed", item="one"),
+            codex_item("started", item="one"), codex_completed(),
+        )
+        seen = await self.chat("codex", script, [("First", 1, 0)])
+        self.assertEqual(shown(seen), [
+            ("started", "automatic"), ("completed", "automatic"), ("started", "automatic"),
+            ("failed", "automatic"), ("turn", "completed")])
 
     @needs_debug_core
     async def test_a_resume_reports_the_replayed_reading(self):

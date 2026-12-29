@@ -33,6 +33,7 @@ impl ContextUsage {
     fn request(&mut self) -> Value {
         self.asked += 1;
         self.open = Some((self.asked, control_deadline(hook_label!("claude-context"))));
+        self.again = false;
         codec::control(&format!("{PREFIX}{}", self.asked), "get_context_usage")
     }
 
@@ -41,21 +42,41 @@ impl ContextUsage {
         if std::mem::take(&mut self.reset) || self.refused || self.closing {
             return None;
         }
-        if self.open.is_some_and(|(_, by)| Instant::now() < by) {
+        self.retire();
+        if self.open.is_some() {
             self.again = true;
             return None;
         }
         Some(self.request())
     }
 
+    /// The number of the request a reply answers; None for any other frame.
+    fn number(&self, frame: &Value) -> Option<u64> {
+        if frame["type"] != "control_response" {
+            return None;
+        }
+        let id = frame["response"]["request_id"].as_str()?.strip_prefix(PREFIX)?;
+        id.parse::<u64>().ok().filter(|number| {
+            (1..=self.asked).contains(number) && number.to_string() == id
+        })
+    }
+
+    /// Whether the frame answers one of these requests.
+    pub(super) fn expects(&self, frame: &Value) -> bool {
+        self.number(frame).is_some()
+    }
+
+    /// Give up the open request once its time is over.
+    fn retire(&mut self) {
+        self.open.take_if(|(_, by)| Instant::now() >= *by);
+    }
+
     /// None for a reply to anything else.
     fn reply(&mut self, frame: &Value) -> Option<Answered> {
+        let number = self.number(frame)?;
         let response = &frame["response"];
-        let id = response["request_id"].as_str()?.strip_prefix(PREFIX)?;
-        let number = id.parse::<u64>().ok().filter(|number| {
-            (1..=self.asked).contains(number) && number.to_string() == id
-        })?;
         let mut answered = Answered::default();
+        self.retire();
         // A reply that was given up, or of the session before a reset.
         if self.open.is_none_or(|(open, _)| open != number) {
             return Some(answered);
@@ -102,9 +123,6 @@ impl Connection<'_> {
 
     /// True when the frame answers one of these requests.
     pub(super) async fn context_reply(&mut self, frame: &Value) -> Result<bool> {
-        if frame["type"] != "control_response" {
-            return Ok(false);
-        }
         let Some(answered) = self.context.reply(frame) else {
             return Ok(false);
         };
@@ -170,6 +188,31 @@ mod tests {
         assert!(usage.reply(&answer(id(&first), "success", 1)).expect("ours").event.is_none());
         assert!(usage.turn_ended().is_none());
         assert!(usage.turn_ended().is_some());
+    }
+
+    fn expire(usage: &mut ContextUsage) {
+        usage.open = usage.open.map(|(number, _)| (number, Instant::now()));
+    }
+
+    #[test]
+    fn a_late_reply_of_an_expired_request_reports_and_refuses_nothing() {
+        for subtype in ["success", "error"] {
+            let mut usage = ContextUsage::default();
+            let first = usage.turn_ended().expect("asked");
+            expire(&mut usage);
+            assert!(usage.reply(&answer(id(&first), subtype, 1)).expect("ours").event.is_none());
+            assert!(usage.turn_ended().is_some(), "{subtype}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_covers_the_turn_that_asked_for_one_more() {
+        let mut usage = ContextUsage::default();
+        usage.turn_ended();
+        assert!(usage.turn_ended().is_none());
+        expire(&mut usage);
+        let second = usage.turn_ended().expect("replaced");
+        assert!(usage.reply(&answer(id(&second), "success", 1)).expect("ours").request.is_none());
     }
 
     #[test]

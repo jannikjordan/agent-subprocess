@@ -270,8 +270,18 @@ impl Connection<'_> {
         &mut self,
         frame: &Value,
     ) -> Result<bool> {
-        // The guard knows only its own requests. This one is the connection's.
-        if self.context_reply(frame).await? {
+        // The guard knows only its own requests. This one is the connection's,
+        // and passes the guard's mode and replay checks before it is taken.
+        if self.context.expects(frame) {
+            // A failed session reports no reading any more.
+            if !self.failed {
+                super::check_mode(frame)?;
+                super::check_mode(&frame["response"]["response"])?;
+                // A replay changes nothing: the request stays out.
+                if frame["isReplay"] != true {
+                    self.context_reply(frame).await?;
+                }
+            }
             return Ok(false);
         }
         if self.failed {
@@ -288,7 +298,9 @@ impl Connection<'_> {
         }
         let step = self.check_app_frame(frame).await?;
         // A compaction only informs, so the guard counts it as a notice.
-        let compaction = matches!(step, Step::Notice) && compaction_records::is_record(frame);
+        let compaction = self.settings.context_events
+            && matches!(step, Step::Notice)
+            && compaction_records::is_record(frame);
         Ok(compaction || matches!(step, Step::Opened(_) | Step::Record))
     }
 

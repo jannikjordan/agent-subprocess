@@ -5,6 +5,7 @@ use super::attribution::{Cli, Lane};
 use super::checked::{Checked, Kind};
 use super::provider_turns::is_reply;
 use super::*;
+use crate::providers::compaction;
 
 impl Connection<'_> {
     pub(super) async fn open_cli(&mut self, closing: bool) -> Result<()> {
@@ -115,7 +116,11 @@ impl Connection<'_> {
         let Lane::Cli(mut cli) = std::mem::take(&mut self.turns.lane) else {
             return Ok(());
         };
-        let settled = cli.compaction.settle(outcome == "interrupted");
+        let interrupted = cli.interrupted || outcome == "interrupted";
+        let settled = cli.compaction.settle(interrupted).or_else(|| {
+            // Without a verdict the app's own stop says how it ended.
+            cli.interrupted.then(|| cli.compaction.end(compaction::End::Interrupted, None))?
+        });
         self.report_compaction(cli.turn, settled).await?;
         let run = result.and_then(|result| result["origin"]["runId"].as_str());
         let ran = run.and_then(|run| self.events.ledger(|ledger| ledger.execution_by_run(run)));
