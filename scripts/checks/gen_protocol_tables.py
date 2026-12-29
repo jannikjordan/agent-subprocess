@@ -47,6 +47,7 @@ TARGETS = {
 ENUMS = (
     ("AUTH_ACTIONS", "auth", "/$defs/action"), ("CHECK_RAISE_AS", "checked", "/properties/refusal/properties/raise_as"),
     *host_tables.AUTH_ENUMS,
+    ("INVENTORY_OPERATIONS", "list-providers", "/properties/operation"),
     ("TRUST_STORED", "workspace-trust", "/$defs/state/properties/stored"),
     ("TRUST_EFFECTIVE", "workspace-trust", "/$defs/state/properties/effective"),
     ("TRUST_DISPOSITIONS", "workspace-trust", "/$defs/report/properties/disposition"),
@@ -56,7 +57,6 @@ ENUMS = (
     ("TRUST_OUTCOMES", "workspace-trust", "/$defs/result/properties/outcome"),
     ("TRUST_MUTATIONS", "workspace-trust", "/$defs/result/properties/mutation_state"),
     ("TRUST_HELPERS", "workspace-trust", "/$defs/result/properties/helper_state"),
-    ("NATIVE_TOOL_ERROR_CODES", "common", "/$defs/run_error/then/properties/code"),
     ("NATIVE_TOOL_NAMES", "common", "/$defs/native_tools/items"),
     ("PROVIDERS", "common", "/$defs/provider"),
     ("AUTH_SOURCES", "common", "/$defs/auth_source"),
@@ -148,10 +148,9 @@ def tables() -> dict:
     """Every table, from the schema files."""
     result = {name: values(pointer(load(schema), path)) for name, schema, path in ENUMS}
     result["RUN_ONLY_ERROR_CODES"].extend(result["CONFIGURED_RUN_ONLY_ERROR_CODES"])
-    result["DROPPABLE"] = [
-        (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
-    ]
     session_event = load("session-event")
+    result["DROPPABLE"] = [(rule["kind"], rule.get("status")) for rule in session_event["x-droppable"]]
+    result["PROTECTED_KINDS"] = session_event["x-protected"]
     approval_rules = session_event["$defs"]["approval"]["allOf"]
     result["APPROVAL_DECISIONS"] = {
         rule["if"]["properties"]["kind"]["const"]: values(decisions["items"])
@@ -188,7 +187,7 @@ def tables() -> dict:
         entry["properties"]["provider"]["const"] for entry in inventory["prefixItems"]
     )
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
-    for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits"):
+    for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits", "buffered_events", "buffered_usage_events", "watchdog_seconds", "session_handshake_seconds"):
         result[name.upper()] = runner[name]
     result["CHECK_RUN_SETTINGS"], result["CHECK_CHAT_SETTINGS"], result["REQUIRED_FEATURES"], result["RUN_MODE"] = *(tuple(load("check")["$defs"][name]["properties"]) for name in ("selection", "chat_selection")), tuple(name for name in json.loads(CORE_FEATURES.read_text(encoding="utf-8"))["release"] if name != "interactive_event_credit"), run_mode()  # one exception: B5 removes the path without event credit and its tests
     return result

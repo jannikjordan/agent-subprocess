@@ -59,7 +59,8 @@ Check wire compatibility and gate opt-in fields on the core feature list.
   - The core lists the request features it implements on the wire in `hello.features`.
   - The SDK sends an opt-in request field only if `hello.features` lists its feature. The core sends opt-in values only when the request carried its field.
 
-- An SDK treats an unsolicited opt-in value as a frame error.
+- That is the core's guarantee, held by its conformance tests. SDKs pass frames on
+  and check their shape, run and order.
 - The core always sends `hello.features`.
 - Inventory `features` needs no request opt-in.
 - The core omits inventory `features` when the entry has no verified features.

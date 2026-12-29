@@ -172,6 +172,7 @@
     },
     "on_unavailable": {"enum": ["refuse", "allow"], "default": "refuse"},
     "images": {
+      "x-decoded-bytes": 1048576, "x-aggregate-encoded-bytes": 1572864,
       "description": "Ordered image_input opt-in. Canonical padded base64, at most 1 MiB decoded per image. The runtime checks the 1.5 MiB aggregate encoded limit.",
       "type": "array", "minItems": 1, "maxItems": 4,
       "items": {

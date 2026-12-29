@@ -4,15 +4,11 @@ from collections import deque
 from typing import Any
 
 from ._models import Provider
-from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, SESSION_QUEUE_FRAMES,
+from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, PROTECTED_KINDS, SESSION_QUEUE_FRAMES,
                                EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES, RECEIPT_FRAMES, RECEIPT_BYTES)
 from ._codec.errors import WireError, _bad_frame
 
 _Event = dict[str, Any]
-# "session" carries the chat's native identity, which a reset changes. The ends
-# of sub-agents have places in the core; once a close is acknowledged they can be
-# discarded and counted, as the end of a turn can.
-_PROTECTED = {"command_result", "turn_finished", "session", "agent_update", "agents_finished"}
 # A stream that can be truncated by itself: a turn, or one execution of a sub-agent in it.
 _Stream = tuple[str | None, str | None, int | None]
 
@@ -121,7 +117,7 @@ class SessionQueue:
             self._append(event, wire_bytes)
             return True
         # An identity report is never discarded: it arrives, or the delivery fails.
-        if kind != "session" and (self._close_ack or (closing and kind not in _PROTECTED)):
+        if kind != "session" and (self._close_ack or (closing and kind not in PROTECTED_KINDS)):
             self._sdk_discarded += 1
             if _ends(event):
                 self._truncated.discard(_stream(event))
@@ -144,13 +140,13 @@ class SessionQueue:
         while full():
             for index in range(len(self._reserve) - 1, -1, -1):
                 queued, size = self._reserve[index]
-                if queued["kind"] not in _PROTECTED:
+                if queued["kind"] not in PROTECTED_KINDS:
                     del self._reserve[index]
                     self._reserve_bytes -= size
                     break
             else:
                 for index in range(len(self._ready) - 1, -1, -1):
-                    if self._ready[index]["kind"] not in _PROTECTED:
+                    if self._ready[index]["kind"] not in PROTECTED_KINDS:
                         del self._ready[index]
                         self._reserve_bytes -= self._refill(self._ready, self._reserve)
                         break
@@ -301,16 +297,16 @@ class CreditedSessionQueue(SessionQueue):
         while not self._fits(wire_bytes):
             victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
             if victim is None:
-                if self._closing and kind in _PROTECTED:
+                if self._closing and kind in PROTECTED_KINDS:
                     discard = next((index for index in range(len(self._fifo) - 1, -1, -1)
-                                    if self._fifo[index][0]["kind"] not in _PROTECTED), None)
+                                    if self._fifo[index][0]["kind"] not in PROTECTED_KINDS), None)
                     if discard is not None:
                         _, size = self._fifo[discard]
                         del self._fifo[discard]
                         self._used -= size
                         self._sdk_discarded += 1
                         continue
-                if kind != "session" and (self._close_ack or (self._closing and kind not in _PROTECTED)):
+                if kind != "session" and (self._close_ack or (self._closing and kind not in PROTECTED_KINDS)):
                     self._sdk_discarded += 1
                     if _ends(event):
                         self._truncated.discard(_stream(event))

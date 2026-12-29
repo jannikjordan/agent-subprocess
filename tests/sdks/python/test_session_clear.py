@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _scenarios import install_fake
 from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
 from test_native_sessions import (
     CLAUDE_ID, claude_approval, claude_response, claude_scenario, expected, native,
@@ -66,6 +67,17 @@ class ClearCase(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             async with await self.open(client, "claude", **values) as session:
                 yield client, session
+
+    @asynccontextmanager
+    async def holding(self, client):
+        """Another writer of `NEW_ID`, which has its claim and lives until the block ends."""
+        script = self.script(first=None)
+        script["session"]["eof_timeout_ms"] = int(sessions.BOUND * 1000)
+        install_fake(self.root, "claude", script)
+        async with await self.open(client, "claude", resume_session_id=NEW_ID) as holder:
+            await self.until(holder.events(), SessionState)  # reported only after the claim
+            yield
+            await self.accepted(holder.close())
 
     async def turn(self, session, events, text, answer=None):
         """Send `text` and read to the end of its turn: the states, texts, cards and the end."""
@@ -170,15 +182,16 @@ class ClearTest(ClearCase):
     @needs_debug_core
     async def test_a_new_id_that_another_writer_holds_ends_the_chat(self):
         script = self.script(*clear())
-        async with self.opened(script) as (client, session):
-            async with await self.open(client, "claude", resume_session_id=NEW_ID) as holder:
-                events = session.events()
-                await self.turn(session, events, "First")
-                await self.accepted(session.send("/clear"))
-                result = (await self.until(events, SessionFinished)).result
-                self.assertEqual((result.status, result.error.code, result.native_session_id),
-                                 ("failed", "session_busy", None))
-                await self.accepted(holder.close())
+        async with self.client("claude", script) as client:
+            async with self.holding(client):
+                install_fake(self.root, "claude", script)
+                async with await self.open(client, "claude") as session:
+                    events = session.events()
+                    await self.turn(session, events, "First")
+                    await self.accepted(session.send("/clear"))
+                    result = (await self.until(events, SessionFinished)).result
+                    self.assertEqual((result.status, result.error.code, result.native_session_id),
+                                     ("failed", "session_busy", None))
 
     @needs_debug_core
     async def test_a_reset_after_too_many_calls_ends_the_chat_without_the_old_id(self):
@@ -295,9 +308,7 @@ class ClearTest(ClearCase):
                 self.assertTrue(await wait_for_path(gate / "exited", sessions.BOUND))
                 await self.written("sent")
                 await asyncio.sleep(0.5)
-                holder = await self.open(client, "claude", resume_session_id=NEW_ID)
-                async with holder:
-                    await self.until(holder.events(), SessionState)
+                async with self.holding(client):
                     (gate / "resume").touch()
                     seen = []
                     async for event in events:
@@ -305,7 +316,6 @@ class ClearTest(ClearCase):
                         if isinstance(event, SessionFinished):
                             break
                     self.assertEqual((self.texts(seen), seen[-1].result.error.code), ([], "session_busy"))
-                    await self.accepted(holder.close())
 
     @needs_debug_core
     async def test_an_open_tool_call_of_the_old_session_ends_at_the_reset(self):

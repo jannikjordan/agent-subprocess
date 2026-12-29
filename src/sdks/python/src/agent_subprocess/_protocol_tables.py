@@ -8,6 +8,7 @@ CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
 AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
 AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
     "terminal_sign_in"})
+INVENTORY_OPERATIONS = frozenset({"auth", "interactive", "run"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})
 TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
 TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
@@ -24,8 +25,6 @@ TRUST_REASONS = frozenset({"workspace_trust_cancelled", "workspace_trust_config"
 TRUST_OUTCOMES = frozenset({"error", "success"})
 TRUST_MUTATIONS = frozenset({"not_started", "unknown", "verified_changed", "verified_unchanged"})
 TRUST_HELPERS = frozenset({"stopped", "unconfirmed"})
-NATIVE_TOOL_ERROR_CODES = frozenset({"image_generation_failed", "invalid_request",
-    "permission_denied", "quota_exceeded", "unsupported_setting"})
 NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex_memories",
     "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})
@@ -80,6 +79,8 @@ SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
 AGENT_STATES = frozenset({"completed", "failed", "running", "stopped"})
+PROTECTED_KINDS = frozenset({"agent_update", "agents_finished", "command_result", "session",
+    "turn_finished"})
 APPROVAL_DECISIONS = {
     "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
     "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
@@ -121,6 +122,10 @@ EVENT_WINDOW_BYTES = 34603008
 RECEIPT_BYTES = 2048
 RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
+BUFFERED_EVENTS = 128
+BUFFERED_USAGE_EVENTS = 128
+WATCHDOG_SECONDS = 30
+SESSION_HANDSHAKE_SECONDS = 120
 CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
 CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt", "model_literal", "sub_agents",)
 REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status",)
@@ -133,7 +138,9 @@ DISCOVERY_SCOPES = {'turn_usage': 'chat', 'usage_headroom': 'run', 'image_input'
 NATIVE_TOOL_RULES = {'tools': {'web_search': ['codex', 'claude'], 'web_fetch': ['claude'], 'image_generation': ['codex'], 'sub_agents': ['codex', 'claude'], 'codex_browser_use': [], 'codex_computer_use': [], 'codex_memories': [], 'codex_view_image': []}, 'messages': {'invalid': 'native_tools must contain distinct registered tool names.', 'configured': 'native_tools is unavailable with permissions="user_cli".', 'resume': 'native_tools is unavailable when resuming a native session.', 'unmapped': 'The provider has no qualified mapping for this native tool.', 'deferred': 'This native tool is deferred pending reach and usage qualification.', 'codex_search_unavailable': 'Restricted Codex web search requires a way to verify that the local exec tool is absent.', 'unverified': 'This native tool or its requested combination is unavailable on this route.', 'remedy': 'Omit native_tools or use a worker with verified support for the requested tool and route.', 'configured_remedy': 'Omit native_tools for a configured run or interactive user_cli session.', 'resume_remedy': 'Omit native_tools or start a fresh run.', 'artifact_dir': 'Provide a nonempty artifact_dir only when native_tools includes image_generation.', 'invalid_remedy': 'Pass a list of distinct registered tool names.', 'artifact_remedy': 'Supply a destination with image_generation or omit artifact_dir.', 'worker': 'The core does not support native_tools. Upgrade the SDK and bundled core together.'}}
 APP_SERVER_RESERVED_NAMES = ('workspace', 'claude-in-chrome', 'computer-use', 'widgets')
 APP_TOOLS_NATIVE = ('Read', 'Grep', 'Glob')
-APP_TOOLS_ERROR_REASONS = {'managed_mcp_conflict': 'unsupported_setting', 'mcp_sideload_disabled': 'unsupported_setting', 'mcp_server_filtered': 'unsupported_setting', 'app_server_startup': 'provider_error', 'app_server_lost': 'provider_error', 'app_mcp_timeout': 'provider_error'}
+# Sign-in reasons of an inventory entry that are public error codes.
+PUBLIC_AUTH_REASONS = ('cli_too_old',)
+IMAGE_CLEANUP_MESSAGE = 'Image processing could not be fully cleaned up.'
 ADMISSION_ROUTES = (('image_generation_with_images', 'codex', 'darwin', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_generation_with_images', 'codex', 'linux', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_generation_with_images', 'codex', 'win32', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_input', 'claude', 'darwin', 'prompt_only', 'ephemeral', '', (2, 1, 357)), ('image_input', 'claude', 'linux', 'prompt_only', 'ephemeral', '', (2, 1, 357)), ('image_input', 'claude', 'win32', 'prompt_only', 'ephemeral', '', (2, 1, 357)), ('image_input', 'codex', 'darwin', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_input', 'codex', 'linux', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_input', 'codex', 'win32', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('usage_headroom', 'claude', 'darwin', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'claude', 'darwin', 'prompt_only', 'ephemeral', 'weekly', (2, 1, 357)), ('usage_headroom', 'claude', 'linux', 'prompt_only', 'ephemeral', 'session', (2, 1, 357)), ('usage_headroom', 'claude', 'linux', 'prompt_only', 'ephemeral', 'weekly', (2, 1, 357)), ('usage_headroom', 'claude', 'win32', 'prompt_only', 'ephemeral', 'session', (2, 1, 357)), ('usage_headroom', 'claude', 'win32', 'prompt_only', 'ephemeral', 'weekly', (2, 1, 357)), ('usage_headroom', 'codex', 'darwin', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'codex', 'darwin', 'prompt_only', 'ephemeral', 'weekly', (0, 180, 0)), ('usage_headroom', 'codex', 'linux', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'codex', 'linux', 'prompt_only', 'ephemeral', 'weekly', (0, 180, 0)), ('usage_headroom', 'codex', 'win32', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'codex', 'win32', 'prompt_only', 'ephemeral', 'weekly', (0, 180, 0)), ('usage_headroom_with_images', 'claude', 'darwin', 'prompt_only', 'ephemeral', '', None), ('usage_headroom_with_images', 'claude', 'linux', 'prompt_only', 'ephemeral', '', None), ('usage_headroom_with_images', 'claude', 'win32', 'prompt_only', 'ephemeral', '', None))
 # (tool, provider, os, operation, permissions, retention, minimum, live_verified)
 NATIVE_TOOL_CANDIDATES = (('web_search', 'claude', 'darwin', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'linux', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'win32', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'darwin', 'run', 'workspace_read', 'ephemeral', None, False), ('image_generation', 'codex', 'darwin', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True), ('image_generation', 'codex', 'linux', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True), ('image_generation', 'codex', 'win32', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True))
@@ -147,10 +154,10 @@ MAX_REPORT_STRING_BYTES = 1024
 MAX_CONTENT_BYTES = 262144
 MAX_NOTICE_MESSAGE_BYTES = 4096
 MAX_QUESTION_TOOLS = 1024
-OPT_IN_EVENT_KINDS = {'report': 'reports', 'usage': 'run_usage', 'tool_inventory': 'tool_inventory', 'app_tool': 'app_tools'}
-OPT_IN_EVENT_MEMBERS = {'report': 'reports', 'usage_summary': 'run_usage', 'tool_inventory': 'tool_inventory', 'app_tool': 'app_tools'}
-OPT_IN_ERROR_CODES = {'model_catalog_unavailable': 'model_literal', 'unknown_model_family': 'model_literal', 'model_family_unverifiable': 'model_literal', 'model_effort_unsupported': 'model_literal', 'model_selection_mismatch': 'model_literal', 'output_invalid': 'output_schema', 'session_not_found': 'resume_session_id', 'session_busy': 'resume_session_id', 'limit_turns': 'max_turns', 'usage_headroom': 'max_used_percent', 'usage_unavailable': 'max_used_percent', 'usage_probe_failed': 'max_used_percent', 'unsupported_input': 'images', 'image_validation_failed': 'images', 'image_cleanup_failed': 'images', 'image_generation_failed': 'artifact_dir'}
-OPT_IN_RESULT_FIELDS = {'structured_output': 'output_schema', 'artifacts': 'artifact_dir', 'usage_summary': 'run_usage', 'limits_hit': 'max_turns', 'partial_text': 'max_turns', 'tool_inventory': 'tool_inventory', 'usage_readings': 'max_used_percent', 'image_cleanup_error': 'images'}
+MAX_RUN_TAGS = 16
+MAX_RUN_TAG_KEY_BYTES = 64
+MAX_RUN_TAG_VALUE_BYTES = 256
+MAX_RUN_TAGS_BYTES = 2048
 PROTOCOL_VERSION = 1
 WIRE_ID_PATTERN = '[A-Za-z0-9._:-]{1,128}'
 IDENTIFIER_PATTERN = '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'
@@ -160,6 +167,9 @@ PERMISSIONS = ('prompt_only', 'workspace_read', 'user_cli', 'app_tools')
 QUERY_OPERATIONS = ('run', 'interactive')
 QUERY_SESSIONS = ('ephemeral', 'persistent')
 MAX_COUNT = 18446744073709551615
+MAX_IMAGE_BYTES = 1048576
+MAX_IMAGE_COUNT = 4
+MAX_IMAGE_BASE64_BYTES = 1572864
 APP_TOOLS_PERMISSION = 'app_tools'
 # What a sign-in address must look like before an app may show or open it.
 AUTH_BROWSER_ADDRESS = {'prefix': 'https://auth.openai.com/oauth/authorize?', 'redirect_uris': ['http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback', 'http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback'], 'key_punctuation': '_', 'value_punctuation': '-._~+', 'refused': '#\\', 'refused_escaped': '%#\\', 'max_length': 4096}

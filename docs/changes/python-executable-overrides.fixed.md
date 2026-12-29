@@ -1,1 +1,1 @@
-**Python:** `Client(executables=...)` refuses a value that is no mapping with `ValueError`.
+**Python:** `Client(executables=...)` raises `ValueError` for a truthy value without usable `.items()`.

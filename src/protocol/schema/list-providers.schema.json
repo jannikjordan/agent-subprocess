@@ -18,7 +18,7 @@
     "type": {
       "const": "list_providers"
     },
-    "operation": {"type": "string", "pattern": "^(run|interactive|auth)$"},
+    "operation": {"type": "string", "enum": ["run", "interactive", "auth"]},
     "operation_facts_v1": {"type": "boolean"},
     "windows_install": {"type": "boolean"},
     "include_models": {"type": "boolean"},

@@ -8,9 +8,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MAX_IMAGE_BYTES = 1_048_576
-MAX_IMAGE_COUNT = 4
-MAX_IMAGE_BASE64_BYTES = 1_572_864
+from ._protocol_tables import MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_COUNT
 
 
 def _copy(data: object) -> bytes:

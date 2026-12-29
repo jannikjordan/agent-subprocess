@@ -71,7 +71,6 @@ class TurnLimitWireTest(unittest.TestCase):
         inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
         hello = HELLO
         inbound.accept(json.dumps(hello).encode())
-        inbound.select_tool_inventory()
         frame = {"type": "finished", "result": {
             **cutoff(), "tool_inventory": {"native_tools": ["Read"], "mcp_servers": []},
         }}
@@ -82,18 +81,10 @@ class TurnLimitWireTest(unittest.TestCase):
     def test_limit_fields_and_codes_are_gated(self):
         complete = cutoff()
         invalid = [
-            (complete, ()),
-            ({key: value for key, value in complete.items() if key != "partial_text"}, ("max_turns",)),
-            ({key: value for key, value in complete.items() if key != "limits_hit"}, ("max_turns",)),
             ({**complete, "limits_hit": []}, ("max_turns",)),
             ({**complete, "partial_text": None}, ("max_turns",)),
             ({**complete, "status": "cancelled"}, ("max_turns",)),
-            ({**complete, "error": {"code": "provider_error", "message": "Failure."}}, ("max_turns",)),
-            ({**complete, "error": {"code": "limit_turns", "message": "Limit.", "remedy": "Omit it."}}, ("max_turns",)),
         ]
-        refusal = {key: value for key, value in complete.items() if key not in ("limits_hit", "partial_text")}
-        refusal["error"] = {"code": "limit_unsupported", "message": "Unavailable."}
-        invalid.append((refusal, ("max_turns",)))
         for result, opt_ins in invalid:
             with self.subTest(result=result, opt_ins=opt_ins):
                 inbound = InboundFrames(RUN_ID, "claude", frozenset(opt_ins))

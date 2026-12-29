@@ -60,7 +60,7 @@ Other keywords, references and formats are outside the subset.
 - A resumed Claude launch preserves `session_not_found` when its startup diagnostic
   identifies the exact requested session.
 - A structured result must come from the current primary invocation.
-- A malformed or unsolicited structured result from the core gives `core_error`.
+- A malformed structured result from the core gives `core_error`.
 - [Provider handling](../reference/structured-output.md#provider-schema-support)
 
 ## Task reports

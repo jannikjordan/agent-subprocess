@@ -29,8 +29,8 @@ Negotiate usage thresholds and image input for one-shot runs.
 - `finished.result.image_cleanup_error` is a closed object containing
   `code: "image_cleanup_failed"` and either `reason: "process_unsettled"`
   or `reason: "private_residue"`. It is valid only on a failed,
-  timed-out or cancelled image request. The SDK rejects an unsolicited
-  or malformed reading, guard error or cleanup field.
+  timed-out or cancelled image request. The SDK rejects a malformed reading
+  or cleanup field.
 
 See [Subscription usage guard](../reference/usage-guard.md#subscription-usage-guard)
 and [qualification ledger](../evidence/usage.md#subscription-usage-guard).

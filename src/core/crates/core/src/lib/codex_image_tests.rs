@@ -567,7 +567,7 @@ async fn codex_images_keep_a_cancel_and_the_deadline_during_the_hold() {
 async fn codex_images_report_an_unsettled_process() {
     let (fake, request) = Server::accepting(vec![injected(), kept(vec![placeholder(), placeholder()])]).install();
     let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(fake.root.path(), helper_success()),
-        TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, "run", false))).await;
+        TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, json!({"images": []}), "run", false))).await;
     assert_eq!(result["error"]["message"], NOT_KEPT, "{result}");
     assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
 }

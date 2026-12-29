@@ -952,23 +952,10 @@ class FeatureTest(unittest.TestCase):
             (*CURRENT, "test_feature"),
         )
 
-    def test_unsolicited_opt_in_values_are_frame_errors(self):
-        failed = {**RESULT, "status": "failed", "text": None}
+    def test_undeclared_report_values_are_frame_errors(self):
         frames = {
             "report event": event(1, "report", report={"name": "n", "fields": {}}),
             "report member": event(1, report={"name": "n", "fields": {}}),
-            "structured output": {
-                "type": "finished",
-                "result": {**RESULT, "structured_output": {"answer": 1}},
-            },
-            "output_invalid": {
-                "type": "finished",
-                "result": {**failed, "error": {"code": "output_invalid", "message": "x"}},
-            },
-            "session_not_found": {
-                "type": "finished",
-                "result": {**failed, "error": {"code": "session_not_found", "message": "x"}},
-            },
         }
         for name, frame in frames.items():
             with self.subTest(name):
@@ -990,8 +977,7 @@ class FeatureTest(unittest.TestCase):
     def test_schema_result_presence_follows_status(self):
         failed = {**RESULT, "status": "failed", "text": None,
                   "error": {"code": "output_invalid", "message": "No final object."}}
-        for raw in (RESULT, {**RESULT, "structured_output": None},
-                    {**RESULT, "structured_output": []}, {**failed, "structured_output": {}}):
+        for raw in ({**RESULT, "structured_output": None}, {**RESULT, "structured_output": []}):
             with self.subTest(raw=raw):
                 stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
                 stream.accept(dump(HELLO))
@@ -1022,42 +1008,28 @@ class FeatureTest(unittest.TestCase):
         stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
         self.assertEqual(stream.accept(dump(HELLO)).features, CURRENT)
 
-    def test_resume_errors_need_a_resume_not_just_a_session(self):
+    def test_a_resumed_run_passes_on_resume_errors(self):
         failed = {**RESULT, "status": "failed", "text": None}
         hello = HELLO
         for code in ("session_not_found", "session_busy"):
             with self.subTest(code=code):
                 error = {"code": code, "message": "x"}
                 frame = {"type": "finished", "result": {**failed, "error": error}}
-                fresh = InboundFrames("r1", "claude", frozenset({"session"}))
-                fresh.accept(dump(hello))
-                self.assert_core_error(fresh, frame)
                 resumed = InboundFrames("r1", "claude", frozenset({"session", "resume_session_id"}))
                 resumed.accept(dump(hello))
                 self.assertEqual(resumed.accept(dump(frame)).result.error.code, code)
 
     def test_a_configured_run_can_be_busy_without_a_resume(self):
         hello = HELLO
-        for code in ("session_not_found", "session_busy"):
-            with self.subTest(code=code):
-                frame = {"type": "finished", "result": {**RESULT, "status": "failed", "text": None,
-                                                        "error": {"code": code, "message": "x"}}}
-                stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
-                stream.accept(dump(hello))
-                if code == "session_busy":
-                    self.assertEqual(stream.accept(dump(frame)).result.error.code, code)
-                else:
-                    self.assert_core_error(stream, frame)
-        # Image and usage guard runs never reach the control route, which claims the ID.
-        frame["result"]["error"]["code"] = "session_busy"
-        for field in ("images", "max_used_percent"):
-            with self.subTest(field=field):
-                stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted", field}))
-                stream.accept(dump(HELLO))
-                self.assert_core_error(stream, frame)
+        frame = {"type": "finished", "result": {**RESULT, "status": "failed", "text": None,
+                                                "error": {"code": "session_busy", "message": "x"}}}
+        stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
+        stream.accept(dump(hello))
+        self.assertEqual(stream.accept(dump(frame)).result.error.code, "session_busy")
 
     def test_a_configured_control_frame_is_parsed_once(self):
         stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
+        stream.use_control_lane()
         stream.accept(dump(HELLO))
         stream.select_credit(False)
         notice = {"type": "session_event", "session_ref": "r1", "provider": "claude", "sequence": 1,

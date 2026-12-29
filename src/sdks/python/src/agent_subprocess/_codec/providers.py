@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from .. import _protocol_tables as tables
 from .._models import FeatureStatus, ModelInfo, Provider, ProviderInfo, RunError, _Inventory
 from .errors import _bad_frame, _bad_request
 from .exact_payload import _ExactPayload
@@ -137,8 +138,8 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     error = _run_error(raw["error"])
     auth = None if negotiated is None else negotiated.get("auth")
     # The core's reason names the public code; the facts keep the core's own.
-    if error is not None and type(auth) is dict and auth.get("reason") == "cli_too_old":
-        error = RunError("cli_too_old", error.message)
+    if error is not None and type(auth) is dict and auth.get("reason") in tables.PUBLIC_AUTH_REASONS:
+        error = RunError(auth["reason"], error.message)
     result = ProviderInfo(
         provider=provider,
         executable=None if executable is None else Path(executable),

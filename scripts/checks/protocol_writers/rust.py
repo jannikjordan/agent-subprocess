@@ -33,7 +33,12 @@ def render(data: dict, model) -> str:
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
+    lines.append(f"pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = {rust_str(model.load('common')['x-image-cleanup-message'])};")
     lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in model.load(schema)[table].items()]
+    images = model.load("run")["properties"]["images"]
+    for name, key in (("MAX_IMAGE_BYTES", "x-decoded-bytes"), ("MAX_IMAGE_COUNT", "maxItems"),
+                      ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
+        lines.append(f"pub(crate) const {name}: usize = {images[key]};")
     common = model.load("common")
     codes = [value for name in ("error_code", "run_error_code", "configured_run_only_error_code") for value in model.values(common["$defs"][name]["anyOf"][1] if name == "run_error_code" else common["$defs"][name])]
     lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(items)};" for name, items in (("AUTH_PLANS", model.load("auth")["$defs"]["plan"]["enum"]), ("PERSISTENT_SESSION_COMMANDS", common["x-persistent-session-commands"]), ("APP_SERVER_RESERVED_NAMES", model.app_server_reserved_names()), ("DISCOVERY_FEATURES", common["x-discovery-features"]), ("AUTH_FEATURES", model.load("auth")["$defs"]["feature"]["enum"]), ("AUTH_LOGOUT_MESSAGES", model.load("auth")["x-auth-logout"].values()), ("ERROR_CODES", model.values(common["$defs"]["error_code"])), ("RUN_ERROR_CODES", codes), ("APPROVAL_MODES", model.values(common["$defs"]["approval_mode"])), ("AUTH_SOURCES", model.values(common["$defs"]["auth_source"])), ("AUTH_STATUSES", common["$defs"]["provider_info"]["properties"]["auth_status"]["enum"]), ("USAGE_STATUSES", common["$defs"]["provider_info"]["properties"]["usage_status"]["enum"]), ("APP_TOOLS_NATIVE", model.load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"]))]
