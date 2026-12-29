@@ -14,7 +14,7 @@ This page moved. Choose the reference for your question.
 | <a id="sessions"></a>Sessions | [Requests](reference/requests.md#sessions) |
 | <a id="interactive-sessions"></a>Interactive sessions | [Chat sessions](reference/chat-sessions.md#interactive-sessions) |
 | <a id="workspace-and-modes"></a>Workspace and modes | [Chat modes](reference/chat-modes.md#workspace-and-modes) |
-| <a id="optional-approval-policies"></a>Optional approval policies | [Approval policies](reference/approval-policies.md#optional-approval-policies) |
+| <a id="optional-approval-policies"></a>Optional approval policies | [Approval policies](reference/auto-approve-scope.md#optional-approval-policies) |
 | <a id="interactive-turn-usage"></a>Interactive turn usage | [Usage](reference/usage.md#interactive-turn-usage) |
 | <a id="turns-and-approvals"></a>Turns and approvals | [Chat events](reference/chat-events.md#turns-and-approvals) |
 | <a id="closing-titles-and-resume"></a>Closing, titles and resume | [Chat sessions](reference/chat-sessions.md#closing-titles-and-resume) |

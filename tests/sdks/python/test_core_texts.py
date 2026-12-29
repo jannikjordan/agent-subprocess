@@ -16,6 +16,9 @@ from _repository import REPOSITORY, SCHEMA_DIR
 from agent_subprocess import RunError, _auth, _install, _trust
 from agent_subprocess import _protocol_tables as tables
 from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.results import OperationFacts
+from agent_subprocess._operations.requests import InventoryOperation, RunOperation, SessionOperation
+from agent_subprocess._update import UpdateOperation
 
 def _schema(name):
     return json.loads((SCHEMA_DIR / f"{name}.schema.json").read_text("utf-8"))
@@ -92,9 +95,31 @@ class CoreTextTests(TestCase):
             for method in tables.AUTH_METHODS:
                 with self.subTest(provider=provider, method=method):
                     operation = _auth.AuthOperation(_ID, provider, "sign_in", method, 10.0, None)
-                    finished = operation.failure(RunError("timeout", "Late."), gui_started=operation.is_gui)
-                    hint = tables.AUTH_TIMEOUT_HINTS.get((provider, method))
-                    self.assertEqual(finished.result.error.message, f"Late. {hint}" if hint else "Late.")
+                    for started in (False, True):
+                        finished = operation.failure(RunError("timeout", "Late."), gui_started=started)
+                        hint = tables.AUTH_TIMEOUT_HINTS.get((provider, method))
+                        if not started and (provider, method) == ("claude", "gui"):
+                            hint = None
+                        self.assertEqual(finished.result.error.message, f"Late. {hint}" if hint else "Late.")
+                    route = (provider, method)
+                    self.assertEqual(operation.gui_progress_sequence, 2 if route == ("claude", "gui") else None)
+                    self.assertEqual(operation.needs_caller_terminal, route == ("claude", "terminal"))
+
+    def test_each_kind_of_operation_tells_the_transport_how_to_end_it(self):
+        for provider in tables.PROVIDERS:
+            for action in tables.AUTH_ACTIONS:
+                for method in tables.AUTH_METHODS if action == "sign_in" else (None,):
+                    with self.subTest(provider=provider, action=action, method=method):
+                        operation = _auth.AuthOperation(_ID, provider, action, method, 10.0, None)
+                        self.assertEqual(
+                            (operation.kill_core_at_expiry, operation.trace_frames, operation.unverifiable_cleanup),
+                            (False, False, (provider, action, method) == ("claude", "sign_in", "gui")))
+        for kind in (RunOperation, InventoryOperation, SessionOperation, _trust.TrustOperation,
+                     _install.InstallOperation, UpdateOperation):
+            with self.subTest(kind=kind.__name__):
+                self.assertTrue(issubclass(kind, OperationFacts))
+                self.assertEqual((kind.kill_core_at_expiry, kind.trace_frames, kind.unverifiable_cleanup),
+                                 (True, True, False))
 
     def test_installer_sources_and_codes_are_those_of_the_schemas(self):
         install = _schema("install-cli")

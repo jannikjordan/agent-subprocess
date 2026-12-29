@@ -28,7 +28,7 @@ This page moved.
 | <a id="protected-folders"></a>Protected folders | [Auto approve scope](reference/auto-approve-scope.md#protected-folders) |
 | <a id="claude-scope"></a>Claude scope | [Auto approve scope](reference/auto-approve-scope.md#claude-scope) |
 | <a id="codex-scope"></a>Codex scope | [Auto approve scope](reference/auto-approve-scope.md#codex-scope) |
-| <a id="how-the-core-decides"></a>How the core decides | [Auto approve scope](reference/auto-approve-scope.md#how-the-core-decides) |
+| <a id="how-the-core-decides"></a>How the core decides | [Auto approve scope](reference/auto-approve-scope.md#decision-enforcement) |
 | <a id="versions-for-policies"></a>Versions for policies | [Configured run checks](maintain/configured-run-checks.md#versions-for-policies) |
 | <a id="live-answer-text"></a>Live answer text | [Configured runs](guides/configured-runs.md#live-answer-text) |
 | <a id="features-the-core-must-announce"></a>Features the core must announce | [Configured run behavior](reference/configured-run-behavior.md#features-the-core-must-announce) |

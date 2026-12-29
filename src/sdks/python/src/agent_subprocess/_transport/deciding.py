@@ -2,7 +2,6 @@
 
 import os
 
-from .._auth import AuthFrames, AuthOperation
 from .._codec.results import Finished
 from .._models import RunError
 from .decision import _INTERRUPTED, Decision, _interrupted, decide
@@ -38,7 +37,7 @@ class Deciding:
             self._expired = True
             self._abandon()
             # A killed core is served until it exits, else left to its `_CoreProcess`. Without a request it has no CLI.
-            killed = (self._unsent or _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation)) and self._kill("expiry")
+            killed = (self._unsent or _KILL_AT_EXPIRY and self._operation.kill_core_at_expiry) and self._kill("expiry")
             if not killed and not self._released.done():
                 self._released.set_result(None)
         if decision.terminate:
@@ -49,22 +48,9 @@ class Deciding:
         if decision.outcome is not None and not self._settled.done():
             outcome = decision.outcome
             if isinstance(outcome, RunError):
-                if isinstance(self._operation, AuthOperation) and isinstance(self._inbound, AuthFrames):
-                    if self._operation.is_gui and decision.at == "expiry":
-                        # Preserve the GUI operation's interruption at the transport
-                        # boundary. No synthetic result can verify provider cleanup.
-                        if self._facts.session_failure is not None:
-                            outcome = self._facts.session_failure
-                        else:
-                            assert decision.armed is not None
-                            interruption = {"cancel": "cancelled", "deadline": "timeout"}.get(
-                                decision.armed[1], decision.cause,
-                            )
-                            if interruption in _INTERRUPTED:
-                                outcome = _interrupted(interruption)
-                    outcome = self._operation.failure(outcome, gui_started=self._inbound.gui_started)
-                else:
-                    outcome = self._operation.failure(outcome)
+                if self._operation.unverifiable_cleanup and decision.at == "expiry" and self._inbound is not None:
+                    outcome = self._interruption(decision) or outcome
+                outcome = self._operation.ended(outcome, self._inbound)
             self._settle(outcome, decision.at)
         if self._timer is not None:
             self._timer.cancel()
@@ -72,6 +58,18 @@ class Deciding:
         if decision.wake is not None:
             self._timer = self._loop.call_at(decision.wake, self._evaluate)
         return decision
+
+    def _interruption(self, decision: Decision) -> RunError | None:
+        """What ended an operation that expired while its cleanup stays unverified.
+
+        No synthetic result can verify provider cleanup, so a session failure, a
+        cancellation or a deadline is kept in place of the expiry.
+        """
+        if self._facts.session_failure is not None:
+            return self._facts.session_failure
+        assert decision.armed is not None
+        interruption = {"cancel": "cancelled", "deadline": "timeout"}.get(decision.armed[1], decision.cause)
+        return _interrupted(interruption) if interruption in _INTERRUPTED else None
 
     def _tell(self, decision: Decision) -> None:
         """Record the deadline, the arm and the expiry once each, at their instants."""
