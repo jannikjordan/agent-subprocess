@@ -250,6 +250,18 @@ async fn prompt_exchange<const OVERLAPPED: bool>(case: PromptCase) {
                 }}),
             )
             .await;
+            // Sent before `init`, so the stop is repeated once it arrives.
+            assert_eq!(
+                read_frame(&mut lines).await,
+                codec::control("interrupt-1-again", "interrupt")
+            );
+            write_frame(
+                &mut stdout,
+                json!({"type":"control_response","response":{
+                    "request_id":"interrupt-1-again","subtype":"success"
+                }}),
+            )
+            .await;
             write_frame(
                 &mut stdout,
                 json!({"type":"result","subtype":"error_during_execution",

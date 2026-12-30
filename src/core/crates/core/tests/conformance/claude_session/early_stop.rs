@@ -66,6 +66,14 @@ fn claude_unanswered_repeat_ends_the_session_at_the_first_stops_deadline() {
     steps.push(json!({"expect_eof":true, "timeout_ms":60_000}));
     let core = stop_second_turn(&work, steps);
     let stopped = std::time::Instant::now();
-    finish(core, Some("provider_error"), "approval_request");
+    // One wait of `GIVE_UP` is as long as the limit itself.
+    let ended = loop {
+        match core.next_line(2 * GIVE_UP) {
+            Some(Line::Frame(frame)) if frame["type"] == "finished" => break frame,
+            Some(Line::Frame(_)) => {}
+            other => panic!("no end of the session: {other:?}"),
+        }
+    };
+    assert_eq!(ended["session"]["error"]["code"], "provider_error", "{ended}");
     assert!(stopped.elapsed() < std::time::Duration::from_secs(38), "{:?}", stopped.elapsed());
 }

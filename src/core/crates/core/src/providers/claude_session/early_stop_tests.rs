@@ -169,8 +169,11 @@ async fn an_init_after_the_turn_was_given_up_sends_nothing() {
 #[tokio::test]
 async fn a_reset_session_gets_no_second_repeat() {
     let settings = chat();
-    let store = Store::new(Provider::Claude, None);
-    let (events, mut received) = ProviderEvents::for_test();
+    // The reset claims the session it leaves.
+    let root = crate::system::platform::TemporaryDirectory::for_test();
+    let path = crate::system::platform::resolve(root.path()).unwrap();
+    let store = Store::new(Provider::Claude, Some(path.clone())).with_fixture_namespace(path);
+    let (events, mut received) = ProviderEvents::for_test_with_store(store.clone());
     let (mut connection, peer) = starting(&settings, &events, &store);
     connection.interrupt(1).await.unwrap();
     started(&mut connection).await;
