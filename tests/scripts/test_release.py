@@ -346,6 +346,9 @@ class ReleaseTest(unittest.TestCase):
         self.published_tags = ["v0.2.0"]
         self.git = self.enterContext(patch.object(release, "git", self.read_git))
         self.target = None
+        # GitHub's readers may not list a tag right after it was created.
+        self.lists_new_tags = True
+        self.tag_reply = None
         # The fake repository: its releases and their assets by name.
         self.releases = []
         self.attached = {}
@@ -433,7 +436,7 @@ class ReleaseTest(unittest.TestCase):
                     "object": {"type": "commit", "sha": BEFORE},
                 }
             ]
-            if self.target is not None:
+            if self.target is not None and self.lists_new_tags:
                 refs.append({"ref": f"refs/tags/{TAG}", "object": self.target})
             return json.dumps(refs)
         if args == ("api", f"repos/{REPO}/git/tags/{BEFORE}"):
@@ -452,8 +455,10 @@ class ReleaseTest(unittest.TestCase):
         if args[:5] == ("api", "--method", "POST", f"repos/{REPO}/git/refs", "-f"):
             self.assertEqual(args[5:], (f"ref=refs/tags/{TAG}", "-f", f"sha={AFTER}"))
             self.assertIsNone(self.target)
+            if self.tag_reply is not None:
+                return self.tag_reply
             self.target = {"type": "commit", "sha": AFTER}
-            return ""
+            return json.dumps({"ref": f"refs/tags/{TAG}", "object": self.target})
         if args[:4] == ("api", "--method", "POST", f"repos/{REPO}/releases"):
             fields = json.loads(stdin)
             self.assertEqual(
@@ -590,6 +595,35 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(
             self.commands(), ["POST releases", "upload", "PATCH releases/7"]
         )
+
+    def test_publish_does_not_wait_for_a_new_tag_to_be_listed(self):
+        self.lists_new_tags = False
+        self.publish()
+        self.assert_complete_and_public()
+
+    def test_a_tag_created_elsewhere_stops_the_release_at_once(self):
+        for ref, kind, sha in (
+            (f"refs/tags/{TAG}", "commit", BEFORE),
+            (f"refs/tags/{TAG}", "tag", AFTER),
+            (f"refs/tags/{TAG}0", "commit", AFTER),
+        ):
+            with self.subTest(ref=ref, kind=kind, sha=sha):
+                self.github.reset_mock()
+                self.tag_reply = json.dumps(
+                    {"ref": ref, "object": {"type": kind, "sha": sha}}
+                )
+                with self.assertRaisesRegex(ValueError, "pinned commit"):
+                    self.publish()
+                self.assertEqual(self.commands(), ["POST git/refs"])
+
+    def test_an_answer_without_the_new_tag_stops_the_release(self):
+        for reply, error in (("", ValueError), ("{}", KeyError)):
+            with self.subTest(reply=reply):
+                self.github.reset_mock()
+                self.tag_reply = reply
+                with self.assertRaises(error):
+                    self.publish()
+                self.assertEqual(self.commands(), ["POST git/refs"])
 
     def test_an_annotated_tag_can_point_to_a_resumable_draft(self):
         self.existing(draft=True)
