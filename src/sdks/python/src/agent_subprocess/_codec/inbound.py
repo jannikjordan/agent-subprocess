@@ -73,11 +73,6 @@ class InboundFrames:
         self._tables = {**self._tables, **{kind: self._controls._tables[kind]
                                            for kind in ("session_event", "commands_done")}}
 
-    def select_credit(self, enabled: bool) -> None:
-        """Use the shared command ledger for configured run controls."""
-        assert self._controls is not None
-        self._controls.select_credit(enabled)
-
     def command_sent(self, command_id: str, closing: bool) -> None:
         """Record configured reply transmission before it reaches stdin."""
         assert self._controls is not None
@@ -169,7 +164,7 @@ class InboundFrames:
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
             result = frame["result"]
-            if self._controls is not None and self._controls.credited:
+            if self._controls is not None:
                 barrier = self._controls.barrier
                 status = "closed" if result["status"] == "succeeded" else result["status"]
                 code = result["error"]["code"] if result["error"] else None

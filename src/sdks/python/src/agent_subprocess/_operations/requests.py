@@ -12,7 +12,7 @@ from .._codec.outbound import _PROVIDERS
 from .._codec.providers import encode_list_providers
 from .._codec.results import Finished, OperationFacts
 from .._codec.run_request import prepare_run
-from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
+from .._codec.session import SessionFrames, prepare_open_session
 from .._install import InstallOperation
 from .._protocol_tables import INVENTORY_OPT_INS, RUN_OPT_INS
 from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, SubAgents, _Inventory, _as_error, _status_of
@@ -229,11 +229,11 @@ class SessionOperation(OperationFacts):
             object.__setattr__(self, "request", settings.request)
         return self.settings.frame(self.session_ref, self._launcher().written())
 
-    def payload(self, host_cwd: str | OSError | None) -> "tuple[SessionOpenEncodings, SessionFrames]":
+    def payload(self, host_cwd: str | OSError | None) -> "tuple[bytes, SessionFrames]":
         """The request frames and the decoder of their answers."""
         return self.frame(), self.inbound()
 
-    def frame(self) -> SessionOpenEncodings:
+    def frame(self) -> bytes:
         return prepare_open_session(self.session_ref, self.request, self._launcher().written())
 
     def _launcher(self) -> "_Launcher":
@@ -302,7 +302,7 @@ class RequestFrame:
 
 def first_request(
     operation: Operation, host_cwd: str | OSError | None,
-) -> "tuple[RequestFrame | bytes | SessionOpenEncodings, InboundFrames | SessionFrames]":
+) -> "tuple[RequestFrame | bytes, InboundFrames | SessionFrames]":
     """What is written to a new core, and the decoder of its first answers."""
     if asks(operation):
         # This decoder reads only the hello, and nothing of the unchecked
