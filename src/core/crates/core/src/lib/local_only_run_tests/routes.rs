@@ -36,18 +36,23 @@ pub(super) fn claims(fake: &Fake) -> PathBuf {
 pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Value {
     process::start_test_spawner();
     let writer = Writer::new();
-    let first = crate::wire::protocol::parse_frame(frame.to_string().as_bytes(), true);
     let asked = Asked { local_only, require: false };
-    let serve = crate::serve(|_, sender: mpsc::Sender<Inbound>, _, _| {
-        if local_only {
-            sender.try_send(Inbound::LocalOnly(asked)).expect("send wishes");
-        }
-        sender.try_send(first).expect("send request");
-        Ok((writer.clone(), move || drop(sender)))
-    });
-    let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), with_guard_route(serve));
+    let launcher = launcher(fake);
+    let dispatched = async {
+        // Read inside the scopes: the frame is judged by the test evidence too.
+        let first = crate::wire::protocol::parse_frame(frame.to_string().as_bytes(), true);
+        let serve = crate::serve(|_, sender: mpsc::Sender<Inbound>, _, _| {
+            if local_only {
+                sender.try_send(Inbound::LocalOnly(asked)).expect("send wishes");
+            }
+            sender.try_send(first).expect("send request");
+            Ok((writer.clone(), move || drop(sender)))
+        });
+        with_guard_route(serve).await
+    };
+    let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), dispatched);
     // The fake's copy stands for the fake in the test evidence of the routes.
-    let run = TEST_DISCOVERY_CANDIDATES.scope(vec![launcher(fake)], run);
+    let run = TEST_DISCOVERY_CANDIDATES.scope(vec![launcher], run);
     let routes = evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run));
     let code = tokio::time::timeout(Duration::from_secs(30), routes).await.expect("no end");
     assert_eq!(code, 0);
