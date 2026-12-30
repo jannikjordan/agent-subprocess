@@ -324,9 +324,6 @@ class SessionFrames:
             raise _bad_frame("The core sent an unsolicited sub-agent event.")
         if kind == "session_event" and not self._provider_turns and _of_provider_turn(frame["kind"], frame["data"]):
             raise _bad_frame("The core sent an unsolicited provider turn.")
-        if (kind == "session_event" and frame["kind"] == "tool_call" and "server" in frame["data"]
-                and not self._app_tools_multi_server):
-            raise _bad_frame("The core sent an unsolicited app server name.")
         record = frame["session"] if kind == "finished" else frame
         if (record["session_ref"], record["provider"]) != self._identity:
             raise _bad_frame("The core sent a frame for a different session.")
