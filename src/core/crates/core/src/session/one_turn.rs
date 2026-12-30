@@ -540,7 +540,7 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
         .scope(
             (),
             crate::system::process::with_one_turn_child(
-                spec,
+                (spec, crate::system::process::StartGate::outside_local_only()),
                 stop,
                 deadline,
                 |mut input, output| async move {

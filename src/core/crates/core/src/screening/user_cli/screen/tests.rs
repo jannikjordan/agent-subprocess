@@ -93,14 +93,14 @@ impl Fixture {
         let (handle, stop) = process::stop_channel();
         crate::run::operation::screened_fixture(screen, &self.env, &handle, &stop, async {
             let exit = process::run_child_in(
-                Invocation {
+                (Invocation {
                     argv,
                     cwd: &self.cwd,
                     input: b"Synthetic".to_vec(),
                     interactive: false,
                     records: crate::system::process::RecordMode::Json,
                     label: "run",
-                },
+                }, crate::system::process::StartGate::outside_local_only()),
                 &mut |_| Ok(Reply::Nothing),
                 &stop,
                 deadline(),

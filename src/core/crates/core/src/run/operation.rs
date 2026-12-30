@@ -3707,14 +3707,14 @@ mod report_tests {
         crate::system::process::start_test_spawner();
         let (_handle, stop) = crate::system::process::stop_channel();
         let exit = run_child(
-            Invocation {
+            (Invocation {
                 argv: &argv,
                 cwd: root.path(),
                 input: Vec::new(),
                 interactive: false,
                 records: crate::system::process::RecordMode::Json,
                 label: "run",
-            },
+            }, crate::system::process::StartGate::outside_local_only()),
             &mut |record: &[u8]| seen.read(&mut decoder, record),
             &stop,
             Instant::now() + Duration::from_secs(10),
@@ -4471,14 +4471,14 @@ mod report_tests {
         let (_handle, stop) = crate::system::process::stop_channel();
         let run = async |argv: &[std::ffi::OsString]| {
             run_child(
-                Invocation {
+                (Invocation {
                     argv,
                     cwd,
                     input: b"Synthetic prompt".to_vec(),
                     interactive: false,
                     records: crate::system::process::RecordMode::Json,
                     label: "run",
-                },
+                }, crate::system::process::StartGate::outside_local_only()),
                 &mut |_| Ok(Reply::Nothing),
                 &stop,
                 Instant::now() + Duration::from_secs(10),

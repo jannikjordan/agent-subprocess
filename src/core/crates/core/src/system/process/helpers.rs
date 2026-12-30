@@ -16,7 +16,7 @@ use super::{
 
 /// Run a configuration helper and confirm settlement independently of its RPC result.
 pub(crate) async fn with_observed_child<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     exchange: F,
@@ -63,7 +63,7 @@ where
 /// reads until both outputs end. The flag says, on every end, whether the
 /// CLI's processes are confirmed gone.
 pub(crate) async fn with_login_child<F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     talk: F,
@@ -148,7 +148,7 @@ async fn settle_observed(mut child: Child, deadline: Instant) -> bool {
 
 /// Keep the auth exchange in control of cancellation until its RPC cleanup ends.
 pub(crate) async fn with_auth_child<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     exchange: F,
@@ -169,7 +169,7 @@ where
 /// Run a helper that has to live until `stop`. Its exit is a failure, even if
 /// a descendant still holds its pipes open.
 pub(crate) async fn with_server_child<F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     startup: Instant,
     exchange: F,

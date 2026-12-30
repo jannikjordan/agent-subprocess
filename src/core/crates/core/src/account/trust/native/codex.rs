@@ -1,3 +1,4 @@
+use crate::system::process::StartGate;
 use super::*;
 use crate::{
     base::failure::Failure,
@@ -86,7 +87,7 @@ async fn exchange<T>(
     // The session runner still closes and confirms the process tree before
     // a fresh helper can read back the write.
     let (operation, settled) =
-        process::with_observed_child(spec, &helper_stop, deadline, |stdin, stdout| async {
+        process::with_observed_child((spec, StartGate::outside_local_only()), &helper_stop, deadline, |stdin, stdout| async {
             let reader = rpc::Reader::new(BufReader::new(stdout));
             let writer = rpc::Writer::new(stdin);
             let mut unexpected = false;

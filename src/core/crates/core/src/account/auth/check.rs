@@ -1,9 +1,9 @@
 //! Whether the signed-in account of a CLI may run: the subscription checks.
 
+use crate::system::process::StartGate;
 use super::*;
 use crate::account::local_only::{admit_start, check_plan};
 use crate::providers::{close_sources, restrict_launch};
-use crate::system::process::gated;
 use crate::system::policy::LocalOnly;
 
 /// Read the selected CLI's account status without sending a user prompt.
@@ -90,7 +90,7 @@ async fn check_codex(
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
     let code = run_control_probe(
-        &probe,
+        (&probe, StartGate::outside_local_only()),
         cwd,
         &mut account,
         hook_label!("account"),
@@ -222,11 +222,11 @@ pub(super) async fn claude_account_with(
                 Err(failure) => Some(failure),
             }
         };
-        gated(start, guard::run_probe(invocation, &mut collect, stop, deadline, cleanup, diagnose))
+        guard::run_probe((invocation, start), &mut collect, stop, deadline, cleanup, diagnose)
             .await?
             .code
     } else {
-        gated(start, run_child(invocation, &mut collect, stop, deadline, None)).await?.complete()?.code
+        run_child((invocation, start), &mut collect, stop, deadline, None).await?.complete()?.code
     };
     let status = status.into_inner().unwrap();
     let data = if usage_guard {
@@ -370,8 +370,8 @@ async fn check_claude(
         restrict_launch(&mut launch, local_only);
         let usage = command(argv, launch.argv());
         let start = admit_start(local_only, "Claude usage", cwd, stop, deadline).await?;
-        let read = run_control_probe(&usage, cwd, &mut probe, hook_label!("usage"), stop, deadline);
-        match gated(start, read).await {
+        let read = run_control_probe((&usage, start), cwd, &mut probe, hook_label!("usage"), stop, deadline);
+        match read.await {
             Ok(0) => limits = probe.limits,
             Ok(_) => {}
             Err(error) if is_cancelled(&error) => return Err(error),

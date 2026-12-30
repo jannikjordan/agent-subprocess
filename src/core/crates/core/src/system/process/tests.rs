@@ -340,7 +340,7 @@ async fn exit_code_of(status: i32) -> i32 {
     };
     let (_stop_handle, stop) = stop_channel();
     let exit = run_child(
-        invocation,
+        (invocation, crate::system::process::StartGate::outside_local_only()),
         &mut |_| Ok(Reply::Nothing),
         &stop,
         Instant::now() + Duration::from_secs(30),

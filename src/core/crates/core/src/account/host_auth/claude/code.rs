@@ -1,6 +1,7 @@
 //! Sign-in with a link and a code: `claude auth login` on pipes. The app shows
 //! the link and hands the code back; the CLI exchanges and stores it.
 
+use crate::system::process::StartGate;
 use super::super::codes::Submission;
 use super::super::{Codes, Event, Progress, address, interruption, table};
 use crate::base::failure::{Failure, Result};
@@ -39,7 +40,7 @@ fn failed() -> Failure {
 
 /// Run the CLI's sign-in until it exits.
 pub(super) async fn login(
-    mut spec: Spec,
+    (mut spec, gate): (Spec, StartGate),
     events: &Event<'_>,
     deadline: Instant,
     codes: &Codes,
@@ -56,7 +57,7 @@ pub(super) async fn login(
         rejected: Cell::new(false),
     };
     let (exit, settled) =
-        process::with_login_child(spec, events.stop, deadline, |input, output, errors| {
+        process::with_login_child((spec, gate), events.stop, deadline, |input, output, errors| {
             attempt.talk(input, output, errors, codes)
         })
         .await;

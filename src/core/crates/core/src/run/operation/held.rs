@@ -1,6 +1,7 @@
 //! Turns whose prompt waits until the CLI is ready for it: it has kept every
 //! image, or its usage passes the guard. Each takes the settled checks.
 
+use crate::system::process::StartGate;
 use crate::account::auth::AuthSource;
 use crate::account::local_only::admit_start;
 use crate::providers::claude_session::guarded::Hold;
@@ -12,7 +13,7 @@ use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, c
 use crate::run::artifacts::Staging;
 use crate::run::image_input::{self, validator};
 use crate::system::process::{
-    CHILD_ENVIRONMENT, Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
+    CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
 };
 use crate::wire::protocol::RunEvent;
 use std::ffi::OsString;
@@ -143,9 +144,9 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
 async fn run_held<H: HeldPrompt>(
     run: Run<'_>,
     held: &mut H,
-    (argv, cwd): (&[OsString], &Path),
+    (argv, cwd, gate): (&[OsString], &Path, StartGate),
     state: &mut RunState<'_>,
-    (on_started, spawn): (Option<&mut dyn FnMut()>, Option<InputGate>),
+    on_started: Option<&mut dyn FnMut()>,
     readings: &Readings,
     mut record: impl FnMut(&mut H, &[u8], &mut RunState<'_>) -> std::result::Result<Reply, Failure>,
 ) -> Result<Exit> {
@@ -170,7 +171,7 @@ async fn run_held<H: HeldPrompt>(
     };
     let (hold, held_stop) = crate::system::process::stop_channel();
     let child = Box::pin(crate::system::process::run_child_with_settlement(
-        invocation, &mut on_record, &held_stop, deadline, (on_started, spawn), &settle,
+        (invocation, gate), &mut on_record, &held_stop, deadline, on_started, &settle,
     ));
     image_input::within_acceptance(child, || turn.lock().unwrap().0.expire(), hold, stop).await
 }
@@ -204,7 +205,10 @@ async fn run_image_turn<H: HeldPrompt>(
 ) -> (H, Result<Exit>) {
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let exit = run_held(run, &mut held, command, state, (Some(&mut started), None), readings, record).await;
+    // The mode takes no images.
+    let gate = StartGate::never_in_local_only(run.local_only, "This image run");
+    let (argv, cwd) = command;
+    let exit = run_held(run, &mut held, (argv, cwd, gate), state, Some(&mut started), readings, record).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     let exit = exit.map_err(|error| {
         error.code().and_then(|code| held.limited(code, &state.decoder, run.stop)).map_or(error, Into::into)
@@ -296,7 +300,13 @@ pub(super) async fn send_held(
     let proof = (local_only != LocalOnly::Off).then(|| Proof::local_only(&command));
     let proving = proof.is_some();
     let unproven = proof.as_ref().map(Proof::unproven);
-    let start = admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
+    let admitted = admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
+    // The chat of the mode is checked at the same place, right before the
+    // process: on the spawner thread, so that nothing comes between.
+    let gate = match state.chat.clone() {
+        Some(chat) => admitted.and(Box::new(move || chat.confirm())),
+        None => admitted,
+    };
     let mut held = claude_session::guarded::GuardedTurn::new(hold, proof, &run.request.prompt);
     let env = if usage {
         claude_session::guarded::environment(restricted_environment())
@@ -304,12 +314,7 @@ pub(super) async fn send_held(
         restricted_environment()
     };
     let writer = state.writer.clone();
-    // The chat of the mode is also checked before its process starts. The
-    // spawner asks right before it, on its own thread, so the file work is not
-    // moved elsewhere: that would leave a gap between check and start.
-    let spawn = state.chat.clone().map(|chat| Box::new(move || chat.confirm()) as InputGate);
-    let start = (None, spawn);
-    let turn = run_held(run, &mut held, (&command, cwd), state, start, &readings, |held, line, state| {
+    let turn = run_held(run, &mut held, (&command, cwd, gate), state, None, &readings, |held, line, state| {
         let writer = writer.clone();
         held.record(
             line,
@@ -317,7 +322,7 @@ pub(super) async fn send_held(
             |line| run_record(state, line, stop, deadline),
         )
     });
-    let exit = CHILD_ENVIRONMENT.scope(env, gated(start, turn)).await;
+    let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     if held.verified() {
         state.auth_source = Some(AuthSource::Subscription);

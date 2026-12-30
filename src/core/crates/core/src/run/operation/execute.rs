@@ -2,6 +2,7 @@
 //! request, prepare its launch, admit the CLI and account, settle the usage
 //! guard, and only then send the prompt.
 
+use crate::system::process::StartGate;
 use crate::base::failure::{Failure, Result};
 use crate::providers::{
     EventKind, FileOperand, Launch, Provider, RunLaunch, Session, claude_launch, claude_session, codex_app_server,
@@ -204,7 +205,12 @@ async fn send_plain(
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let (command, gate, readings) = settled.into_parts();
     // The readings must still hold when the process starts.
-    let gate = gate.map(|gate| Box::new(gate) as InputGate);
+    // A Claude run of the mode is held and never comes here.
+    let start = StartGate::never_in_local_only(run.local_only, "This run");
+    let gate = match gate {
+        Some(gate) => start.and(Box::new(gate)),
+        None => start,
+    };
     let invocation = Invocation {
         argv: &command,
         cwd,
@@ -214,8 +220,8 @@ async fn send_plain(
         label: hook_label!("run"),
     };
     let mut on_record = |record: &[u8]| run_record(state, record, stop, deadline);
-    let exit = crate::system::process::run_child_gated(
-        invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
+    let exit = crate::system::process::run_child(
+        (invocation, gate), &mut on_record, stop, deadline, Some(&mut started),
     ).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     settle_plain(run, state, exit?).await

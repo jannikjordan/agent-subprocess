@@ -546,14 +546,14 @@ mod tests {
             )
         };
         let outcome = run_child(
-            Invocation {
+            (Invocation {
                 argv: &argv,
                 cwd: root.path(),
                 input: HeldTurn::start(),
                 interactive: true,
                 records: RecordMode::LongJson(limit),
                 label: "image-held-turn-test",
-            },
+            }, crate::system::process::StartGate::outside_local_only()),
             &mut on_record,
             &stop,
             deadline,

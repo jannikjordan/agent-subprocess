@@ -163,14 +163,14 @@ pub(crate) async fn plist_json(
     let argv = ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", "-"].map(Into::into);
     let mut json = Vec::new();
     let exit = process::run_child_in(
-        Invocation {
+        (Invocation {
             argv: &argv,
             cwd: Path::new("/"),
             input,
             interactive: false,
             records: RecordMode::Text,
             label: hook_label!("plist-convert"),
-        },
+        }, StartGate::outside_local_only()),
         &mut |record: &[u8]| {
             if json.len() + record.len() > MAX_FILE {
                 return Err(failed());

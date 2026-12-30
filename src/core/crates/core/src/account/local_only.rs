@@ -14,7 +14,7 @@ use crate::rules::local_only::refused;
 use crate::screening::user_cli::screen::Screen;
 use crate::screening::user_cli::screen::claude::parse;
 use crate::system::policy::LocalOnly;
-use crate::system::process::{InputGate, Stop, before_stop, bounded_fs, restricted_environment};
+use crate::system::process::{InputGate, StartGate, Stop, before_stop, bounded_fs, restricted_environment};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -44,9 +44,9 @@ pub(crate) async fn admit_start(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-) -> Result<Option<InputGate>> {
+) -> Result<StartGate> {
     if local_only == LocalOnly::Off {
-        return Ok(None);
+        return Ok(StartGate::outside_local_only());
     }
     let profile = Provider::Claude
         .store(&restricted_environment(), cwd)
@@ -64,7 +64,26 @@ pub(crate) async fn admit_start(
     let sources = before_stop(read, stop, deadline)
         .await??
         .map_err(|failure| unread(function, failure))?;
-    judge_sources(function, sources, fixture, stop, deadline).await.map(Some)
+    let gate = judge_sources(function, sources, fixture, stop, deadline).await?;
+    #[cfg(test)]
+    let gate = noted(function, gate);
+    Ok(StartGate::checked(gate))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The function of every start whose gate the spawner asked.
+    pub(crate) static TEST_ASKED_STARTS: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
+}
+
+/// A test counts the gates that reach the spawner against the processes.
+#[cfg(test)]
+fn noted(function: &'static str, mut gate: InputGate) -> InputGate {
+    let Ok(asked) = TEST_ASKED_STARTS.try_with(Clone::clone) else { return gate };
+    Box::new(move || {
+        asked.lock().unwrap().push(function);
+        gate()
+    })
 }
 
 fn unread(function: &str, failure: Failure) -> Failure {

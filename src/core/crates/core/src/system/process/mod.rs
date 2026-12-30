@@ -56,12 +56,12 @@ pub(crate) use options::{
 };
 #[cfg(test)]
 pub(crate) use options::{TEST_COMPLETION_READ, TEST_DELAYED_READ_LABEL, TEST_FIRST_READ_DELAY, TEST_RECORD_PAUSE};
-pub use options::{Invocation, RecordHandler, Reply, Spec, command};
+pub use options::{Invocation, RecordHandler, Reply, Spec, StartGate, command};
 use run::CleanupNotice;
 #[cfg(test)]
 pub(crate) use run::{TEST_SPAWN_REPLY_DELAY, TEST_UNCONFIRMED_CLEANUP};
 pub use run::{Exit, Output, run_child};
-pub(crate) use run::{run_child_gated, run_child_in, run_child_with_settlement};
+pub(crate) use run::{run_child_in, run_child_with_settlement};
 pub(crate) use session::{
     CloseDiagnostic, Closed, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
     with_session_child_diagnostics,
@@ -71,7 +71,6 @@ pub use settle::{settle_operation, settle_orphans};
 use settle::observe_settlement;
 use settle::{cleanup, cleanup_with_notice, poll_until};
 pub use spawn::start_spawner;
-pub(crate) use spawn::gated;
 #[cfg(test)]
 pub(crate) use spawn::start_test_spawner;
 use spawn::{spawn_contained_with_status, start};

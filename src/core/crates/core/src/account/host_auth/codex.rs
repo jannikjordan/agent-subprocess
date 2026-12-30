@@ -1,5 +1,6 @@
 //! Codex account operations over one contained App Server per exchange.
 
+use crate::system::process::StartGate;
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status, interruption};
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
@@ -364,7 +365,7 @@ async fn exchange(
         .verify_store("auth-verify-launch", move || store.verify_launch_path())
         .await?;
     process::with_auth_child(
-        spec,
+        (spec, StartGate::outside_local_only()),
         operation.stop,
         probe_deadline,
         |input, output| async move {

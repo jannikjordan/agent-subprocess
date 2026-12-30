@@ -170,7 +170,7 @@ async fn a_start_reads_the_folder_of_the_process_and_only_in_the_mode() {
             let refused = admit_start(ON, "Test", &folder, &stop, deadline).await;
             assert_eq!(refused.err().unwrap().code(), Some("local_only_refused"));
             let off = admit_start(LocalOnly::Off, "Test", &folder, &stop, deadline).await;
-            assert!(off.unwrap().is_none());
+            assert!(off.unwrap().is_open());
         })
         .await;
 }

@@ -1,5 +1,6 @@
 //! The process of a session: launch, reopen and close.
 
+use crate::system::process::StartGate;
 use super::*;
 
 impl Adapter for Claude {
@@ -227,7 +228,7 @@ impl Claude {
         let (spec, pinned) = self.spec(settings, &selection);
         let initialized = AtomicBool::new(false);
         if settings.configured.is_some() {
-            process::with_one_turn_child(spec, stop, startup, |stdin, stdout| {
+            process::with_one_turn_child((spec, StartGate::outside_local_only()), stop, startup, |stdin, stdout| {
                 Connection::new(settings, events, &self.store, pinned, stdin, stdout).exchange(
                     controls,
                     startup,
@@ -238,7 +239,7 @@ impl Claude {
             return Ok(Next::Close);
         }
         process::with_session_child_diagnostics(
-            spec,
+            (spec, StartGate::outside_local_only()),
             stop,
             startup,
             |stdin, stdout| {

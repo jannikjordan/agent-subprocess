@@ -1,5 +1,6 @@
 //! The validator runs in a separate contained invocation of the core.
 
+use crate::system::process::StartGate;
 use super::{Image, MAX_ENCODED, digit, parse};
 use crate::base::failure::{Failure, Result};
 use crate::system::process::{Exit, Invocation, RecordMode, Reply, Stop, run_child_with_settlement, settle_orphans};
@@ -115,18 +116,18 @@ pub(crate) async fn validate(
     };
     let batch = (Instant::now() + BATCH_LIMIT).min(deadline);
     let exit = run_child_with_settlement(
-        Invocation {
+        (Invocation {
             argv: &argv,
             cwd,
             input: serde_json::to_vec(images).map_err(|_| failed())?,
             interactive: false,
             records: RecordMode::BoundedJson(1024),
             label: hook_label!("image-validator"),
-        },
+        }, StartGate::outside_local_only()),
         &mut collect,
         stop,
         batch,
-        (None, None),
+        None,
         &|primary, exit| {
             let failure = validation_failure(primary, exit, reply.lock().unwrap().is_some(), batch == deadline);
             cleanup.image_unsettled(failure.as_ref(), Vec::new());
@@ -181,14 +182,14 @@ pub(crate) async fn validate_outputs(
     for image in images {
         let mut accepted = false;
         let exit = crate::system::process::run_child(
-            Invocation {
+            (Invocation {
                 argv: &argv,
                 cwd,
                 input: std::fs::read(image).map_err(|_| failed())?,
                 interactive: false,
                 records: RecordMode::BoundedJson(1024),
                 label: hook_label!("image-validator"),
-            },
+            }, StartGate::outside_local_only()),
             &mut |_: &[u8]| {
                 accepted = true;
                 Ok(Reply::Nothing)

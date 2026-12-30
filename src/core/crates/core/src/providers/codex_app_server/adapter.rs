@@ -20,6 +20,7 @@ pub(super) use failures::{
 };
 pub(super) use turn::turn_id;
 
+use crate::system::process::StartGate;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -314,7 +315,7 @@ impl AppServer {
                 connection.drive(controls, &self.store, close_by, diagnostic).await
             };
             let session =
-                process::with_session_child(spec, stop, startup, exchange, |next| match next {
+                process::with_session_child((spec, StartGate::outside_local_only()), stop, startup, exchange, |next| match next {
                     Next::Close | Next::Drained if self.configured => {
                         Some(*close_by.get_or_init(|| one_turn_close(events, diagnostic)))
                     }

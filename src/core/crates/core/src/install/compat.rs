@@ -4,8 +4,9 @@
 //! The binary's help must declare the options of every launch, except for
 //! hidden options with separate qualification.
 
+use crate::system::process::StartGate;
 use crate::base::failure::{Error, Failure, Result};
-use crate::system::process::{Exit, Invocation, Reply, Stop, command, gated, run_child};
+use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
 use crate::providers::{Launch, Provider, local_only_arguments};
 use crate::account::local_only::admit_start;
 use crate::system::policy::LocalOnly;
@@ -518,7 +519,7 @@ impl<'a> Installation<'a> {
                 admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
                 local_only_arguments(self.local_only),
             ),
-            Provider::Codex => (None, Vec::new()),
+            Provider::Codex => (StartGate::outside_local_only(), Vec::new()),
         };
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
@@ -541,7 +542,7 @@ impl<'a> Installation<'a> {
                 "help"
             }),
         };
-        let exit = gated(gate, run_child(invocation, &mut collect, self.stop, deadline, None))
+        let exit = run_child((invocation, gate), &mut collect, self.stop, deadline, None)
             .await?
             .complete()?;
         Ok((exit, output))

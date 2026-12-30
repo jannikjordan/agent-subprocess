@@ -8,6 +8,7 @@ use super::*;
 use crate::providers::claude_session::app_tools::complete_provenance;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
+use crate::account::local_only::TEST_ASKED_STARTS;
 use crate::system::policy::Asked;
 use std::fs;
 use std::ffi::OsString;
@@ -125,8 +126,12 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
         Ok((writer.clone(), move || drop(sender)))
     });
     let run = process::CHILD_ENVIRONMENT.scope(fake.environment(), Box::pin(serve));
+    let asked: std::sync::Arc<std::sync::Mutex<Vec<&str>>> = Default::default();
+    let run = TEST_ASKED_STARTS.scope(asked.clone(), run);
     let code = crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope([2, 1, 353], run).await;
     assert_eq!(code, 0);
+    let processes = fake.observed().iter().filter(|row| row["argv"].is_array()).count();
+    assert_eq!(asked.lock().unwrap().len(), processes, "{asked:?}");
     let result = writer.take_finished_for_test().unwrap()["result"].clone();
     (result, fake.observed())
 }

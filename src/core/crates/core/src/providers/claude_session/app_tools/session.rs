@@ -3,6 +3,7 @@
 //! The [`Guard`] checks every frame first. The ordinary Claude [`Connection`]
 //! then handles prompts, turn events, interrupts and close.
 
+use crate::system::process::StartGate;
 use std::sync::atomic::AtomicBool;
 use crate::base::failure::Error;
 use crate::base::time::at;
@@ -162,7 +163,7 @@ impl AppSession {
                 label: hook_label!("session"),
             };
             process::with_session_child_diagnostics(
-                spec,
+                (spec, StartGate::outside_local_only()),
                 stop,
                 startup,
                 |stdin, stdout| async {

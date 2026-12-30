@@ -1,5 +1,6 @@
 //! The contained probes and destination checks that install and update share.
 
+use crate::system::process::StartGate;
 use super::transport;
 use crate::base::failure::{Error, Failure};
 use crate::system::platform;
@@ -170,7 +171,7 @@ pub(super) async fn vendor_command(
     let progress = process::AuthProgress::QuietObserved;
     #[cfg(not(target_os = "macos"))]
     let progress = process::AuthProgress::Quiet;
-    process::run_auth_command(spec, stop, deadline, progress)
+    process::run_auth_command((spec, StartGate::outside_local_only()), stop, deadline, progress)
         .await
         .map_err(|error| safe_error(error, failure("installer_execution_failed")))
 }
@@ -271,14 +272,14 @@ impl Context<'_> {
     ) -> Result<String, Failure> {
         let mut line = None;
         let output = process::run_child_in(
-            Invocation {
+            (Invocation {
                 argv,
                 cwd: self.cwd,
                 input: vec![],
                 interactive: false,
                 records: RecordMode::Text,
                 label,
-            },
+            }, StartGate::outside_local_only()),
             &mut |record: &[u8]| {
                 if !keep(record)
                     || line.is_some() && argv.get(2).is_some_and(|arg| arg == "--version")

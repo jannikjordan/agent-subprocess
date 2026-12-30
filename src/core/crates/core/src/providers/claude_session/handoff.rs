@@ -1,3 +1,4 @@
+use crate::system::process::StartGate;
 use crate::base::failure::Failure;
 use crate::system::process::{self, Invocation, Reply, Stop};
 use crate::providers::{Shape, parse_value};
@@ -79,7 +80,7 @@ async fn active(
     };
     let output = Mutex::new(Vec::new());
     process::run_child_in(
-        invocation,
+        (invocation, StartGate::outside_local_only()),
         &mut |line| {
             let mut output = output.lock().unwrap();
             if output.len() + line.len() > LIST_BYTES {

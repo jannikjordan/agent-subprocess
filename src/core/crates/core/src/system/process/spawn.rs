@@ -3,7 +3,6 @@
 use crate::base::failure::{Error, Failure, Result};
 #[cfg(debug_assertions)]
 use crate::base::hooks;
-use std::future::Future;
 use std::io;
 use std::sync::mpsc as sync_mpsc;
 use std::sync::OnceLock;
@@ -12,8 +11,8 @@ use tokio::time::Instant;
 #[cfg(test)]
 use super::TEST_SPAWN_REPLY_DELAY;
 use super::{
-    AUTH_VERIFICATION_UNSAFE, CHECK_RUN_ARGUMENTS, Child, CleanupNotice, GRACE, InputGate, Spec,
-    StartFailure, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, sys,
+    AUTH_VERIFICATION_UNSAFE, CHECK_RUN_ARGUMENTS, Child, CleanupNotice, GRACE, Spec,
+    StartFailure, StartGate, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, sys,
 };
 
 type SpawnRequest = (
@@ -21,7 +20,7 @@ type SpawnRequest = (
     StdioMode,
     Stop,
     Instant,
-    Option<InputGate>,
+    StartGate,
     oneshot::Sender<Result<Child>>,
 );
 
@@ -49,7 +48,7 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
                     Err(Failure::cancelled().into())
                 } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
                     Err(Failure::timeout().into())
-                } else if let Some(Err(failure)) = gate.map(|mut gate| gate()) {
+                } else if let Err(failure) = gate.ask() {
                     Err(failure.into())
                 } else {
                     sys::spawn(&spec, mode)
@@ -91,41 +90,13 @@ pub(crate) fn start_test_spawner() {
     });
 }
 
-tokio::task_local! {
-    static SPAWN_GATE: std::sync::Arc<std::sync::Mutex<InputGate>>;
-}
-
-/// Run `run` and ask `gate` again right before any process it starts. Without
-/// a gate nothing changes.
-pub(crate) async fn gated<T>(gate: Option<InputGate>, run: impl Future<Output = T>) -> T {
-    // Boxed: a whole operation held inline overflows the stack of a small thread.
-    let run = Box::pin(run);
-    match gate {
-        Some(gate) => SPAWN_GATE.scope(std::sync::Arc::new(std::sync::Mutex::new(gate)), run).await,
-        None => run.await,
-    }
-}
-
-/// The gate of the start itself, after the one of its scope.
-fn with_scoped_gate(gate: Option<InputGate>) -> Option<InputGate> {
-    let Ok(scoped) = SPAWN_GATE.try_with(Clone::clone) else {
-        return gate;
-    };
-    let mut gate = gate;
-    Some(Box::new(move || {
-        (scoped.lock().unwrap_or_else(std::sync::PoisonError::into_inner))()?;
-        gate.as_mut().map_or(Ok(()), |gate| gate())
-    }))
-}
-
 fn request_spawn(
     spec: Spec,
     mode: StdioMode,
     stop: Stop,
     deadline: Instant,
-    gate: Option<InputGate>,
+    gate: StartGate,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
-    let gate = with_scoped_gate(gate);
     let (reply, receiver) = oneshot::channel();
     let spawner = SPAWNER
         .get()
@@ -146,7 +117,7 @@ pub(super) async fn start(
     deadline: Instant,
     mode: StdioMode,
     notice: Option<&CleanupNotice<'_>>,
-    gate: Option<InputGate>,
+    gate: StartGate,
 ) -> std::result::Result<Child, StartFailure> {
     let report_spawn = || {
         let primary = if stop.is_set() {
@@ -200,7 +171,7 @@ pub(super) async fn spawn_contained_with_status(
     deadline: Instant,
     mode: StdioMode,
     unconfirmed: Option<&(dyn Fn() + Sync)>,
-    gate: Option<InputGate>,
+    gate: StartGate,
 ) -> std::result::Result<Child, StartFailure> {
     let missing_confirmation = || {
         if mode == StdioMode::GuiAuth {

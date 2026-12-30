@@ -253,7 +253,7 @@ async fn beside_servers<T, Fut: Future<Output = Result<T>>>(
         };
         let revoke = server::Revoke(fence);
         servers.push(Some(Box::pin(process::with_server_child(
-            app,
+            (app, StartGate::outside_local_only()),
             &halted,
             startup,
             move |input, output| async move {

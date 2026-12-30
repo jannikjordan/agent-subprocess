@@ -6,7 +6,7 @@ use tokio::time::Instant;
 #[cfg(target_os = "macos")]
 use super::GRACE;
 use super::{
-    Spec, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, settle_orphans,
+    Spec, StartGate, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, settle_orphans,
     spawn_contained_with_status,
 };
 #[cfg(debug_assertions)]
@@ -42,7 +42,7 @@ pub(crate) enum AuthProgress<'a> {
 
 /// Run a contained authentication command without installing stream readers.
 pub(crate) async fn run_auth_command(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     progress: AuthProgress<'_>,
@@ -111,7 +111,7 @@ pub(crate) async fn run_auth_command(
             settle_orphans(deadline).await.map_err(|_| unsafe_cleanup())
         }
     };
-    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, None).await {
+    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, gate).await {
         Ok(child) => child,
         Err(failure) => {
             settle().await?;
@@ -189,7 +189,7 @@ pub(crate) async fn run_auth_command(
 
 #[cfg(debug_assertions)]
 pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
-    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, None).await {
+    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, StartGate::outside_local_only()).await {
         stop.wait().await;
         cleanup(&mut child).await;
     }

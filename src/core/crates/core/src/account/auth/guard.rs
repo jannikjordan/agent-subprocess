@@ -78,7 +78,7 @@ pub(super) async fn run_probe(
         cleanup.probe_unsettled(failure, Vec::new());
     };
     let outcome = run_child_with_settlement(
-        invocation, collect, stop, deadline, (None, None), &report,
+        (invocation, gate), collect, stop, deadline, None, &report,
     ).await;
     let outcome = outcome.and_then(|exit| exit.complete());
     let primary = match &outcome { Err(Error::Fail(failure)) => Some(failure), _ => None };
