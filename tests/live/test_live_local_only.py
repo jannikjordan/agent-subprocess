@@ -272,13 +272,12 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
                 run = await client.run(self.request(OK))
                 app = await client.run(self.app_request(OK))
                 facts["status"], facts["run"] = status.status, [run.error.code, app.error.code]
-                facts["run_refused_for_the_account"] = ["subscription" in result.error.message for result in (run, app)]
                 facts["markers"] = sorted(path.name for path in markers.iterdir())
                 facts["recorded"] = fixture.recorded(self.log)
                 self.assertEqual((status.status, run.status, app.status, facts["markers"]),
                                  ("signed_out", "failed", "failed", []))
                 self.assertEqual(facts["recorded"]["prompts"], 0)
-                self.assertEqual(facts["run_refused_for_the_account"], [True, True], "refused by another rule")
+                self.assertEqual(facts["run"], ["auth_required"] * 2, "refused by another rule")
 
     async def test_organization_cache(self):
         """Row 4: a made-up cache with a hook refuses before any Claude start."""
