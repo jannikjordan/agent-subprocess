@@ -92,22 +92,22 @@ class Refused(unittest.IsolatedAsyncioTestCase):
     async def test_the_sign_in_facts_of_a_listing(self):
         entries = await self.client().list_providers(operation="auth")
         for entry in entries:
-            self.assertEqual((entry.error.code, entry.installer.reason), (CODE, "local_only"))
-            statuses = entry.feature_status(operation="auth")
-            self.assertEqual({status.code for status in statuses}, {CODE}, statuses)
+            self.assertEqual(entry.installer.reason, "local_only")
+            codes = {status.name: status.code for status in entry.feature_status(operation="auth")}
+            self.assertEqual(codes["browser_sign_in"], CODE, entry.provider)
+        self.assertEqual((entries[0].provider, entries[0].error.code), ("codex", CODE))
         self.assert_nothing_started()
 
     async def test_feature_status_gives_the_reason_of_the_start(self):
-        for provider in PROVIDERS:
-            entries = await self.client().list_providers(operation="run")
-            entry = next(entry for entry in entries if entry.provider == provider)
-            result = await self.client().run(RunRequest(provider, self.folder, Prompt.text("Hi")))
-            asked = (entry.feature_status(operation="run"), entry.feature_status(selected=("reports",)),
-                     entry.feature_status(operation="run", selected=("max_turns",)))
-            for statuses in asked:
-                # The row `interactive` stands for a chat, which is refused for its own rule.
-                self.assertEqual({(status.code, status.message) for status in statuses if status.name != "interactive"},
-                                 {(CODE, result.error.message)})
+        entries = await self.client().list_providers(operation="run")
+        entry = next(entry for entry in entries if entry.provider == "codex")
+        result = await self.client().run(RunRequest("codex", self.folder, Prompt.text("Hi")))
+        asked = (entry.feature_status(operation="run"), entry.feature_status(selected=("reports",)),
+                 entry.feature_status(operation="run", selected=("max_turns",)))
+        for statuses in asked:
+            # The row `interactive` stands for a chat, which is refused for its own rule.
+            reasons = {(status.code, status.message) for status in statuses if status.name != "interactive"}
+            self.assertEqual(reasons, {(CODE, result.error.message)})
         self.assert_nothing_started()
 
     async def test_the_check_before_a_run_answers_as_the_start(self):

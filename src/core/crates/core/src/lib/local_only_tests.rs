@@ -15,21 +15,23 @@ use std::path::Path;
 use std::rc::Rc;
 use tokio::sync::mpsc;
 
-/// One request of every kind that can start a process.
+/// One refused request of every kind that can start a process. Each is Codex,
+/// a browser sign-in or host maintenance, which the mode does not offer.
 const REQUESTS: [&str; 7] = [
-    r#"{"type":"run","run_id":"r","provider":"claude","cwd":"/","prompt":"Hi","permissions":"prompt_only","deadline_seconds":30.0}"#,
-    r#"{"type":"open_session","session_ref":"s","provider":"claude","cwd":"/"}"#,
-    r#"{"type":"auth","auth_id":"a","provider":"claude","action":"status","deadline_seconds":30.0}"#,
-    r#"{"type":"auth","auth_id":"a","provider":"codex","action":"sign_out","deadline_seconds":30.0}"#,
+    r#"{"type":"run","run_id":"r","provider":"codex","cwd":"/","prompt":"Hi","permissions":"prompt_only","deadline_seconds":30.0}"#,
+    r#"{"type":"open_session","session_ref":"s","provider":"codex","cwd":"/"}"#,
+    r#"{"type":"auth","auth_id":"a","provider":"codex","action":"status","deadline_seconds":30.0}"#,
+    r#"{"type":"auth","auth_id":"a","provider":"claude","action":"sign_in","method":"browser","deadline_seconds":30.0}"#,
     r#"{"type":"workspace_trust","operation_id":"o","provider":"claude","folder":"/","action":"inspect","deadline_seconds":30.0,"maintenance_window":false}"#,
     r#"{"type":"install_cli","operation_id":"o","provider":"claude","deadline_seconds":30.0}"#,
     r#"{"type":"cli_update","operation_id":"o","provider":"claude","action":"check","deadline_seconds":30.0}"#,
 ];
 
-/// A listing with every launch an SDK can ask for.
+/// A listing with every launch an SDK can ask for. Claude is named with an
+/// extra argument, so that the mode refuses both entries.
 const LISTINGS: [&str; 2] = [
-    r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"run","include_usage":true,"include_models":true}"#,
-    r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"auth","include_usage":false,"operation_facts_v1":true}"#,
+    r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"run","include_usage":true,"include_models":true,"executables":{"claude":["/bin/sh","-x"]}}"#,
+    r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"auth","include_usage":false,"operation_facts_v1":true,"executables":{"claude":["/bin/sh","-x"]}}"#,
 ];
 
 /// A root of this user that holds a policy file which turns the mode on.
