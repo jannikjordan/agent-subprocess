@@ -6,7 +6,7 @@ use tokio::time::Instant;
 #[cfg(target_os = "macos")]
 use super::GRACE;
 use super::{
-    Spec, StartGate, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, settle_orphans,
+    Child, Spec, StartGate, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, settle_orphans,
     spawn_contained_with_status,
 };
 #[cfg(debug_assertions)]
@@ -40,30 +40,44 @@ pub(crate) enum AuthProgress<'a> {
     },
 }
 
-/// Run a contained authentication command without installing stream readers.
-pub(crate) async fn run_auth_command(
-    (spec, gate): (Spec, StartGate),
-    stop: &Stop,
-    deadline: Instant,
-    progress: AuthProgress<'_>,
-) -> Result<()> {
-    let (mode, started, execution_possible, cleanup_unsafe) = match progress {
-        AuthProgress::Quiet => (StdioMode::Null, None, None, None),
-        #[cfg(target_os = "macos")]
-        AuthProgress::QuietObserved => (StdioMode::ObservedNull, None, None, None),
-        AuthProgress::Terminal(started) => (StdioMode::Terminal, Some(started), None, None),
-        AuthProgress::Gui {
-            confirmed,
+/// How the command runs and what its caller wants to hear while it does.
+struct Launch<'a> {
+    mode: StdioMode,
+    started: Option<&'a dyn Fn() -> Result<()>>,
+    execution_possible: Option<&'a std::cell::Cell<bool>>,
+    cleanup_unsafe: Option<&'a (dyn Fn(Failure) + Sync)>,
+}
+
+impl<'a> Launch<'a> {
+    fn of(progress: AuthProgress<'a>) -> Self {
+        let (mode, started, execution_possible, cleanup_unsafe) = match progress {
+            AuthProgress::Quiet => (StdioMode::Null, None, None, None),
+            #[cfg(target_os = "macos")]
+            AuthProgress::QuietObserved => (StdioMode::ObservedNull, None, None, None),
+            AuthProgress::Terminal(started) => (StdioMode::Terminal, Some(started), None, None),
+            AuthProgress::Gui {
+                confirmed,
+                execution_possible,
+                cleanup_unsafe,
+            } => (
+                StdioMode::GuiAuth,
+                Some(confirmed),
+                Some(execution_possible),
+                Some(cleanup_unsafe),
+            ),
+        };
+        Self {
+            mode,
+            started,
             execution_possible,
             cleanup_unsafe,
-        } => (
-            StdioMode::GuiAuth,
-            Some(confirmed),
-            Some(execution_possible),
-            Some(cleanup_unsafe),
-        ),
-    };
-    let fixed = |error: Error| match error {
+        }
+    }
+}
+
+/// The failure an app gets for a command that could not run.
+fn fixed(error: Error) -> Failure {
+    match error {
         Error::Fail(failure)
             if matches!(
                 failure.code,
@@ -76,87 +90,93 @@ pub(crate) async fn run_auth_command(
             "auth_flow_failed",
             "Claude Code could not run the authentication command.",
         ),
-    };
-    let unsafe_cleanup = || {
+    }
+}
+
+/// What a cleanup that cannot be proven means, and who has to hear it early.
+struct UnsafeCleanup<'a> {
+    mode: StdioMode,
+    report: Option<&'a (dyn Fn(Failure) + Sync)>,
+    reported: std::sync::atomic::AtomicBool,
+}
+
+impl UnsafeCleanup<'_> {
+    fn failure(&self) -> Failure {
         #[cfg(target_os = "macos")]
-        let observed_installer = mode == StdioMode::ObservedNull;
+        let observed_installer = self.mode == StdioMode::ObservedNull;
         #[cfg(not(target_os = "macos"))]
         let observed_installer = false;
-        let code = if mode == StdioMode::GuiAuth || observed_installer {
+        let code = if self.mode == StdioMode::GuiAuth || observed_installer {
             "auth_cleanup_unsafe"
         } else {
             "auth_flow_failed"
         };
         Failure::new(code, AUTH_VERIFICATION_UNSAFE)
-    };
-    let unsafe_reported = std::sync::atomic::AtomicBool::new(false);
-    let notify = || {
-        if let Some(report) = cleanup_unsafe
-            && !unsafe_reported.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Report it once.
+    fn notify(&self) {
+        if let Some(report) = self.report
+            && !self.reported.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            report(unsafe_cleanup());
+            report(self.failure());
         }
-    };
-    let notice = cleanup_unsafe.map(|_| &notify as &(dyn Fn() + Sync));
-    let settle = || async {
-        if notice.is_some() {
+    }
+
+    /// Settle the orphans. A listener is told at once, then this waits for them.
+    async fn settle(&self, deadline: Instant) -> std::result::Result<(), Failure> {
+        if self.report.is_some() {
             while settle_orphans(Instant::now()).await.is_err() {
-                notify();
+                self.notify();
             }
-            if unsafe_reported.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(unsafe_cleanup());
+            if self.reported.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(self.failure());
             }
             Ok(())
         } else {
-            settle_orphans(deadline).await.map_err(|_| unsafe_cleanup())
+            settle_orphans(deadline).await.map_err(|_| self.failure())
         }
-    };
-    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, gate).await {
-        Ok(child) => child,
-        Err(failure) => {
-            settle().await?;
-            return Err(fixed(failure.error).into());
-        }
-    };
-    let result = async {
-        let check = || {
-            if stop.is_set() {
-                return Err(Failure::cancelled());
-            }
-            check_deadline(deadline)
-        };
-        check()?;
-        before_stop(child.tree.start(), stop, deadline).await??;
-        if mode != StdioMode::GuiAuth {
-            check()?;
-        }
-        if let Some(started) = started {
-            started()?;
-        }
-        let code = before_stop(child.tree.wait(), stop, deadline).await?;
-        check()?;
-        if code != 0 {
-            return Err(Failure::new(
-                "auth_flow_failed",
-                "Claude Code authentication command exited unsuccessfully.",
-            )
-            .into());
-        }
-        Ok(())
     }
-    .await;
-    if let Some(possible) = execution_possible {
-        possible.set(child.tree.execution_possible());
+}
+
+/// Let the started command run to its exit.
+async fn attend(
+    child: &mut Child,
+    mode: StdioMode,
+    started: Option<&dyn Fn() -> Result<()>>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    let check = || {
+        if stop.is_set() {
+            return Err(Failure::cancelled());
+        }
+        check_deadline(deadline)
+    };
+    check()?;
+    before_stop(child.tree.start(), stop, deadline).await??;
+    if mode != StdioMode::GuiAuth {
+        check()?;
     }
-    cleanup_with_notice(&mut child, notice).await;
-    #[cfg(target_os = "macos")]
-    let restoration = child.tree.restore_terminal();
-    let orphans = settle().await;
-    #[cfg(not(target_os = "macos"))]
-    let restoration = child.tree.restore_terminal();
-    orphans.map_err(|_| unsafe_cleanup())?;
-    #[cfg(target_os = "macos")]
-    let verification_safe = if mode == StdioMode::ObservedNull {
+    if let Some(started) = started {
+        started()?;
+    }
+    let code = before_stop(child.tree.wait(), stop, deadline).await?;
+    check()?;
+    if code != 0 {
+        return Err(Failure::new(
+            "auth_flow_failed",
+            "Claude Code authentication command exited unsuccessfully.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// True once every descendant the core saw is gone.
+#[cfg(target_os = "macos")]
+async fn descendants_gone(child: &mut Child, mode: StdioMode, stop: &Stop, deadline: Instant) -> bool {
+    if mode == StdioMode::ObservedNull {
         // The installer can receive a stop while it waits on an escaped child.
         // Report unsafe cleanup before the SDK watchdog ends the core.
         tokio::select! {
@@ -172,10 +192,50 @@ pub(crate) async fn run_auth_command(
             .tree
             .wait_for_observed_descendants(deadline + GRACE)
             .await
+    }
+}
+
+/// Run a contained authentication command without installing stream readers.
+pub(crate) async fn run_auth_command(
+    (spec, gate): (Spec, StartGate),
+    stop: &Stop,
+    deadline: Instant,
+    progress: AuthProgress<'_>,
+) -> Result<()> {
+    let Launch {
+        mode,
+        started,
+        execution_possible,
+        cleanup_unsafe,
+    } = Launch::of(progress);
+    let unsafe_cleanup = UnsafeCleanup {
+        mode,
+        report: cleanup_unsafe,
+        reported: std::sync::atomic::AtomicBool::new(false),
     };
+    let notify = || unsafe_cleanup.notify();
+    let notice = cleanup_unsafe.map(|_| &notify as &(dyn Fn() + Sync));
+    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, gate).await {
+        Ok(child) => child,
+        Err(failure) => {
+            unsafe_cleanup.settle(deadline).await?;
+            return Err(fixed(failure.error).into());
+        }
+    };
+    let result = attend(&mut child, mode, started, stop, deadline).await;
+    if let Some(possible) = execution_possible {
+        possible.set(child.tree.execution_possible());
+    }
+    cleanup_with_notice(&mut child, notice).await;
     #[cfg(target_os = "macos")]
-    if !verification_safe {
-        return Err(unsafe_cleanup().into());
+    let restoration = child.tree.restore_terminal();
+    let orphans = unsafe_cleanup.settle(deadline).await;
+    #[cfg(not(target_os = "macos"))]
+    let restoration = child.tree.restore_terminal();
+    orphans.map_err(|_| unsafe_cleanup.failure())?;
+    #[cfg(target_os = "macos")]
+    if !descendants_gone(&mut child, mode, stop, deadline).await {
+        return Err(unsafe_cleanup.failure().into());
     }
     if restoration.is_err() {
         return Err(Failure::new(

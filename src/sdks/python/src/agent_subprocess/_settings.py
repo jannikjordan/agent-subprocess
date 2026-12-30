@@ -24,11 +24,10 @@ from typing import TypeVar
 from . import _protocol_tables as _tables
 from ._models import (
     MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest, SubAgents,
+    _text_for_images,
 )
 from ._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
-# Text beyond this goes as its length; the frame schema's `$long` minimum.
-_LONG_BYTES = 64 * 1024
 # Far above every limit of a setting, so a longer or deeper value is refused
 # by the core whether or not the rest of it is read.
 _MOST_ENTRIES = 1024
@@ -235,7 +234,7 @@ def _text(value: str) -> object:
         size = len(str.encode(value))
     except UnicodeEncodeError:
         return {"$invalid": "text", **nul}
-    if size > _LONG_BYTES:
+    if size > _tables.CHECK_LONG_BYTES:
         return {"$long": size, **nul}
     return value if type(value) is str else {"$text": str.__str__(value)}
 
@@ -255,7 +254,7 @@ def _prompt(value: object) -> object:
         return {"$present": True}
     content = value.content
     try:
-        usable = content.strip() and "\0" not in content and len(content.encode()) <= MAX_PROMPT_BYTES
+        usable = _text_for_images(content) and len(content.encode()) <= MAX_PROMPT_BYTES
     except UnicodeError:
         usable = False
     return {**({"$present": True} if usable else _INVALID), "images": True}

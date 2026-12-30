@@ -77,6 +77,7 @@ pub(super) async fn execute(
                     Exchange {
                         action: id.action,
                         method: request.method,
+                        include_identity: request.asks_identity(),
                         deadline,
                         stop: events.stop,
                         emit: &|progress| events.emit(progress, deadline),
@@ -165,6 +166,7 @@ async fn operate(
                     Exchange {
                         action: Action::Status,
                         method: None,
+                        include_identity: false,
                         deadline,
                         stop,
                         emit: &|_| Ok(()),
@@ -301,6 +303,7 @@ pub(crate) async fn inventory(
                         Exchange {
                             action: Action::Status,
                             method: None,
+                            include_identity: false,
                             deadline,
                             stop,
                             emit: &|_| Ok(()),
@@ -337,6 +340,8 @@ pub(crate) async fn inventory(
 struct Exchange<'a> {
     action: Action,
     method: Option<Method>,
+    /// Whether a status was asked for the account address.
+    include_identity: bool,
     deadline: Instant,
     stop: &'a Stop,
     emit: &'a dyn Fn(Progress) -> Result<()>,
@@ -398,7 +403,7 @@ async fn exchange(
                 ready()?;
                 return connection.sign_in(&operation, snapshot, cancellation).await;
             }
-            let current = probe.until(connection.snapshot()).await??;
+            let current = probe.until(connection.snapshot(operation.include_identity)).await??;
             ready()?;
             if operation.action == Action::SignOut && current.status != Status::Out {
                 return connection.sign_out(&operation, snapshot).await;

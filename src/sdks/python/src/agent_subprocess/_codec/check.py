@@ -13,9 +13,17 @@ from .providers import _status_row, _status_rows
 #: The `hello` feature of the client's "local only" options and question.
 LOCAL_ONLY_FEATURE = "local_only"
 #: What an SDK says of a core that cannot take them.
-OLD_CORE_WITHOUT_LOCAL_ONLY = (
-    "The core is older than this SDK and has no local calls only. Update the core or remove the option."
-)
+
+
+def _answer(line: bytes | bytearray, kind: str, shape: dict, request_id: str, again: bool = False) -> dict:
+    """The one answer of this kind to the request with this ID."""
+    frame = parse_frame(line, tables={kind: shape})
+    if again or frame["type"] != kind:
+        raise _bad_frame("The core sent an unexpected or out-of-order frame.")
+    _validate(frame, kind, shape)
+    if frame["id"] != request_id:
+        raise _bad_frame(f"The core sent an invalid {kind} (id).")
+    return frame
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,12 +42,7 @@ class CheckFrames:
         self._answered = False
 
     def accept(self, line: bytes | bytearray) -> Checked:
-        frame = parse_frame(line, tables={"checked": frames.CHECKED})
-        if self._answered or frame["type"] != "checked":
-            raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "checked", frames.CHECKED)
-        if frame["id"] != self._request_id:
-            raise _bad_frame("The core sent an invalid checked (id).")
+        frame = _answer(line, "checked", frames.CHECKED, self._request_id, again=self._answered)
         self._answered = True
         return Checked(frame["refusal"], frame["control_lane"])
 
@@ -59,12 +62,7 @@ class StatusFrames:
         self._request_id = request_id
 
     def accept(self, line: bytes | bytearray) -> Reported:
-        frame = parse_frame(line, tables={"status": frames.STATUS})
-        if frame["type"] != "status":
-            raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "status", frames.STATUS)
-        if frame["id"] != self._request_id:
-            raise _bad_frame("The core sent an invalid status (id).")
+        frame = _answer(line, "status", frames.STATUS, self._request_id)
         rows = [_status_row(row) for row in frame["features"]]
         if frame["refusal"] is None:
             return Reported(None, _status_rows(rows))
@@ -90,10 +88,5 @@ class LocalOnlyFrames:
         self._request_id = request_id
 
     def accept(self, line: bytes | bytearray) -> LocalOnlyAnswer:
-        frame = parse_frame(line, tables={"local_only": frames.LOCAL_ONLY})
-        if frame["type"] != "local_only":
-            raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "local_only", frames.LOCAL_ONLY)
-        if frame["id"] != self._request_id:
-            raise _bad_frame("The core sent an invalid local_only (id).")
+        frame = _answer(line, "local_only", frames.LOCAL_ONLY, self._request_id)
         return LocalOnlyAnswer(frame["on"], frame["source"], frame["error"], tuple(frame["functions"]))

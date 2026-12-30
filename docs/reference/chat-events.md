@@ -40,6 +40,7 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - Claude: `/clear` stops the sub-agents of the old session. A new turn waits for the stops. If Claude does not confirm a stop, the chat ends with `provider_error`.
 - Claude: after `/clear`, a late result of an old background shell ends the turn that the CLI started itself as `interrupted`, also when it answered in full. It never answers or ends your turn.
 - Claude: `/clear` ends the chat with `unsupported_setting` once it had more than 4,096 task runs, counting tasks in the foreground and in the background.
+- ⚠️ Claude: the stopped prompt stays in the conversation. Claude can still act on it in the next turn, under that turn's approval mode. With `accept_edits` it can then write the file without asking.
 - ⚠️ Codex: a shell command that was already approved can still finish after `interrupt`, for the main agent too. Whether `close` ends it was not tested.
 - ⚠️ Claude: you stop a turn after a sub-agent has finished, and a later turn resumes that agent. If it then starts its own sub-agent, the library stops both and shows no request.
   - Start a new sub-agent instead of resuming the old one.
@@ -148,7 +149,7 @@ if receipt.outcome == "accepted":
 - It succeeds only when the CLI says so for this turn and the turn itself does not fail. Else `TurnFinished` is `failed` and `CompactionUpdate` carries the CLI's sentence, if it gave one.
 - If Codex leaves it unclear which turn runs the compaction, the chat ends with `protocol_error`.
 - In a fresh chat Claude fails it ("Not enough messages to compact.") and the chat stays usable. Codex completes it.
-- `interrupt()` ends it as `interrupted`.
+- `interrupt()` ends it as `interrupted`. Claude can still finish a compaction that was stopped at its start, and the turn then ends as `completed`.
 - After a failed or interrupted compaction the chat stays usable. Codex keeps your messages, so do not send them again.
 - Claude needs its own `/compact` command. If your settings, a skill or a plugin take that name, it is rejected with `unsupported_operation`, as in a chat with app tools.
 - If Claude starts a compaction and the turn ends without its result, later `compact()` calls in that chat fail with `unsupported_operation`. Close it and resume the session.

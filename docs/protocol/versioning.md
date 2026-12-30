@@ -17,6 +17,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `chat_context` | `context_events: true` | `context` and `compaction` events | [Events](session-events.md#context-and-compaction) |
 | `chat_compact` | `compact` command, `context_window` | A compaction turn | [Sessions](sessions.md#commands-and-turns) |
 | `auth` | `auth` or auth inventory | Auth progress and result | [Auth](auth.md) |
+| `account_identity` | `include_identity: true` on a status | `account_email` on its result | [Auth](auth.md) |
 | `claude_gui_auth` | `method: "gui"` | `gui_started`, GUI eligibility | [Auth](auth.md) |
 | `claude_code_sign_in` | `method: "code"`, `auth_code` | `code_challenge`, `code_answer` | [Auth](auth.md#sign-in-with-a-link-and-a-code) |
 | `operation_facts_v1` | `operation_facts_v1: true` | Structured operation facts | [Auth inventory](auth.md#authentication-inventory) |

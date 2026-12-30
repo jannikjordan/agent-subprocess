@@ -439,7 +439,7 @@ async fn configured_refuses_missing_consent_and_feature_combinations() {
                 request.output_schema = Some(serde_json::from_str(r#"{"type":"object"}"#).unwrap());
             }
             3 => request.resume_session_id = Some("opaque".into()),
-            _ => request.prompt = "x".repeat(TEXT_LIMIT + 1),
+            _ => request.prompt = "x".repeat(MAX_PROMPT_BYTES + 1),
         }
         let (result, events) = case.run(request, fixture).await;
         assert_eq!(result["result"]["status"], "failed", "{result}");
@@ -474,8 +474,8 @@ async fn configured_requires_successful_completion_even_without_text() {
 #[tokio::test]
 async fn configured_native_exit_and_record_limits_are_authoritative() {
     for (bytes, code, expected) in [
-        (TEXT_LIMIT - 1, 0, "succeeded"),
-        (TEXT_LIMIT, 0, "failed"),
+        (NATIVE_RECORD_LIMIT - 1, 0, "succeeded"),
+        (NATIVE_RECORD_LIMIT, 0, "failed"),
         (0, 7, "failed"),
     ] {
         let case = Case::new(success());
@@ -515,7 +515,7 @@ async fn configured_answer_limit_boundary_and_overflow() {
 async fn configured_escaped_prompt_boundary_stays_on_stdin() {
     let case = Case::new(success());
     let mut request = case.request();
-    request.prompt = "\"".repeat(TEXT_LIMIT);
+    request.prompt = "\"".repeat(MAX_PROMPT_BYTES);
     fs::write(case.root.path().join("native.json"), json!({"observe":"native-observed.jsonl", "run":{"steps":[{"read_stdin":{"expect":request.prompt}}]}}).to_string()).unwrap();
     let (result, _) = case.run(request, case.fixture()).await;
     assert_eq!(result["result"]["status"], "succeeded", "{result}");
@@ -525,7 +525,7 @@ async fn configured_escaped_prompt_boundary_stays_on_stdin() {
         serde_json::from_str::<Value>(line).unwrap()["argv"]
             .to_string()
             .len()
-            < TEXT_LIMIT
+            < MAX_PROMPT_BYTES
     }));
 }
 
@@ -699,7 +699,7 @@ async fn configured_blocked_input_early_eof_and_descendants_settle() {
         .unwrap();
         let mut request = case.request();
         request.deadline_seconds = 0.5;
-        request.prompt = "x".repeat(TEXT_LIMIT);
+        request.prompt = "x".repeat(MAX_PROMPT_BYTES);
         let (result, _) = case.run(request, case.fixture()).await;
         assert_ne!(result["result"]["status"], "succeeded", "{result}");
         assert!(case.root.path().join("cleanup-started").exists());

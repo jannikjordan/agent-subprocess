@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from ._image_input import MAX_IMAGE_BYTES, _stamp
+from ._protocol_tables import INPUT_MESSAGES
 
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _DIRECTORY = 0x10
@@ -149,7 +150,7 @@ def read_image_path(path: Path) -> bytes:
         with os.fdopen(fd, "rb") as source:
             before = os.fstat(source.fileno())
             if not 0 < before.st_size <= MAX_IMAGE_BYTES:
-                raise ValueError("An image must contain between 1 byte and 1 MiB.")
+                raise ValueError(INPUT_MESSAGES["image_bytes"])
             data = source.read(MAX_IMAGE_BYTES + 1)
             if len(data) != before.st_size or _stamp(os.fstat(source.fileno())) != _stamp(before):
                 raise ValueError("The image source changed during the read.")

@@ -141,6 +141,8 @@ MCP servers and plugins.
 | 0.20.0 | Claude sign-in with a link and a pasted code, new Claude models and short bracketed suffixes of letters and digits without a library update |
 | 0.21.0 | Context use and compactions of chats as events, compaction on request, own context window size |
 | 0.22.0 | Every call uses the account folder the app sets with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` |
+| 0.22.1 | An early stop of a Claude turn works, and a chat no longer hangs on Windows with Python 3.11 or 3.12 |
+| 0.23.0 | The account status tells when a Claude sign-in ends and, on request, whose account it is |
 
 ### Verification goals and limits
 

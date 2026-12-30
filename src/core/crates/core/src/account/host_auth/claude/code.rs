@@ -249,6 +249,7 @@ mod tests {
             writer: &writer,
             stop: &stop,
             method: None,
+            takes_details: false,
             gui_started: Default::default(),
             finished: Default::default(),
         };

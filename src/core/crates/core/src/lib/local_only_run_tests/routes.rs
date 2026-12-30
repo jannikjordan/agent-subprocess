@@ -305,6 +305,25 @@ async fn route_auth_status() {
     assert_cache_refuses_account_route(json!({"action":"status"})).await;
 }
 
+/// A status in the mode tells when the sign-in ends, and the address on request.
+#[tokio::test]
+async fn a_status_in_the_mode_gives_the_address_only_on_request() {
+    for asked in [false, true] {
+        let fake = account_host();
+        let path = fake.root.path().join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        scenario["account"]["result"]["email"] = json!("user@example.test");
+        scenario["account"]["result"]["loginExpiresAt"] = json!("2031-01-01T00:00:00Z");
+        fs::write(path, scenario.to_string()).unwrap();
+        let extra = json!({"action":"status", "include_identity":asked});
+        let result = dispatch(&fake, auth_frame(&fake, extra), true).await;
+        assert_eq!(result["outcome"], "succeeded", "{result}");
+        assert_eq!(result["sign_in_ends_at"], "2031-01-01T00:00:00+00:00", "{result}");
+        let address = asked.then_some("user@example.test");
+        assert_eq!(result["account_email"].as_str(), address, "{result}");
+    }
+}
+
 /// The argument list of the process that was asked to sign in or out.
 fn mutation_argv(fake: &Fake, action: &str) -> Vec<String> {
     fake.observations()

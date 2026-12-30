@@ -48,21 +48,19 @@ jobs:
       actions: read
       checks: read
       contents: write
-      pull-requests: write
+      pull-requests: read
       statuses: write
     uses: ./.github/workflows/prepare-sync.yml
 
   recover-sync:
     name: Recover an unfinished main-to-dev sync
     needs: prepare-sync
-    if: github.event_name == 'schedule' && needs.prepare-sync.outputs.pr != ''
+    if: github.event_name == 'schedule' && needs.prepare-sync.outputs.head_sha != ''
     permissions:
       actions: write
       statuses: read
       contents: write
-      pull-requests: write
     uses: ./.github/workflows/finish-sync.yml
     with:
-      pr: ${{ needs.prepare-sync.outputs.pr }}
       main_sha: ${{ needs.prepare-sync.outputs.main_sha }}
       head_sha: ${{ needs.prepare-sync.outputs.head_sha }}

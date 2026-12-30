@@ -33,8 +33,7 @@ def _decoder(context):
     else:
         if operation not in {"run", "list_providers"}:
             raise ValueError(f"Unknown operation {operation}")
-        opted = frozenset(field for field in ("native_tools", "workspace_trusted") if context.get(field))
-        decoder = InboundFrames(context.get("run_id"), context.get("provider"), opted)
+        decoder = InboundFrames(context.get("run_id"), context.get("provider"))
     if context.get("start", "after_open") == "after_open":
         decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT}).encode())
     if operation == "session":

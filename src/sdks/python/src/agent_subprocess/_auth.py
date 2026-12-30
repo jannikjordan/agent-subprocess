@@ -5,19 +5,20 @@ import json
 import re
 from collections import deque
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from . import _protocol_frames as frames
 from . import _protocol_tables as tables
-from ._models import Provider, RunError, _status_of
+from ._models import Provider, RunError, _restore_slots, _status_of
 from ._outcome import outcome_holds
 from ._codec.errors import WireError, _bad_frame
 from ._codec.frame_reader import _validate
 from ._codec.inbound import InboundFrames
 from ._codec.outbound import _encode
-from ._codec.results import Finished, OperationFacts
+from ._codec.results import Finished, OperationFacts, _timestamp
 
 if TYPE_CHECKING:
     from ._transport.locate import CoreLocation
@@ -28,7 +29,7 @@ AuthState = Literal["signed_out", "signed_in_eligible", "signed_in_ineligible", 
 AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
 AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgment"]
 
-_PROBLEM = "The core sent an invalid authentication frame."
+_PROBLEM = tables.INPUT_MESSAGES["auth_bad_frame"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,12 @@ class AuthResult:
     plan: str | None = None
     error: RunError | None = None
     cancellation: AuthCancellation | None = None
+    #: When the plan sign-in ends (aware UTC), as this status saw it; it can lie in the past.
+    sign_in_ends_at: datetime | None = None
+    #: The account address, only for a status asked with `include_identity`.
+    account_email: str | None = field(default=None, repr=False)
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +196,7 @@ class AuthOperation(OperationFacts):
     method: AuthMethod | None
     deadline_seconds: float
     executable: tuple[str, ...] | None
+    include_identity: bool = False
 
     kill_core_at_expiry = tables.AUTH_KILL_CORE_AT_EXPIRY
     trace_frames = tables.AUTH_TRACE_FRAMES
@@ -216,6 +224,9 @@ class AuthOperation(OperationFacts):
             frame["executable"] = self.executable
         if self.method is not None:
             frame["method"] = self.method
+        # A status always says so: the core sends the sign-in details only to an SDK that does.
+        if self.action == "status":
+            frame["include_identity"] = self.include_identity
         return _encode(frame)
 
     def identity(self) -> dict:
@@ -298,7 +309,8 @@ class AuthFrames(InboundFrames):
     def _result(self, frame):
         members = {name: value for name, value in frame.items() if name != "type"}
         if (not _admitted(members, frames.AUTH_FINISHED) or not frames.AUTH_RESULT_RULE(members["auth"])
-                or not self._matches(members["auth"])):
+                or not self._matches(members["auth"])
+                or "account_email" in members["auth"] and not self.operation.include_identity):
             return None
         result = members["auth"]
         success, error = result["outcome"] == "succeeded", result["error"]
@@ -310,7 +322,9 @@ class AuthFrames(InboundFrames):
             error = RunError(error["code"], error["message"])
         self._finished = True
         return Finished(AuthResult(**self.operation.identity(), outcome=result["outcome"], status=result["status"],
-                                   plan=result["plan"], error=error, cancellation=result["cancellation"]))
+                                   plan=result["plan"], error=error, cancellation=result["cancellation"],
+                                   sign_in_ends_at=_timestamp(result.get("sign_in_ends_at")),
+                                   account_email=result.get("account_email")))
 
 
 class AuthSession:
@@ -318,14 +332,14 @@ class AuthSession:
 
     def __init__(self, core: "CoreLocation", provider: Provider, action: AuthAction,
                  method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None,
-                 wishes: tuple[str, ...] = ()):
+                 include_identity: bool = False, wishes: tuple[str, ...] = ()):
         from ._transport.core_transport import CoreTransport
 
         self._deadline = asyncio.get_running_loop().time() + seconds
         self._events: asyncio.Queue[AuthEvent] = asyncio.Queue(maxsize=3)
         self._accept_challenges = True
         self._transport = CoreTransport(
-            core, AuthOperation(uuid4().hex, provider, action, method, seconds, executable),
+            core, AuthOperation(uuid4().hex, provider, action, method, seconds, executable, include_identity),
             self._receive, on_settled=self._finished, wishes=wishes,
         )
         self._consumer = False

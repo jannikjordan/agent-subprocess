@@ -134,27 +134,149 @@ pub fn auth_terminal_available() -> bool {
     auth_console().is_ok()
 }
 
-pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child> {
-    let terminal = if mode == StdioMode::Terminal {
-        Some(auth_console().map_err(|_| {
-            Failure::unsupported("A foreground terminal with supported containment is unavailable.")
-        })?)
-    } else {
-        None
-    };
+/// The caller's terminal, for a command that takes it over.
+fn terminal_for(mode: StdioMode) -> crate::base::failure::Result<Option<controlling_terminal::Console>> {
+    if mode != StdioMode::Terminal {
+        return Ok(None);
+    }
+    let console = auth_console().map_err(|_| {
+        Failure::unsupported("A foreground terminal with supported containment is unavailable.")
+    })?;
+    Ok(Some(console))
+}
+
+/// `/dev/null`, for a command whose streams nobody reads.
+fn null_for(mode: StdioMode) -> io::Result<Option<std::fs::File>> {
     let quiet = matches!(mode, StdioMode::Null | StdioMode::GuiAuth);
     #[cfg(target_os = "macos")]
     let quiet = quiet || mode == StdioMode::ObservedNull;
-    let null = if quiet {
-        Some(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/null")?,
+    if !quiet {
+        return Ok(None);
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map(Some)
+}
+
+/// The core's ends of the child's streams, and the child's own.
+struct Streams {
+    stdin: Option<ChildInput>,
+    stdout: Option<ChildOutput>,
+    stderr: Option<ChildOutput>,
+    /// Kept open until the fork.
+    child_pipes: Option<(OwnedFd, OwnedFd, OwnedFd)>,
+    stdio: [i32; 3],
+}
+
+/// Three pipes, unless one descriptor serves every stream.
+fn streams(shared: Option<i32>) -> io::Result<Streams> {
+    if let Some(fd) = shared {
+        return Ok(Streams {
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            child_pipes: None,
+            stdio: [fd; 3],
+        });
+    }
+    let (stdin_read, stdin_write) = pipe()?;
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
+    let stdout = Receiver::from_owned_fd(stdout_read)?;
+    let stderr = Receiver::from_owned_fd(stderr_read)?;
+    let stdio = [
+        stdin_read.as_raw_fd(),
+        stdout_write.as_raw_fd(),
+        stderr_write.as_raw_fd(),
+    ];
+    Ok(Streams {
+        stdin: Some(Box::new(stdin) as ChildInput),
+        stdout: Some(Box::new(stdout) as ChildOutput),
+        stderr: Some(Box::new(stderr) as ChildOutput),
+        child_pipes: Some((stdin_read, stdout_write, stderr_write)),
+        stdio,
+    })
+}
+
+/// The descriptors the child has to mark. Without `close_range` the list has
+/// to be complete.
+fn inherited_descriptors(close_range: bool) -> crate::base::failure::Result<Vec<i32>> {
+    match open_descriptors() {
+        Ok(descriptors) => Ok(descriptors),
+        Err(_) if close_range => Ok(Vec::new()),
+        Err(_) => Err(Failure::new(
+            "provider_error",
+            "The core cannot list its open descriptors on this host.",
         )
-    } else {
-        None
-    };
+        .into()),
+    }
+}
+
+/// The NULL-terminated pointer list `execve` takes. It borrows from `list`.
+fn exec_pointers(list: &[std::ffi::CString]) -> Vec<*const libc::c_char> {
+    list.iter()
+        .map(|entry| entry.as_ptr())
+        .chain(Some(std::ptr::null()))
+        .collect()
+}
+
+/// Fork the child behind its gate and list it as held.
+fn fork_exec(exec: &Exec) -> io::Result<libc::pid_t> {
+    let mut held = held();
+    // SAFETY: the child branch only runs `exec_child`, which is
+    // async-signal-safe and never returns.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(last_error());
+    }
+    if pid == 0 {
+        // SAFETY: this is the forked child.
+        unsafe { exec_child(exec) }
+    }
+    held.push(pid);
+    Ok(pid)
+}
+
+/// What a forked child leaves the core to watch it with.
+struct Forked {
+    #[cfg(target_os = "macos")]
+    descendants: Option<darwin_descendants::Descendants>,
+    #[cfg(target_os = "macos")]
+    pipe_observation_failed: Option<bool>,
+    terminal: Option<controlling_terminal::Console>,
+    pid: libc::pid_t,
+    slot: usize,
+    status: Receiver,
+    gate: OwnedFd,
+    exits: Option<Signal>,
+}
+
+fn tree(spec: &Spec, forked: Forked) -> Tree {
+    Tree {
+        #[cfg(target_os = "macos")]
+        descendants: forked.descendants,
+        #[cfg(target_os = "macos")]
+        pipe_observation_failed: forked.pipe_observation_failed,
+        terminal: forked.terminal,
+        pid: forked.pid,
+        slot: Some(forked.slot),
+        status: Some(forked.status),
+        gate: Some(forked.gate),
+        gated: false,
+        gate_delay: hooks::gate_delay(spec.label, &spec.argv),
+        code: None,
+        reaped: false,
+        exits: forked.exits,
+        label: spec.label,
+    }
+}
+
+pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child> {
+    let terminal = terminal_for(mode)?;
+    let null = null_for(mode)?;
     if !processes_visible() {
         return Err(Failure::new(
             "provider_error",
@@ -178,58 +300,23 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child
         .as_ref()
         .map(controlling_terminal::Console::fd)
         .or_else(|| null.as_ref().map(AsRawFd::as_raw_fd));
-    let (stdin, stdout, stderr, child_pipes, stdio) = if let Some(fd) = terminal_fd {
-        (None, None, None, None, [fd; 3])
-    } else {
-        let (stdin_read, stdin_write) = pipe()?;
-        let (stdout_read, stdout_write) = pipe()?;
-        let (stderr_read, stderr_write) = pipe()?;
-        let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
-        let stdout = Receiver::from_owned_fd(stdout_read)?;
-        let stderr = Receiver::from_owned_fd(stderr_read)?;
-        let stdio = [
-            stdin_read.as_raw_fd(),
-            stdout_write.as_raw_fd(),
-            stderr_write.as_raw_fd(),
-        ];
-        (
-            Some(Box::new(stdin) as ChildInput),
-            Some(Box::new(stdout) as ChildOutput),
-            Some(Box::new(stderr) as ChildOutput),
-            Some((stdin_read, stdout_write, stderr_write)),
-            stdio,
-        )
-    };
+    let Streams {
+        stdin,
+        stdout,
+        stderr,
+        child_pipes,
+        stdio,
+    } = streams(terminal_fd)?;
     let (status_read, status_write) = pipe()?;
     let (gate_read, gate_write) = pipe()?;
     let status = Receiver::from_owned_fd(status_read)?;
     let close_range = close_range_marks();
-    let descriptors = match open_descriptors() {
-        Ok(descriptors) => descriptors,
-        Err(_) if close_range => Vec::new(),
-        Err(_) => {
-            return Err(Failure::new(
-                "provider_error",
-                "The core cannot list its open descriptors on this host.",
-            )
-            .into());
-        }
-    };
+    let descriptors = inherited_descriptors(close_range)?;
     let exec = Exec {
         detach_terminal: mode == StdioMode::GuiAuth,
         program: nul_free(program)?,
-        argv: arguments
-            .argv
-            .iter()
-            .map(|argument| argument.as_ptr())
-            .chain(Some(std::ptr::null()))
-            .collect(),
-        env: arguments
-            .env
-            .iter()
-            .map(|entry| entry.as_ptr())
-            .chain(Some(std::ptr::null()))
-            .collect(),
+        argv: exec_pointers(&arguments.argv),
+        env: exec_pointers(&arguments.env),
         cwd: nul_free(spec.cwd.as_os_str())?,
         stdio,
         status: status_write.as_raw_fd(),
@@ -241,49 +328,33 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child
         // SAFETY: getpid has no preconditions.
         core: unsafe { libc::getpid() },
     };
-    let mut held = held();
-    // SAFETY: the child branch only runs `exec_child`, which is
-    // async-signal-safe and never returns.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(last_error().into());
-    }
-    if pid == 0 {
-        // SAFETY: this is the forked child.
-        unsafe { exec_child(&exec) }
-    }
-    held.push(pid);
-    drop(held);
+    let pid = fork_exec(&exec)?;
     drop((child_pipes, status_write, gate_read));
     // The tree owns the reserved slot from here on.
     std::mem::forget(reservation);
+    let forked = Forked {
+        #[cfg(target_os = "macos")]
+        descendants: matches!(
+            mode,
+            StdioMode::Terminal
+                | StdioMode::GuiAuth
+                | StdioMode::ObservedPipes
+                | StdioMode::ObservedNull
+        )
+        .then(darwin_descendants::Descendants::default),
+        #[cfg(target_os = "macos")]
+        pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
+        terminal,
+        pid,
+        slot,
+        status,
+        gate: gate_write,
+        exits,
+    };
     Ok(Child {
         stdin,
         stdout,
         stderr,
-        tree: Tree {
-            #[cfg(target_os = "macos")]
-            descendants: matches!(
-                mode,
-                StdioMode::Terminal
-                    | StdioMode::GuiAuth
-                    | StdioMode::ObservedPipes
-                    | StdioMode::ObservedNull
-            )
-            .then(darwin_descendants::Descendants::default),
-            #[cfg(target_os = "macos")]
-            pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
-            terminal,
-            pid,
-            slot: Some(slot),
-            status: Some(status),
-            gate: Some(gate_write),
-            gated: false,
-            gate_delay: hooks::gate_delay(spec.label, &spec.argv),
-            code: None,
-            reaped: false,
-            exits,
-            label: spec.label,
-        },
+        tree: tree(spec, forked),
     })
 }

@@ -83,9 +83,15 @@ pub struct Request {
     seconds: f64,
     executable: Option<Vec<String>>,
     method: Option<Method>,
+    /// Sent with a status by an SDK that knows the sign-in details, else absent.
+    include_identity: Option<bool>,
 }
 
 impl Request {
+    fn asks_identity(&self) -> bool {
+        self.include_identity == Some(true)
+    }
+
     /// Whether this sign-in shows a prompt that takes codes.
     pub(crate) fn reads_codes(&self, id: &Identity) -> bool {
         id.provider == Provider::Claude && self.method == Some(Method::Code)
@@ -100,9 +106,8 @@ impl Request {
             "method",
             "deadline_seconds",
             "executable",
-            // Read by the stdin reader.
-            "local_only",
-            "require_local_only",
+            "local_only", "require_local_only", // read by the stdin reader
+            "include_identity",
         ];
         if !frame.keys().all(|key| keys.contains(&key.as_str())) {
             return None;
@@ -119,7 +124,13 @@ impl Request {
             (Action::SignIn, None) | (_, Some(_)) => return None,
             (_, None) => None,
         };
+        let include_identity = match (id.action, frame.get("include_identity")) {
+            (_, None) => None,
+            (Action::Status, Some(value)) => Some(value.as_bool()?),
+            (_, Some(_)) => return None,
+        };
         Some(Self {
+            include_identity,
             seconds: protocol::deadline(&frame).ok()?,
             executable: protocol::executable(frame.get("executable")).ok()?,
             method,
@@ -144,6 +155,8 @@ pub(crate) struct Event<'a> {
     writer: &'a Writer,
     stop: &'a Stop,
     method: Option<Method>,
+    /// The SDK takes the sign-in details; an older one refuses unknown members.
+    takes_details: bool,
     /// The app has been told that the CLI started its GUI sign-in.
     gui_started: std::sync::atomic::AtomicBool,
     finished: std::sync::atomic::AtomicBool,
@@ -161,6 +174,16 @@ impl Event<'_> {
         result["status"] = json!(snapshot.status.name());
         result["plan"] = json!(snapshot.plan);
         result["cancellation"] = json!(cancellation);
+        // Only a status that succeeded tells more than the plan.
+        if self.takes_details && error.is_none() {
+            let details = snapshot.details;
+            if let Some(ends_at) = details.ends_at {
+                result["sign_in_ends_at"] = json!(ends_at);
+            }
+            if let Some(email) = details.email {
+                result["account_email"] = json!(email);
+            }
+        }
         let route = public::Route {
             provider: self.identity.provider,
             action: self.identity.action,
@@ -233,6 +256,7 @@ struct Snapshot {
     status: Status,
     auth_source: Option<crate::account::auth::AuthSource>,
     plan: Option<&'static str>,
+    details: crate::account::auth::SignInDetails,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -302,6 +326,7 @@ pub(crate) async fn run(
         writer,
         stop,
         method: request.as_ref().and_then(|request| request.method),
+        takes_details: request.as_ref().is_some_and(|request| request.include_identity.is_some()),
         gui_started: std::sync::atomic::AtomicBool::new(false),
         finished: std::sync::atomic::AtomicBool::new(false),
     };
@@ -568,16 +593,41 @@ pub(crate) async fn inventory(
 ) {
     match info.provider {
         Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
-        Provider::Claude => {
-            let given = (executable, local_only);
-            claude::inventory(sign_in, gui_facts, info, given, stop, deadline).await
-        }
+        Provider::Claude => claude::inventory(sign_in, gui_facts, info, (executable, local_only), stop, deadline).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_status_takes_include_identity() {
+        for (action, value, expected) in [
+            ("status", None, Some(None)),
+            ("status", Some(json!(false)), Some(Some(false))),
+            ("status", Some(json!(true)), Some(Some(true))),
+            ("status", Some(json!("true")), None),
+            ("status", Some(json!(null)), None),
+            ("sign_out", Some(json!(true)), None),
+            ("sign_in", Some(json!(false)), None),
+        ] {
+            let mut frame = json!({
+                "type": "auth", "auth_id": "a", "provider": "claude", "action": action,
+                "deadline_seconds": 10,
+            });
+            if action == "sign_in" {
+                frame["method"] = json!("gui");
+            }
+            if let Some(value) = value {
+                frame["include_identity"] = value;
+            }
+            let frame = frame.as_object().unwrap().clone();
+            let id = Identity::parse(frame.clone()).unwrap();
+            let parsed = Request::parse(&id, frame).map(|request| request.include_identity);
+            assert_eq!(parsed, expected, "{action}");
+        }
+    }
 
     #[test]
     fn gui_auth_cleanup_protocol_and_cancel_win_in_order() {

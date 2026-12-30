@@ -129,23 +129,20 @@ jobs:
       actions: read
       checks: read
       contents: write
-      pull-requests: write
+      pull-requests: read
       statuses: write
     uses: ./.github/workflows/reconcile-release.yml
 
   finish-sync:
-    name: Wait for sync status and merge
+    name: Wait for sync checks and move dev
     needs: reconcile
     if: >-
-      ${{ !cancelled() && needs.reconcile.outputs.pr != '' &&
-          needs.reconcile.outputs.main_sha != '' && needs.reconcile.outputs.head_sha != '' }}
+      ${{ !cancelled() && needs.reconcile.outputs.main_sha != '' && needs.reconcile.outputs.head_sha != '' }}
     permissions:
       actions: write
       statuses: read
       contents: write
-      pull-requests: write
     uses: ./.github/workflows/finish-sync.yml
     with:
-      pr: ${{ needs.reconcile.outputs.pr }}
       main_sha: ${{ needs.reconcile.outputs.main_sha }}
       head_sha: ${{ needs.reconcile.outputs.head_sha }}

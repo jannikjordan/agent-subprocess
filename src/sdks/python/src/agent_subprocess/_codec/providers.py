@@ -43,13 +43,12 @@ def encode_list_providers(
     }
     if status_answers:
         frame["status_answers"] = True
-    operation, include_models = model_request(operation, include_models)
     if include_models:
         frame["include_models"] = True
         frame["model_names"] = True
     if operation is not None:
         if operation not in tuple(tables.INVENTORY_OPERATIONS):
-            raise _bad_request("operation must be run, interactive or auth.")
+            raise _bad_request(tables.INPUT_MESSAGES["inventory_operation"])
         frame["operation"] = operation
     if executables is not None and not isinstance(executables, Mapping):
         raise _bad_request("The executable overrides must map providers to paths.")

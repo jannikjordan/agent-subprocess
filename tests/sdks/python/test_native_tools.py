@@ -91,9 +91,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("verify that the local exec tool is absent", error.message)
 
     def test_artifact_metadata_is_decoded_only_for_an_image_destination(self):
-        request = RunRequest("codex", ".", Prompt.text("Synthetic."), native_tools=["image_generation"],
-                             artifact_dir=Path.cwd())
-        _, opt_ins = prepare_run("run", request, None)
         hello = json.dumps({
             "type": "hello", "protocol": 1, "core_version": "0.8.0",
             "features": CURRENT,
@@ -107,7 +104,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             },
         }).encode()
 
-        frames = InboundFrames("run", "codex", opt_ins)
+        frames = InboundFrames("run", "codex")
         frames.accept(hello)
         result = frames.accept(finished).result
         self.assertEqual(result.artifacts[0].path, path)
@@ -115,9 +112,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.artifacts[0].byte_count, 16)
 
     @staticmethod
-    def _image_frames(features, **request):
-        request = RunRequest("codex", ".", Prompt.text("Synthetic."), **request)
-        frames = InboundFrames("run", "codex", prepare_run("run", request, None)[1])
+    def _image_frames(features):
+        frames = InboundFrames("run", "codex")
         frames.accept(json.dumps({
             "type": "hello", "protocol": 1, "core_version": "0.8.0", "features": features,
         }).encode())
@@ -132,12 +128,11 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
 
     def test_an_older_core_gets_no_image_request(self):
         with self.assertRaises(MissingCoreFeature) as refused:
-            self._image_frames(["native_tools"], native_tools=["image_generation"], artifact_dir=Path.cwd())
+            self._image_frames(["native_tools"])
         self.assertEqual((refused.exception.code, refused.exception.message), ("core_error", OLDER_CORE))
 
     def test_the_image_limit_carries_its_reset_time(self):
-        frames = self._image_frames(CURRENT,
-                                    native_tools=["image_generation"], artifact_dir=Path.cwd())
+        frames = self._image_frames(CURRENT)
         error = frames.accept(self._failed(
             code="quota_exceeded", tool="image_generation", reason="image_limit", remedy="Wait.",
             resets_at="2030-03-17T17:46:40+00:00",

@@ -37,6 +37,7 @@ def sdk_lines(load) -> list[str]:
                       ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
         lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
+    lines += input_message_lines(load)
     lines += run_request_lines(load)
     lines += opt_in_lines(load)
     lines += chat_request_lines(load)
@@ -46,26 +47,33 @@ def sdk_lines(load) -> list[str]:
     return lines
 
 
+def input_message_lines(load) -> list[str]:
+    """The refusals of input values that an SDK raises before it starts a core, each with one home,
+    and the size from which a check frame carries a text as its length."""
+    run, chat = load("run")["x-run-check"], load("open-session")["x-chat-check"]
+    messages = load("common")["x-sdk-input-messages"] | {
+        name: run[name] for name in ("provider", "provider_launch", "permission_profile")}
+    trust = load("workspace-trust")["x-trust-messages"]
+    messages |= {"approval_mode": chat["mode_identifier"], "acknowledgement": chat["acknowledgement"],
+                 "payload": run["schema_payload"], "prompt_file_size": run["prompt_size"],
+                 "prompt": run["prompt"], "model_literal": run["model_literal"], "report_spec": run["report_spec"],
+                 "unencodable": run["unencodable"], "trust_token": trust["malformed_token"],
+                 "auth_bad_frame": load("auth")["x-auth-messages"]["bad_frame"]}
+    long_text = next(shape for shape in load("check")["$defs"]["marker"]["oneOf"]
+                     if "$long" in shape.get("properties", {}))
+    return ["INPUT_MESSAGES = {", *(f"    {name!r}: {text!r}," for name, text in messages.items()), "}",
+            f"CHECK_LONG_BYTES = {long_text['properties']['$long']['minimum'] - 1}"]
+
+
 def run_request_lines(load) -> list[str]:
-    """The session fields and nested opt-ins of a run request."""
+    """The session fields of a run request."""
     run = load("run")
     session = run["properties"]["session"]
     default = session["default"]
     fields = session_fields("run", session["enum"], default)
-    variants = run["$defs"]["app_tools_request"]["oneOf"]
-    nested = []
-    for variant in variants:
-        if "x-opt-in" not in variant:
-            continue
-        members, feature = tuple(variant["required"]), variant["x-opt-in"]
-        if not members or not set(members) <= variant["properties"].keys() \
-                or feature not in load("common")["x-discovery-features"]:
-            raise ValueError("Invalid nested run opt-in")
-        nested.append(("app_tools", members, feature))
     return [f"RUN_SESSION_DEFAULT = {default!r}",
             f"RUN_SESSION_FIELDS = {fields!r}",
-            f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}",
-            f"RUN_NESTED_OPT_INS = {tuple(nested)!r}"]
+            f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}"]
 
 
 def session_fields(name: str, values: list, default: str) -> dict:

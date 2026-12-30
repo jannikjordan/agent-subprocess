@@ -595,6 +595,14 @@ internal static class Limits
     public const long MaxRunTagValueBytes = 256;
     public const long MaxRunTagsBytes = 2048;
     public const long MaxCompactionPlaces = 32;
+    public const long MaxPromptBytes = 1048576;
+    public const long MaxExactContainers = 32;
+    public const long MaxExactValues = 65536;
+    public const long MaxExactNumberBytes = 64;
+    public const long MaxExactDigits = 34;
+    public const long MaxExactExponent = 999;
+    public const long MaxExactAdjusted = 18;
+    public const long MaxExactNegativeAdjusted = 308;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;
@@ -609,7 +617,7 @@ internal static class Limits
 
 internal static class Features
 {
-    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "claude_code_sign_in", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_event_credit", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "chat_context", "chat_compact", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status"];
+    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "claude_code_sign_in", "account_identity", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_event_credit", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "chat_context", "chat_compact", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status"];
 }
 
 internal static class CheckSettings
