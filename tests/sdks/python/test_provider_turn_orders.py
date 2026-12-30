@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import test_provider_turns as turns
 from _binaries import needs_debug_core
+from _session_cases import older_sdk_request
 from agent_subprocess import AnswerSnapshot, ApprovalRequest, ApprovalResolved, SessionFinished, TurnFinished
-from agent_subprocess._transport import handshake as _handshake
 from test_chat_check import ChatFixture, _HELLO, _LINE, answer
 from test_native_sessions import CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, expected, native
 from test_session_agents import BASH, claude_child_approval, task
@@ -275,7 +275,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             claude_control("interrupt", "interrupt-1"), acknowledged("interrupt-1"),
             native("claude.result_interrupted", **origin()), {"touch": "stopped"},
         )
-        with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
+        with older_sdk_request("provider_turns"):
             async with self.opened(script) as session:
                 events = Kept(session.events())
                 await self.first_turn(session, events)
@@ -400,7 +400,7 @@ class CheckedFrameTest(turns.ProviderTurnCase):
             await self.close(session, events)
 
     def older_sdk(self):
-        return patch.multiple(_handshake, AGENT_APPROVALS_FEATURE="absent", PROVIDER_TURNS_FEATURE="absent")
+        return older_sdk_request("agent_approvals", "provider_turns")
 
     @needs_debug_core
     async def test_an_older_sdk_gets_no_child_card_for_a_hidden_cli_turn(self):

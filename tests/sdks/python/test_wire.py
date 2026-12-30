@@ -649,8 +649,7 @@ class ExactSnapshotTest(unittest.TestCase):
         from agent_subprocess import ReportSpec, ReportType
 
         run = request(reports=ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),)))
-        frame, opt_ins = _requests.RunOperation("r1", run, tags_fit=None).prepare(100)
-        self.assertEqual(opt_ins, frozenset({"reports"}))
+        frame = _requests.RunOperation("r1", run, tags_fit=None).prepare(100)
         self.assertTrue(frame.endswith(
             b',"reports":{"reports":[{"name":"checks_finished","fields":{"passed":"boolean"}}]}}\n'))
         self.assertEqual(json.loads(frame)["type"], "run")
@@ -660,8 +659,7 @@ class ExactSnapshotTest(unittest.TestCase):
         source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
         run = request(output_schema={"private_schema": source})
         operation = _requests.RunOperation("r1", run, tags_fit=None)
-        frame, opt_ins = operation.prepare(100)
-        self.assertEqual(opt_ins, frozenset({"output_schema"}))
+        frame = operation.prepare(100)
         self.assertEqual(source.iterations, 1)
         self.assertIn(b'"private_schema":{"precision":0.1234567890123456789}', frame)
         self.assertNotIn("private_schema", repr(run))
@@ -850,7 +848,7 @@ class ReportFrameTest(unittest.TestCase):
         from agent_subprocess import ReportSpec, ReportType
 
         spec = ReportSpec((ReportType("done", self.FIELDS if fields is None else fields),))
-        stream = InboundFrames("r1", "claude", frozenset({"reports"}), spec)
+        stream = InboundFrames("r1", "claude", spec)
         stream.accept(dump(HELLO))
         return stream
 
@@ -936,7 +934,8 @@ class FeatureTest(unittest.TestCase):
         )
         for fields, expected in cases:
             with self.subTest(**fields):
-                self.assertEqual(_requests.RunOperation("r1", request(**fields), tags_fit=None).prepare(100)[1], expected)
+                sent = json.loads(_requests.RunOperation("r1", request(**fields), tags_fit=None).prepare(100))
+                self.assertEqual(sent.keys() & {"session", "resume_session_id"}, expected)
 
     def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
         for listed in (None, [], ["other_feature"]):
@@ -944,9 +943,9 @@ class FeatureTest(unittest.TestCase):
             if listed is None:
                 del hello["features"]
             with self.subTest(listed=listed):
-                stream = InboundFrames("r1", "claude", frozenset({"test_feature"}))
+                stream = InboundFrames("r1", "claude")
                 self.assert_core_error(stream, hello)
-        stream = InboundFrames("r1", "claude", frozenset({"test_feature"}))
+        stream = InboundFrames("r1", "claude")
         self.assertEqual(
             stream.accept(dump({**HELLO, "features": [*CURRENT, "test_feature"]})).features,
             (*CURRENT, "test_feature"),
@@ -969,7 +968,7 @@ class FeatureTest(unittest.TestCase):
             self.assert_core_error(stream, inventory(info("codex", error=error), info("claude")))
 
     def test_an_opted_in_value_is_not_refused(self):
-        stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+        stream = InboundFrames("r1", "claude")
         stream.accept(dump(HELLO))
         frame = {"type": "finished", "result": {**RESULT, "structured_output": {}}}
         self.assertEqual(stream.accept(dump(frame)).result.structured_output, {})
@@ -979,11 +978,11 @@ class FeatureTest(unittest.TestCase):
                   "error": {"code": "output_invalid", "message": "No final object."}}
         for raw in ({**RESULT, "structured_output": None}, {**RESULT, "structured_output": []}):
             with self.subTest(raw=raw):
-                stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+                stream = InboundFrames("r1", "claude")
                 stream.accept(dump(HELLO))
                 self.assert_core_error(stream, {"type": "finished", "result": raw})
 
-        stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+        stream = InboundFrames("r1", "claude")
         stream.accept(dump(HELLO))
         result = stream.accept(dump({"type": "finished", "result": failed})).result
         self.assertEqual(result.error.code, "output_invalid")
@@ -992,7 +991,7 @@ class FeatureTest(unittest.TestCase):
     def test_schema_result_compact_cap_and_repr(self):
         for extra in (0, 1):
             payload = {"private_output": "x" * (1024 * 1024 - len(dump({"private_output": ""})) + extra)}
-            stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+            stream = InboundFrames("r1", "claude")
             stream.accept(dump(HELLO))
             frame = {"type": "finished", "result": {**RESULT, "structured_output": payload}}
             if extra:
@@ -1003,9 +1002,9 @@ class FeatureTest(unittest.TestCase):
                 self.assertNotIn("private_output", repr(result))
 
     def test_opt_in_fields_need_their_feature_in_hello(self):
-        stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
+        stream = InboundFrames("r1", "claude")
         self.assert_core_error(stream, {**HELLO, "features": ["resume_session_id"]})
-        stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
+        stream = InboundFrames("r1", "claude")
         self.assertEqual(stream.accept(dump(HELLO)).features, CURRENT)
 
     def test_a_resumed_run_passes_on_resume_errors(self):
@@ -1015,7 +1014,7 @@ class FeatureTest(unittest.TestCase):
             with self.subTest(code=code):
                 error = {"code": code, "message": "x"}
                 frame = {"type": "finished", "result": {**failed, "error": error}}
-                resumed = InboundFrames("r1", "claude", frozenset({"session", "resume_session_id"}))
+                resumed = InboundFrames("r1", "claude")
                 resumed.accept(dump(hello))
                 self.assertEqual(resumed.accept(dump(frame)).result.error.code, code)
 
@@ -1023,15 +1022,14 @@ class FeatureTest(unittest.TestCase):
         hello = HELLO
         frame = {"type": "finished", "result": {**RESULT, "status": "failed", "text": None,
                                                 "error": {"code": "session_busy", "message": "x"}}}
-        stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
+        stream = InboundFrames("r1", "claude")
         stream.accept(dump(hello))
         self.assertEqual(stream.accept(dump(frame)).result.error.code, "session_busy")
 
     def test_a_configured_control_frame_is_parsed_once(self):
-        stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
+        stream = InboundFrames("r1", "claude")
         stream.use_control_lane()
         stream.accept(dump(HELLO))
-        stream.select_credit(False)
         notice = {"type": "session_event", "session_ref": "r1", "provider": "claude", "sequence": 1,
                   "turn_id": None, "kind": "notice", "data": {"reason": "events_discarded", "count": 1}}
         with mock.patch.object(_inbound, "parse_frame", wraps=parse_frame) as first, \

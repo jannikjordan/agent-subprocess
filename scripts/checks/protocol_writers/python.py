@@ -47,25 +47,14 @@ def sdk_lines(load) -> list[str]:
 
 
 def run_request_lines(load) -> list[str]:
-    """The session fields and nested opt-ins of a run request."""
+    """The session fields of a run request."""
     run = load("run")
     session = run["properties"]["session"]
     default = session["default"]
     fields = session_fields("run", session["enum"], default)
-    variants = run["$defs"]["app_tools_request"]["oneOf"]
-    nested = []
-    for variant in variants:
-        if "x-opt-in" not in variant:
-            continue
-        members, feature = tuple(variant["required"]), variant["x-opt-in"]
-        if not members or not set(members) <= variant["properties"].keys() \
-                or feature not in load("common")["x-discovery-features"]:
-            raise ValueError("Invalid nested run opt-in")
-        nested.append(("app_tools", members, feature))
     return [f"RUN_SESSION_DEFAULT = {default!r}",
             f"RUN_SESSION_FIELDS = {fields!r}",
-            f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}",
-            f"RUN_NESTED_OPT_INS = {tuple(nested)!r}"]
+            f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}"]
 
 
 def session_fields(name: str, values: list, default: str) -> dict:

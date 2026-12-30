@@ -62,13 +62,13 @@ class TurnLimitWireTest(unittest.TestCase):
 
     def test_wire_partial_text_bound_counts_characters(self):
         partial = "ü" * (3 * 1024 * 1024)
-        inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
+        inbound = InboundFrames(RUN_ID, "claude")
         inbound.accept(json.dumps(HELLO).encode())
         frame = {"type": "finished", "result": {**cutoff(), "partial_text": partial}}
         self.assertEqual(inbound.accept(json.dumps(frame, ensure_ascii=False).encode()).result.partial_text, partial)
 
     def test_cutoff_preserves_opted_in_tool_inventory(self):
-        inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
+        inbound = InboundFrames(RUN_ID, "claude")
         hello = HELLO
         inbound.accept(json.dumps(hello).encode())
         frame = {"type": "finished", "result": {
@@ -81,13 +81,13 @@ class TurnLimitWireTest(unittest.TestCase):
     def test_limit_fields_and_codes_are_gated(self):
         complete = cutoff()
         invalid = [
-            ({**complete, "limits_hit": []}, ("max_turns",)),
-            ({**complete, "partial_text": None}, ("max_turns",)),
-            ({**complete, "status": "cancelled"}, ("max_turns",)),
+            {**complete, "limits_hit": []},
+            {**complete, "partial_text": None},
+            {**complete, "status": "cancelled"},
         ]
-        for result, opt_ins in invalid:
-            with self.subTest(result=result, opt_ins=opt_ins):
-                inbound = InboundFrames(RUN_ID, "claude", frozenset(opt_ins))
+        for result in invalid:
+            with self.subTest(result=result):
+                inbound = InboundFrames(RUN_ID, "claude")
                 inbound.accept(json.dumps(HELLO).encode())
                 with self.assertRaises(WireError):
                     inbound.accept(json.dumps({"type": "finished", "result": result}).encode())

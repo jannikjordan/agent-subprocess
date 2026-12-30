@@ -24,7 +24,7 @@ from ._session_events import (
     SessionResult,
     public_event,
 )
-from ._session_queue import SessionQueue, CreditedSessionQueue
+from ._session_queue import SessionQueue
 from ._codec.session import encode_command, offered_decision
 from ._codec.errors import WireError, _bad_frame
 from ._codec.results import Finished
@@ -63,9 +63,6 @@ class _ReceiptDispatcher:
         self._credit: bytes | None = None
         self._barrier = False
         self._close_ids: set[str] = set()
-
-    def __bool__(self) -> bool:
-        return bool(self._pending)
 
     @property
     def stopped(self) -> bool:
@@ -174,12 +171,12 @@ class _ReceiptDispatcher:
             self._writer.cancel()
 
 
-async def offer_session_event(transport, queue, receipts, frame, size, *, awaiting_result=False, settled_result=False):
+async def offer_session_event(transport, queue, receipts, frame, size):
     """Share cancellation-aware admission and counted terminal draining."""
     def offer():
         if transport.session_cancelled or (receipts.stopped and not receipts._barrier):
             queue.begin_cancel()
-        return queue.offer(frame, size, awaiting_result=awaiting_result, settled_result=settled_result)
+        return queue.offer(frame, size)
     await transport.session_offer(offer)
 
 
@@ -202,14 +199,8 @@ class AssistantSession:
         self._transport = CoreTransport(
             core, SessionOperation(self._ref, request, executable), lambda frame: None,
             on_settled=self._settle, session_sink=self._on_frame,
-            session_negotiate=self._negotiate,
-            session_can_read=lambda: self._queue.can_read(awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals)),
         )
         self._receipts = _ReceiptDispatcher(self._transport)
-
-    def _negotiate(self, credited: bool) -> None:
-        if credited:
-            self._queue = CreditedSessionQueue(self._ref, self._provider)
 
     async def _open(self) -> None:
         """Wait until the session is ready or ended, and raise what the core
@@ -229,7 +220,7 @@ class AssistantSession:
             frame = self._queue.pop()
             if frame is not None:
                 self._transport.session_progress()
-                if isinstance(self._queue, CreditedSessionQueue) and self._queue.consumed is not None:
+                if self._queue.consumed is not None:
                     through, self._queue.consumed = self._queue.consumed, None
                     self._receipts.acknowledge(self._ref, through)
                 yield public_event(frame)
@@ -283,7 +274,7 @@ class AssistantSession:
         """Close the session, await cleanup and return the core's command result."""
         if self._close is not None and self._finished is not None:
             raise SessionError(_CLOSING)
-        if self._close is None and isinstance(self._queue, CreditedSessionQueue) and self._receipts._barrier:
+        if self._close is None and self._receipts._barrier:
             self._queue.begin_cancel()
             self._transport.start_session_close()
             await self._transport.result()
@@ -361,7 +352,6 @@ class AssistantSession:
 
     async def _on_frame(self, frame: dict[str, Any], size: int) -> None:
         if frame["type"] == "commands_done":
-            assert isinstance(self._queue, CreditedSessionQueue)
             self._queue.commands_done()
             self._fail_pending(SessionFailure(frame["error_code"], "The session has ended.") if frame["error_code"] else _CLOSING)
             self._receipts.commands_done(self._receipts._failure or _CLOSING)
@@ -386,9 +376,7 @@ class AssistantSession:
             self._receipts.consume(result)
 
         try:
-            await offer_session_event(self._transport, self._queue, self._receipts, frame, size,
-                awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
-                settled_result=settled or kind == "approval_resolved")
+            await offer_session_event(self._transport, self._queue, self._receipts, frame, size)
             self._available.set()
         except WireError as error:
             self._fail_pending(SessionFailure(error.code, error.message))

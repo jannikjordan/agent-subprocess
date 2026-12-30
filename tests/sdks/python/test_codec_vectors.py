@@ -13,6 +13,8 @@ from agent_subprocess._codec.inbound import InboundFrames
 from agent_subprocess._codec.errors import WireError
 
 _VECTORS = REPOSITORY / "tests/conformance/codec"
+# What an SDK without event credit must refuse; this one always asks for it.
+_WITHOUT_CREDIT_ONLY = "legacy core output cannot include a credit barrier"
 
 
 def _input(frame):
@@ -31,15 +33,19 @@ def _decoder(context):
     else:
         if operation not in {"run", "list_providers"}:
             raise ValueError(f"Unknown operation {operation}")
-        opted = frozenset(field for field in ("native_tools", "workspace_trusted") if context.get(field))
-        decoder = InboundFrames(context.get("run_id"), context.get("provider"), opted)
+        decoder = InboundFrames(context.get("run_id"), context.get("provider"))
     if context.get("start", "after_open") == "after_open":
         decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT}).encode())
-    if operation == "session" and context.get("event_credit"):
-        decoder.select_credit(True)
+    if operation == "session":
         for command in context.get("sent_commands", []):
             decoder.command_sent(command["command_id"], command["closing"])
     return decoder
+
+
+def _barrier(context, barrier):
+    """The `commands_done` frame a vector's barrier stands for."""
+    return json.dumps({"type": "commands_done", "session_ref": context["session_ref"],
+                       "provider": context["provider"], **barrier}).encode()
 
 
 def _encode(raw):
@@ -75,8 +81,14 @@ class CodecVectorsTest(unittest.TestCase):
             for vector in suite["vectors"]:
                 with self.subTest(suite=file.stem, vector=vector["name"]):
                     if vector["direction"] == "inbound":
-                        decoder = _decoder(suite.get("context", {}))
+                        context = suite.get("context", {})
+                        if vector["name"] == _WITHOUT_CREDIT_ONLY:
+                            continue
+                        credit = vector.get("credit", {})
+                        decoder = _decoder({**context, **credit})
                         for frame in vector.get("frames", [vector]):
+                            if "barrier" in frame:
+                                decoder.accept(_barrier(context, frame["barrier"]))
                             self._check(frame, decoder.accept, outbound=False)
                     else:
                         self.assertEqual(vector["direction"], "outbound")

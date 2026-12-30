@@ -12,7 +12,7 @@ from .._codec.outbound import _PROVIDERS
 from .._codec.providers import encode_list_providers
 from .._codec.results import Finished, OperationFacts
 from .._codec.run_request import prepare_run
-from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
+from .._codec.session import SessionFrames, prepare_open_session
 from .._install import InstallOperation
 from .._protocol_tables import INVENTORY_OPT_INS, RUN_OPT_INS
 from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, SubAgents, _Inventory, _as_error, _status_of
@@ -74,12 +74,11 @@ class RunOperation(OperationFacts):
 
     def payload(self, host_cwd: str | OSError | None) -> "tuple[RequestFrame, InboundFrames]":
         """The request frame and the decoder of its answers, encoded after the core allowed it."""
-        frame = _request_frame(self, host_cwd)
-        return frame, self.inbound(frame.opt_ins)
+        return _request_frame(self, host_cwd), self.inbound()
 
     def prepare(
         self, seconds: float, host_cwd: str | OSError | None = None,
-    ) -> tuple[bytes, frozenset[str]]:
+    ) -> bytes:
         request = replace(self.request, deadline_seconds=seconds)
         return prepare_run(self.run_id, request, self._launcher().argv(host_cwd))
 
@@ -88,10 +87,8 @@ class RunOperation(OperationFacts):
             object.__setattr__(self, "launcher", _Launcher(self.executable))
         return self.launcher
 
-    def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
-        return InboundFrames(
-            self.run_id, self.request.provider, opt_ins, self.request.reports,
-        )
+    def inbound(self) -> InboundFrames:
+        return InboundFrames(self.run_id, self.request.provider, self.request.reports)
 
     def failure(self, error: RunError) -> Finished:
         status = _status_of(error.code)
@@ -229,11 +226,11 @@ class SessionOperation(OperationFacts):
             object.__setattr__(self, "request", settings.request)
         return self.settings.frame(self.session_ref, self._launcher().written())
 
-    def payload(self, host_cwd: str | OSError | None) -> "tuple[SessionOpenEncodings, SessionFrames]":
+    def payload(self, host_cwd: str | OSError | None) -> "tuple[bytes, SessionFrames]":
         """The request frames and the decoder of their answers."""
         return self.frame(), self.inbound()
 
-    def frame(self) -> SessionOpenEncodings:
+    def frame(self) -> bytes:
         return prepare_open_session(self.session_ref, self.request, self._launcher().written())
 
     def _launcher(self) -> "_Launcher":
@@ -281,10 +278,9 @@ class RequestFrame:
     runs between the last clock check and the write.
     """
 
-    __slots__ = ("data", "_slot", "opt_ins")
+    __slots__ = ("data", "_slot")
 
-    def __init__(self, frame: bytes, opt_ins: frozenset[str] = frozenset()):
-        self.opt_ins = opt_ins
+    def __init__(self, frame: bytes):
         if frame.count(_TOKEN_TEXT) != 1:  # the encoder's own layout, never the caller's data
             raise AssertionError("The request frame does not hold one deadline.")
         start = frame.index(_TOKEN_TEXT) + len(_DEADLINE_KEY)
@@ -302,7 +298,7 @@ class RequestFrame:
 
 def first_request(
     operation: Operation, host_cwd: str | OSError | None,
-) -> "tuple[RequestFrame | bytes | SessionOpenEncodings, InboundFrames | SessionFrames]":
+) -> "tuple[RequestFrame | bytes, InboundFrames | SessionFrames]":
     """What is written to a new core, and the decoder of its first answers."""
     if asks(operation):
         # This decoder reads only the hello, and nothing of the unchecked
@@ -310,8 +306,6 @@ def first_request(
         return operation.check_frame(host_cwd), InboundFrames()
     request = (operation.frame() if isinstance(operation, SessionOperation)
                else _request_frame(operation, host_cwd))
-    if isinstance(operation, RunOperation):
-        return request, operation.inbound(request.opt_ins)
     return request, operation.inbound()
 
 
@@ -319,5 +313,5 @@ def _request_frame(
     operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
-        return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
+        return RequestFrame(operation.prepare(_DEADLINE_TOKEN, host_cwd))
     return RequestFrame(operation.frame(_DEADLINE_TOKEN))

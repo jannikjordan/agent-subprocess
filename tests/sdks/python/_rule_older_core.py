@@ -25,15 +25,14 @@ from agent_subprocess._update import CliUpdateCheck, CliUpdateResult
 
 TEXT = "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH."
 # Cases of one system's recording that the rule covers, on every system the same.
-CASES_PER_SYSTEM = 2580
+CASES_PER_SYSTEM = 2611
 # Run cases of the fake core's handshake section that are refusals, for each
 # system. The fake core must not answer their check, so the real core does.
 _OFF_MACOS = ("run max turns", "run native tools", "run reports")
 REFUSED_RUNS = {"darwin": ("run native tools",), "linux": _OFF_MACOS, "win32": _OFF_MACOS}
-# Event credit is not required (until B5), so a core without it is current and
-# answers as recorded, like one with every feature.
-CURRENT_HELLOS = ("/None", "/interactive_event_credit")
-_PATTERN = re.compile(r"older_core |facts \w+/core without |replay handshake .+/(?!(?:None|interactive_event_credit)$)[^/]+$")
+# The suffix of a handshake case whose hello lacks no feature.
+CURRENT_HELLO = "/None"
+_PATTERN = re.compile(r"older_core |facts \w+/core without |replay handshake .+/(?!None$)[^/]+$")
 _ERROR = RunError("core_error", TEXT)
 _ID = "0" * 32
 _PLAIN = SimpleNamespace(scrub=lambda text: text)
@@ -50,7 +49,7 @@ def covered(key: str) -> bool:
 def check_refusals(expected: dict) -> None:
     """The refused runs are exactly the ones the fake core leaves to the real core,
     so no refusal is answered by the fake."""
-    refused = {key.replace(CURRENT_HELLOS[1], CURRENT_HELLOS[0]) for key, answer in expected.items()
+    refused = {key for key, answer in expected.items()
                if key.startswith(("replay handshake run ", "replay approvals run/")) and not covered(key)
                and json.dumps(answer[0] if key.startswith("replay approvals") else answer).startswith('["raise"')}
     named = {f"replay handshake {name}/None" for name in REFUSED_RUNS[SYSTEM]}

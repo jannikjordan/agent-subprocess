@@ -242,9 +242,8 @@ class EncodingTest(unittest.TestCase):
         restored.__setstate__(old.__getstate__()[:-1])
         self.assertEqual(restored, old)
         self.assertEqual(pickle.loads(pickle.dumps(dataclasses.replace(old, answer_deltas=True))).answer_deltas, True)
-        encoded, opted = _run_request.prepare_run('r', dataclasses.replace(old, answer_deltas=True), None)
+        encoded = _run_request.prepare_run('r', dataclasses.replace(old, answer_deltas=True), None)
         self.assertIs(json.loads(encoded)['answer_deltas'], True)
-        self.assertEqual(opted, frozenset({'answer_deltas'}))
 
 
 class DeliveryTest(unittest.IsolatedAsyncioTestCase):

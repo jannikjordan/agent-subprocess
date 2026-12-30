@@ -23,10 +23,8 @@ generator = load_generator()
 
 
 class ProtocolTablesTest(unittest.TestCase):
-    def test_hello_requires_every_release_feature_but_event_credit(self):
-        """One named exception until B5; nothing else may drop out unseen."""
-        self.assertEqual(_protocol_tables.REQUIRED_FEATURES,
-                         tuple(name for name in CORE_FEATURES["release"] if name != "interactive_event_credit"))
+    def test_hello_requires_every_release_feature(self):
+        self.assertEqual(_protocol_tables.REQUIRED_FEATURES, tuple(CORE_FEATURES["release"]))
         self.assertIn("settings_check", _protocol_tables.REQUIRED_FEATURES)
 
     def test_the_packaged_tables_equal_the_schemas(self):

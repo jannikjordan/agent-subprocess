@@ -6,9 +6,8 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _session_cases import small_window
 from agent_subprocess import ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
-from _session_cases import legacy_event_stream
-from agent_subprocess._session_queue import SessionQueue
 from test_native_sessions import CLAUDE_ID, claude_interrupt, claude_response, expected, native
 from test_provider_turns import MINE, ended, said, user
 from test_session_agents import agent_call, claude_child_approval, task, wait_for_path
@@ -45,11 +44,17 @@ class ClearEndsTest(ClearCase):
             steps += [{"touch": "reached"}, *claude_interrupt(number)]
         if stage != "awaiting init" or cause == "interrupt":
             steps.append(init(NEW_ID))
+            # The stop was written before this `init`, and is written again.
+            if cause == "interrupt" and stage == "awaiting init":
+                steps += claude_interrupt(number, again=1)
         else:
             steps.append({"touch": "reached"})
         if cause == "interrupt":
             if stage != "awaiting init":
                 steps += claude_interrupt(number)
+                # The core reads the command before the `init` that waits.
+                if stage == "claiming the old session":
+                    steps += claude_interrupt(number, again=1)
             steps.append(ended("", number, user_message_uuid=MINE, session_id=NEW_ID, **INTERRUPTED))
         if cause == "eof":
             steps += [{"wait_for_file": "leave"}, {"exit": 0}]
@@ -174,23 +179,37 @@ class ClearEndsTest(ClearCase):
         await self.goes_on(session="ephemeral")
 
     @needs_debug_core
-    async def test_a_core_without_event_credit_ends_an_old_card_at_the_reset(self):
-        denied = expected(claude_response("held", {"behavior": "deny"}))
-        with legacy_event_stream():
-            async with self.old_agent([user("/clear"), reset(), denied, init(NEW_ID), cleared_result(NEW_ID)],
-                                      background_card=True) as (_, session):
-                events = session.events()
-                first = await self.turn(session, events, "First")
-                if not any(isinstance(event, ApprovalRequest) for event in first):
-                    await self.until(events, ApprovalRequest)
-                seen = await self.turn(session, events, "/clear")
-                self.assertEqual((self.states(seen), seen[-1].outcome), ([NEW_ID], "completed"))
-                await self.close(session, events)
+    async def test_a_persistent_chat_goes_on_after_clear(self):
+        await self.goes_on()
 
     @needs_debug_core
-    async def test_a_core_without_event_credit_goes_on_after_clear(self):
-        with legacy_event_stream():
-            await self.goes_on()
+    async def test_two_identities_arrive_through_a_saturated_transport(self):
+        """Nothing is read until the window is used up, so the second identity
+        leaves the core only for the credit of what is read."""
+        full = small_window(self, 4)
+        script = self.script(*clear(), *message("Flood", NEW_ID, 2), *clear(NEW_ID, THIRD_ID, number=3))
+        async with self.opened(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            sending = asyncio.ensure_future(self.send_all(session, ("/clear", "Flood", "/clear")))
+            await asyncio.wait_for(full.wait(), BOUND)
+            states, turns = [], 0
+            async with asyncio.timeout(BOUND):
+                async for event in events:
+                    if isinstance(event, SessionState):
+                        states.append(event.native_session_id)
+                    turns += isinstance(event, TurnFinished)
+                    if turns == 3:
+                        break
+                await sending
+            await self.close(session, events, THIRD_ID)
+        self.assertEqual(states, [NEW_ID, THIRD_ID])
+
+    async def send_all(self, session, texts):
+        """Send each text as soon as the core takes it: one turn runs at a time."""
+        for text in texts:
+            while (await session.send(text)).outcome != "accepted":
+                await asyncio.sleep(0.1)
 
     @needs_debug_core
     async def test_records_of_the_new_session_before_its_init_still_count(self):
@@ -237,39 +256,6 @@ class ClearEndsTest(ClearCase):
             seen = await self.turn(session, events, "Next")
             self.assertEqual([event for event in seen if isinstance(event, ToolCall)], [])
             await self.close(session, events)
-
-    @needs_debug_core
-    async def test_two_identities_arrive_through_a_saturated_transport(self):
-        """A reader that does not read until the end, on the queue of a core
-        without event credit, so that the transport stops and waits."""
-        script = self.script(*clear(), *message("Flood", NEW_ID, 2), *clear(NEW_ID, THIRD_ID, number=3))
-        with legacy_event_stream(), patch.dict(SessionQueue.__init__.__kwdefaults__, {"frames": 4}):
-            async with self.opened(script) as (_, session):
-                events = session.events()
-                await self.turn(session, events, "First")
-                sending = asyncio.ensure_future(self.send_all(session, ("/clear", "Flood", "/clear")))
-                await asyncio.sleep(2)
-                closing = asyncio.ensure_future(self.after(sending, session.close))
-                states, result = [], None
-                async for event in events:
-                    if isinstance(event, SessionState):
-                        states.append(event.native_session_id)
-                    if isinstance(event, SessionFinished):
-                        result = event.result
-                await asyncio.gather(closing, return_exceptions=True)
-        if result.status == "closed":
-            self.assertEqual(states, [NEW_ID, THIRD_ID])
-        else:
-            self.assertEqual(result.error.code, "consumer_stalled")
-
-    async def send_all(self, session, texts):
-        for text in texts:
-            await session.send(text)
-            await asyncio.sleep(0.3)
-
-    async def after(self, sending, command):
-        await asyncio.wait([sending], timeout=2)
-        return await command()
 
 
 def _ends(stage, cause):

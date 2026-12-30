@@ -48,20 +48,11 @@ class Reader:
         """The next stdout chunk; a cancellation meanwhile is a cancel, and reading goes on."""
         while True:
             try:
-                await self._wait_session_reader()
                 return await self._stdout.read(_READ_CHUNK)
             except asyncio.CancelledError:
                 self._cancelled_from_outside()
 
-    async def _wait_session_reader(self) -> None:
-        can_read = self._session_can_read
-        if can_read is not None:
-            await self._wait_flow(
-                lambda: self.session_cancelled or self._gave_up_stdin or can_read(), reading=True,
-            )
-
     async def _frame(self, line: bytearray) -> None:
-        await self._wait_session_reader()
         if self._trace is not None and self._operation.trace_frames:
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done() or self._facts.session_failure is not None:

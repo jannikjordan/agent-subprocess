@@ -191,7 +191,7 @@ def tables() -> dict:
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
     for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits", "buffered_events", "buffered_usage_events", "watchdog_seconds", "session_handshake_seconds"):
         result[name.upper()] = runner[name]
-    result["CHECK_RUN_SETTINGS"], result["CHECK_CHAT_SETTINGS"], result["REQUIRED_FEATURES"], result["RUN_MODE"] = *(tuple(load("check")["$defs"][name]["properties"]) for name in ("selection", "chat_selection")), tuple(name for name in json.loads(CORE_FEATURES.read_text(encoding="utf-8"))["release"] if name != "interactive_event_credit"), run_mode()  # one exception: B5 removes the path without event credit and its tests
+    result["CHECK_RUN_SETTINGS"], result["CHECK_CHAT_SETTINGS"], result["REQUIRED_FEATURES"], result["RUN_MODE"] = *(tuple(load("check")["$defs"][name]["properties"]) for name in ("selection", "chat_selection")), tuple(json.loads(CORE_FEATURES.read_text(encoding="utf-8"))["release"]), run_mode()
     return result
 
 

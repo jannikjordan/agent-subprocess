@@ -146,7 +146,7 @@ class Lifecycle:
         """
         self._operation = self._request = self._hello = None  # type: ignore[assignment]
         self._sink = lambda frame: None
-        self._session_sink = self._session_can_read = None
+        self._session_sink = None
         self._on_settled = None
         self._inbound = None
         self._facts.finished = None

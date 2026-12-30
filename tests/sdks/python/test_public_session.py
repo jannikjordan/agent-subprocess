@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from _repository import CURRENT
 from _binaries import fake_core
+from _session_cases import small_window
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
     AppToolsConfig,
@@ -36,7 +37,6 @@ from agent_subprocess._transport import (
     locate as _locate,
 )
 from agent_subprocess._session_events import _EVENT_TYPES, public_event
-from agent_subprocess._session_queue import SessionQueue
 from agent_subprocess._codec.session import _DATA, SessionFrames
 
 _READ = {"read_stdin": {"lines": 1}}
@@ -76,7 +76,20 @@ class Script:
         self.event("command_result", command_id=command_id,
                    outcome="accepted" if error is None else "rejected", error=error)
 
+    def commands_done(self, *, status="closed", error=None):
+        """The barrier over the results written so far, as the core sends it before the end."""
+        answered = [step["emit"]["data"]["command_id"] for step in self.steps
+                    if step.get("emit", {}).get("kind") == "command_result"]
+        close_id = "close" if "close" in answered else None
+        self.steps.append({"emit": {
+            "type": "commands_done", "session_ref": _REF, "provider": self.provider,
+            "last_sequence": self.sequence, "ordinary_count": len(answered) - (close_id is not None),
+            "close_id": close_id, "status": status, "error_code": None if error is None else error["code"],
+        }})
+
     def finish(self, *, status="closed", error=None):
+        if not any(step.get("emit", {}).get("type") == "commands_done" for step in self.steps):
+            self.commands_done(status=status, error=error)
         self.steps.extend([{"emit": {"type": "finished", "session": {
             "session_ref": _REF, "provider": self.provider, "status": status,
             "error": error, "native_session_id": _NATIVE,
@@ -128,6 +141,10 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.binary = fake_core()
         self.root = Path(self.enterContext(workspace_directory())).resolve()
 
+    def withhold_credit(self):
+        """Keep the credit off the wire of a fake that reads command by command."""
+        self.enterContext(patch.object(_session_api._ReceiptDispatcher, "acknowledge", lambda *_: None))
+
     async def open(self, script, *ids, _checked=True, **settings):
         self.case = Path(tempfile.mkdtemp(dir=self.root))
         executable = self.case / ("test-core.exe" if os.name == "nt" else "test-core")
@@ -160,6 +177,10 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         frames = [json.loads(line) for line in received.splitlines()]
         if frames:
             self.assertEqual(frames.pop(0)["type"], "check")
+        for frame in frames:
+            if frame["type"] == "open_session":
+                self.assertEqual(frame["event_window"], {
+                    "frames": _protocol_tables.EVENT_WINDOW_FRAMES, "bytes": _protocol_tables.EVENT_WINDOW_BYTES})
         return frames
 
     def observe_reader_wait(self):
@@ -177,14 +198,6 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(_core_transport.CoreTransport, "_wait_flow", observe_wait))
         return waiting
-
-    def use_credited_queue(self, frames=1):
-        """Use a small credited FIFO to expose deterministic reader pressure."""
-        from agent_subprocess._session_queue import CreditedSessionQueue
-        class Queue(CreditedSessionQueue):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, frames=frames, **kwargs)
-        self.enterContext(patch.object(_session_api, "CreditedSessionQueue", Queue))
 
     async def test_old_core_refuses_open_without_writing(self):
         for lacking, mode, retention in (
@@ -356,6 +369,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 await self.round_trip(provider)
 
     async def round_trip(self, provider):
+        self.withhold_credit()
         script = Script(provider, features=("interactive", "interactive_permission_modes"))
         script.steps.extend([_READ, _READ])  # Wait for send before reporting readiness.
         script.state()
@@ -432,6 +446,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((title["title"], close["type"]), (_PRIVATE, "close"))
 
     async def test_question_and_plan_exit_replies_write_the_exact_core_request_ids(self):
+        self.withhold_credit()
         script = Script()
         script.steps.extend([_READ, _READ])
         script.result("send")
@@ -481,7 +496,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_interrupt_without_consumer_reads_ack_and_preserves_final_snapshot(self):
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=2)))
+        small_window(self, 2)
         script = Script()
         script.steps.extend([_READ, _READ])
         script.result("send")
@@ -489,6 +504,8 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         script.event("answer_snapshot", "t1", text="retained")
         script.steps.extend([{"touch": "filled"}, _READ])
         script.result("interrupt")
+        # The window is full: the next event waits for the credit of a delivered one.
+        script.steps.append(_READ)
         script.event("turn_finished", "t1", outcome="interrupted", error=None)
         script.finish()
 
@@ -506,18 +523,18 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[4].outcome, "interrupted")
 
     async def test_close_without_consumer_drains_and_merges_discard_counts(self):
-        self.enterContext(patch.object(
-            _session_api, "SessionQueue", partial(SessionQueue, frames=3, reserve_bytes=4096),
-        ))
+        small_window(self, 5)
         script = Script()
         script.steps.extend([_READ, _READ])
         script.state()
         script.result("send")
         script.event("turn_started", "t1", command_id="send")
-        for i in range(5):
+        for i in range(3):
             script.event("answer_snapshot", "t1", text=f"snapshot {i}")
         script.steps.extend([{"touch": "filled"}, _READ])
         script.result("close")
+        for i in (3, 4):
+            script.event("answer_snapshot", "t1", text=f"snapshot {i}")
         script.event("turn_finished", "t1", outcome="interrupted", error=None)
         script.event("notice", reason="events_discarded", count=7)
         script.finish()
@@ -538,50 +555,15 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             ])
         self.assertEqual([event.kind for event in events], [
             "session", "command_result", "turn_started", "answer_snapshot", "answer_snapshot",
-            "answer_snapshot", "notice", "finished",
+            "command_result", "turn_finished", "notice", "finished",
         ])
-        self.assertEqual([event.text for event in events[3:6]], ["snapshot 0", "snapshot 1", "snapshot 2"])
+        self.assertEqual([event.text for event in events[3:5]], ["snapshot 0", "snapshot 1"])
         notice = events[-2]
         self.assertIsInstance(notice, SessionNotice)
         self.assertEqual((notice.reason, notice.count, notice.core_count, notice.sdk_count), (
-            "events_discarded", 11, 7, 4,
+            "events_discarded", 10, 7, 3,
         ))
         self.assertEqual(events[-1].result.status, "closed")
-
-    async def test_reserve_breach_fails_interrupt_and_closes_core_stdin(self):
-        self.enterContext(patch.object(
-            _session_api, "SessionQueue", partial(SessionQueue, frames=1, reserve_bytes=1024),
-        ))
-        for hold in (False, True):
-            with self.subTest(held_past_watchdog=hold):
-                await self.reserve_breach(hold)
-
-    async def reserve_breach(self, hold):
-        self.enterContext(patch.object(
-            _session_api, "CoreTransport", partial(_core_transport.CoreTransport, watchdog_seconds=1.0),
-        ))
-        script = Script()
-        script.steps.append(_READ)
-        script.state()
-        script.steps.extend([{"touch": "filled"}, _READ])
-        for _ in range(3):
-            script.event("answer_snapshot", "t1", text="x" * 2048)
-        script.steps.extend([_EOF, {"touch": "saw-eof"}])
-        if hold:
-            script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
-
-        async with asyncio.timeout(_BUDGET):
-            session = await self.open(script, "interrupt")
-            try:
-                self.assertTrue(await wait_for_path(self.case / "filled", _BUDGET))
-                with self.assertRaises(SessionError) as error:
-                    await session.interrupt()
-                self.assertEqual(error.exception.code, "consumer_stalled")
-                self.assertTrue(await wait_for_path(self.case / "saw-eof", _BUDGET))
-                events = await self.events(session)
-                self.assertEqual(events[-1].result.error.code, "core_error" if hold else "consumer_stalled")
-            finally:
-                (self.case / "release").touch()
 
     async def test_out_of_order_command_results_settle_only_the_matching_call(self):
         script = Script()
@@ -700,7 +682,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                                 (self.case / "release").touch()
                         self.assertEqual((await reply).outcome, "accepted")
                         await session._transport.result()
-                        self.assertFalse(session._receipts)
+                        self.assertFalse(session._receipts._pending)
                         self.assertFalse(session._approvals)
                         events = await self.events(session)
                         self.assertEqual([event.kind for event in events], [
@@ -711,30 +693,6 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         self.assertEqual([frame["type"] for frame in writes], ["open_session", "approval_reply"])
                         self.assertEqual(writes[-1]["decision"], "accept")
 
-    async def test_last_receipt_at_hard_capacity_fails_without_waiting_for_iterator(self):
-        self.enterContext(patch.object(
-            _session_api, "CoreTransport", partial(_core_transport.CoreTransport, watchdog_seconds=1.0),
-        ))
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))
-        script = Script()
-        script.steps.extend([_READ, _READ])
-        script.state()
-        script.event("answer_snapshot", "t1", text="reserve full")
-        script.result("reply")
-        script.steps.append(_EOF)
-        async with asyncio.timeout(_BUDGET):
-            session = await self.open(script, "reply")
-            # Even the receipt which exhausts public capacity is consumed first.
-            self.assertEqual((await session.reply("manual", "deny")).outcome, "accepted")
-            finished = await session._transport.result()
-            self.assertEqual(finished.result.error.code, "consumer_stalled")
-            self.assertFalse(session._receipts)
-            events = await self.events(session)
-            self.assertEqual(events[-1].result.error.code, "consumer_stalled")
-            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
-                "open_session", "approval_reply",
-            ])
-
     async def test_eof_without_receipt_settles_reply_without_iterator(self):
         script = Script()
         script.steps.extend([_READ, _READ])
@@ -743,41 +701,10 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SessionError) as error:
                 await session.reply("manual", "deny")
             self.assertEqual(error.exception.code, "core_error")
-            self.assertFalse(session._receipts)
+            self.assertFalse(session._receipts._pending)
             self.assertEqual([frame["type"] for frame in await self.writes(session)], [
                 "open_session", "approval_reply",
             ])
-
-    async def test_unanswered_cards_protect_control_flow_until_bounded_overflow(self):
-        self.enterContext(patch.object(
-            _session_api, "CoreTransport", partial(_core_transport.CoreTransport, watchdog_seconds=1.0),
-        ))
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=2)))
-        waiting = self.observe_reader_wait()
-        script = Script()
-        script.steps.extend([_READ, {"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 15000}])
-        for request_id in ("manual-1", "manual-2"):
-            script.event(
-                "approval_request", "t1", request_id=request_id, kind="command",
-                decisions=["accept", "decline"], preview_complete=True,
-                action={"command": "synthetic", "cwd": "/synthetic"},
-            )
-        for i in range(3):
-            script.event("answer_snapshot", "t1", text=f"snapshot {i}")
-        script.steps.append(_EOF)
-        session = await self.open(script)
-        self.assertTrue(await wait_for_path(self.case / "ready", _BUDGET))
-        (self.case / "release").touch()
-        async with asyncio.timeout(_BUDGET):
-            await waiting.wait()
-            result = await session._transport.result()
-            self.assertEqual(result.result.error.code, "consumer_stalled")
-            self.assertFalse(session._approvals)
-            events = await self.events(session)
-            self.assertEqual([event.kind for event in events], [
-                "approval_request", "approval_request", "answer_snapshot", "answer_snapshot", "finished",
-            ])
-            self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
 
     async def test_unresolved_request_ids_have_a_bound_independent_of_public_reads(self):
         self.enterContext(patch.object(_session_api, "SESSION_QUEUE_FRAMES", 2))
@@ -799,7 +726,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
 
     async def test_active_iterator_truncates_updates_and_drains_buffered_bursts(self):
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=4)))
+        small_window(self, 8)
         script = Script()
         script.steps.extend([_READ, {"touch": "ready"}, {
             "wait_for_file": "release", "timeout_ms": 15000,
@@ -810,7 +737,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                      action={"command": "synthetic", "cwd": "/synthetic"})
         for _ in range(1024):
             script.event("answer_delta", "t1", text="x")
-        for _ in range(1024):
+        for _ in range(2):
             script.event("answer_snapshot", "t1", text="synthetic snapshot")
         script.event("approval_resolved", "t1", request_id="manual",
                      reason="provider_withdrawn", decision=None)
@@ -873,47 +800,10 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*calls, consumer, return_exceptions=True)
 
 
-    async def test_reply_inside_iteration_waits_for_progress_at_full_control_capacity(self):
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))
-        script = Script()
-        script.steps.append(_READ)
-        script.event("approval_request", "t1", request_id="manual", kind="command",
-                     decisions=["accept", "decline"], preview_complete=True,
-                     action={"command": "synthetic", "cwd": "/synthetic"})
-        script.steps.append(_READ)
-        for _ in range(2):
-            script.event("answer_snapshot", "t1", text="retained")
-        script.result("reply")
-        script.event("approval_resolved", "t1", request_id="manual", reason="answered", decision="accept")
-        script.finish()
-        async with asyncio.timeout(_BUDGET):
-            session = await self.open(script, "reply")
-            events = []
-            async for event in session.events():
-                events.append(event)
-                if event.kind == "approval_request":
-                    result = await session.reply(event.request_id, "accept")
-                    self.assertEqual(result.outcome, "accepted")
-            self.assertEqual([event.kind for event in events], [
-                "approval_request", "answer_snapshot", "answer_snapshot", "command_result",
-                "approval_resolved", "finished",
-            ])
-            self.assertEqual(events[-1].result.status, "closed")
-            self.assertFalse(session._receipts)
-            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
-                "open_session", "approval_reply",
-            ])
-
-    async def test_lifecycle_cancellation_during_control_wait_settles_receipts_and_admission(self):
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))
+    async def test_lifecycle_cancellation_settles_receipts_and_admission(self):
         self.enterContext(patch.object(_session_api, "SESSION_QUEUE_FRAMES", 1))
-        waiting = self.observe_reader_wait()
         script = Script()
-        script.steps.extend([_READ, _READ])
-        script.event("answer_snapshot", "t1", text="one")
-        script.event("answer_snapshot", "t1", text="two")
-        script.event("answer_snapshot", "t1", text="held")
-        script.steps.extend([_READ, {"touch": "saw-cancel"}])
+        script.steps.extend([_READ, _READ, {"touch": "replied"}, _READ, {"touch": "saw-cancel"}])
         script.finish(status="cancelled", error={"code": "cancelled", "message": "Cancelled."})
         async with asyncio.timeout(_BUDGET):
             session = await self.open(script, "reply", "waiting")
@@ -924,7 +814,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     completions[index] += 1
                 call.add_done_callback(completed)
             try:
-                await waiting.wait()
+                self.assertTrue(await wait_for_path(self.case / "replied", _BUDGET))
                 self.assertEqual(len(session._receipts._pending), 1)
                 self.assertTrue(all(not call.done() for call in calls))
                 session._transport._task.cancel()
@@ -935,7 +825,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 await session._transport._task
                 self.assertIsNotNone(session._transport._facts.exited_at)
                 self.assertTrue(await wait_for_path(self.case / "saw-cancel", _BUDGET))
-                self.assertFalse(session._receipts)
+                self.assertFalse(session._receipts._pending)
                 self.assertFalse(session._receipts._queued)
                 self.assertEqual((await self.events(session))[-1].result.status, "cancelled")
                 self.assertEqual([frame["type"] for frame in await self.writes(session)], [
@@ -947,9 +837,9 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*calls, return_exceptions=True)
 
 
-    async def test_negotiated_reply_receipts_bypass_lossless_backlog(self):
-        self.use_credited_queue()
-        script = Script(features=("interactive", "interactive_event_credit"))
+    async def test_reply_receipts_bypass_lossless_backlog(self):
+        small_window(self, 1)
+        script = Script()
         script.steps.append(_READ)
         script.event("approval_request", "t1", request_id="manual", kind="command",
                      decisions=["accept", "decline"], preview_complete=True,
@@ -982,14 +872,19 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                              [f"lossless message {i}" for i in range(3)])
             self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
             self.assertEqual(events[-1].result.status, "closed")
+            writes = await self.writes(session)
+            self.assertEqual([frame["type"] for frame in writes[:4]],
+                             ["open_session", "event_credit", "approval_reply", "interrupt"])
+            self.assertEqual(writes[1], {"type": "event_credit", "session_ref": _REF, "through": 1})
+            self.assertEqual({frame["type"] for frame in writes[4:]} - {"event_credit"}, set())
 
     async def test_close_and_cancel_wake_a_terminal_reader_wait(self):
-        self.use_credited_queue()
+        small_window(self, 1)
         waiting = self.observe_reader_wait()
         for action in ("close", "cancel"):
             with self.subTest(action=action):
                 waiting.clear()
-                script = Script(features=("interactive", "interactive_event_credit"))
+                script = Script()
                 script.steps.append(_READ)
                 script.event("answer_snapshot", "t1", text="first")
                 script.steps.append({"emit": {
@@ -1016,9 +911,72 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((notices[0].reason, notices[0].count), ("events_discarded", 1))
                     self.assertEqual(events[-1].kind, "finished")
 
+    def stalling_reader(self):
+        """Fill a window of one frame and bound the stall by a second. Returns
+        the event set once the reader waits for the consumer."""
+        small_window(self, 1)
+        self.enterContext(patch.object(
+            _session_api, "CoreTransport", partial(_core_transport.CoreTransport, watchdog_seconds=1.0),
+        ))
+        return self.observe_reader_wait()
+
+    def stalled_script(self):
+        """Two answers for a consumer that reads neither; `saw-eof` tells that
+        the SDK closed stdin."""
+        script = Script()
+        script.steps.append(_READ)
+        script.event("answer_snapshot", "t1", text="first")
+        script.commands_done()
+        script.event("answer_snapshot", "t1", text="second")
+        script.finish()
+        eof = script.steps.pop()
+        script.steps.extend([eof, {"touch": "saw-eof"}])
+        return script
+
+    async def test_watchdog_ends_a_terminal_reader_wait(self):
+        waiting = self.stalling_reader()
+        for hung, code in ((False, "consumer_stalled"), (True, "core_error")):
+            with self.subTest(hung_core=hung):
+                waiting.clear()
+                script = self.stalled_script()
+                if hung:
+                    script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
+                async with asyncio.timeout(_BUDGET):
+                    session = await self.open(script)
+                    try:
+                        await waiting.wait()
+                        # Nothing is read until the SDK has given up on its own.
+                        self.assertTrue(await wait_for_path(self.case / "saw-eof", _BUDGET))
+                        events = await self.events(session)
+                        self.assertEqual(events[-1].result.error.code, code)
+                    finally:
+                        (self.case / "release").touch()
+
+    async def test_a_stall_bound_timer_that_runs_early_is_armed_again(self):
+        waiting = self.stalling_reader()
+        loop = asyncio.get_running_loop()
+        call_at, ran_early = loop.call_at, []
+
+        def early(when, callback, *args, **kwargs):
+            """Run the reader's wake-up before its time, as a coarse clock does."""
+            if getattr(callback, "__func__", None) is not _flow.SessionFlow.flow_changed:
+                return call_at(when, callback, *args, **kwargs)
+            ran_early.append(when)
+            handle = call_at(when - 0.05, callback, *args, **kwargs)
+            return SimpleNamespace(when=lambda: when, cancel=handle.cancel)
+
+        with patch.object(loop, "call_at", early):
+            async with asyncio.timeout(_BUDGET):
+                session = await self.open(self.stalled_script())
+                await waiting.wait()
+                self.assertTrue(await wait_for_path(self.case / "saw-eof", _BUDGET / 3))
+                events = await self.events(session)
+        self.assertTrue(ran_early)
+        self.assertEqual(events[-1].result.error.code, "consumer_stalled")
+
     async def test_terminal_policy_approval_backlog_preserves_lossless_output(self):
-        self.use_credited_queue()
-        script = Script(features=("interactive", "interactive_event_credit", "approval_policy"))
+        small_window(self, 1)
+        script = Script()
         script.steps.append(_READ)
         script.event("answer_snapshot", "t1", text="first")
         script.steps.append({"emit": {
@@ -1044,57 +1002,3 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(session._policy_tasks)
                 cancel.assert_not_called()
                 self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
-
-    async def test_lossless_backlog_before_reply_receipt_fails_bounded_without_grant(self):
-        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))
-        self.enterContext(patch.object(
-            _session_api, "CoreTransport", partial(_core_transport.CoreTransport, watchdog_seconds=1.0),
-        ))
-        script = Script()
-        script.steps.append(_READ)
-        script.event("approval_request", "t1", request_id="manual", kind="command",
-                     decisions=["accept", "decline"], preview_complete=True,
-                     action={"command": "synthetic", "cwd": "/synthetic"})
-        script.steps.extend([_READ, _READ])
-        for i in range(3):
-            script.event("answer_snapshot", "t1", text=f"lossless message {i}")
-        script.result("reply")
-        script.result("interrupt")
-        script.event("approval_resolved", "t1", request_id="manual", reason="answered", decision="decline")
-        script.finish()
-        async with asyncio.timeout(_BUDGET):
-            session = await self.open(script, "reply", "interrupt")
-            calls = []
-            completions = [0, 0]
-            events = []
-            try:
-                async for event in session.events():
-                    events.append(event)
-                    if event.kind == "approval_request":
-                        calls = [asyncio.create_task(session.reply(event.request_id, "decline")),
-                                 asyncio.create_task(session.interrupt())]
-                        for i, call in enumerate(calls):
-                            def completed(task, index=i):
-                                completions[index] += 1
-                            call.add_done_callback(completed)
-                        # Deliberately pause consumption before three lossless messages.
-                        with self.assertRaises(SessionError) as error:
-                            await calls[0]
-                        self.assertEqual(error.exception.code, "consumer_stalled")
-                results = await asyncio.gather(*calls, return_exceptions=True)
-                self.assertTrue(all(isinstance(result, SessionError) and result.code == "consumer_stalled"
-                                    for result in results))
-                self.assertEqual(completions, [1, 1])
-                self.assertEqual(events[-1].result.error.code, "consumer_stalled")
-                self.assertFalse(any(event.kind == "command_result" for event in events))
-                writes = await self.writes(session)
-                self.assertEqual([frame["type"] for frame in writes], [
-                    "open_session", "approval_reply", "interrupt",
-                ])
-                self.assertEqual([frame["decision"] for frame in writes if frame["type"] == "approval_reply"],
-                                 ["decline"])
-                self.assertIsNotNone(session._transport._facts.exited_at)
-            finally:
-                for call in calls:
-                    call.cancel()
-                await asyncio.gather(*calls, return_exceptions=True)

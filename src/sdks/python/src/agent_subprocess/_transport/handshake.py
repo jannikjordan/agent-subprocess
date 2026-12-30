@@ -1,5 +1,6 @@
 """The writer and the handshake of a `CoreTransport`."""
 
+import json
 import logging
 import math
 
@@ -8,8 +9,6 @@ from .._codec.errors import WireError
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
-from .._codec.session import (AGENT_APPROVALS_FEATURE, CHAT_CONTEXT_FEATURE, PROVIDER_TURNS_FEATURE, SessionFrames,
-                              SessionOpenEncodings)
 from .._install import InstallOperation
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
@@ -124,42 +123,26 @@ class Handshake:
         self._write_request(hello, budget)
 
     def _write_request(self, hello: Hello, budget: float) -> None:
-        """Add what the hello allows to the request frame and write it."""
+        """Complete the request frame and write it."""
         if isinstance(self._operation, RunOperation) and not self._opt_in(self._operation.opt_ins, "run"):
             return
         if isinstance(self._operation, RunOperation) and self._lane:
-            enabled = "interactive_event_credit" in hello.features
-            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
-            if enabled:
-                import json
-                self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
-                if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:
-                    self.session_failed(WireError("invalid_request", "The run request is too large."))
-                    return
-            self._inbound.select_credit(enabled)
-            if self._session_negotiate is not None:
-                self._session_negotiate(enabled)
+            assert isinstance(self._request, RequestFrame)
+            window = {"frames": EVENT_WINDOW_FRAMES, "bytes": EVENT_WINDOW_BYTES}
+            self._request.data[-2:] = b',"event_window":' + json.dumps(window, separators=(",", ":")).encode() + b'}\n'
+            if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:
+                self.session_failed(WireError("invalid_request", "The run request is too large."))
+                return
         if isinstance(self._operation, SessionOperation):
             if self._stdin_closed():
                 self._failed_session_open()
                 return
-            assert isinstance(self._request, SessionOpenEncodings)
-            enabled = "interactive_event_credit" in hello.features
-            selected = self._request.credited if enabled else self._request.legacy
-            # Each feature and the request member that accepts it.
-            for feature, member in ((AGENT_APPROVALS_FEATURE, "agent_approvals"),
-                                    (PROVIDER_TURNS_FEATURE, "provider_turns"),
-                                    (CHAT_CONTEXT_FEATURE, "context_events")):
-                if feature in hello.features:
-                    selected = selected[:-2] + f',"{member}":true}}\n'.encode()
+            assert isinstance(self._request, bytes)
+            selected = self._request[:-2] + b',"agent_approvals":true,"provider_turns":true,"context_events":true}\n'
             if len(selected) > MAX_OUTBOUND_FRAME_BYTES:
                 self.session_failed(WireError("invalid_request", "The session request is too large."))
                 return
             self._request = selected
-            assert isinstance(self._inbound, SessionFrames)
-            self._inbound.select_credit(enabled)
-            if self._session_negotiate is not None:
-                self._session_negotiate(enabled)
             self._opening_hello = hello
         self._unsent = False  # before the write: one that raises may have delivered the request
         self._process.requested = True  # type: ignore[union-attr]

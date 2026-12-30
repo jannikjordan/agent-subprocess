@@ -7,7 +7,7 @@ from enum import Enum, auto
 from pathlib import Path
 
 from .._codec.inbound import InboundFrames
-from .._codec.session import SessionFrames, SessionOpenEncodings
+from .._codec.session import SessionFrames
 from .._install import InstallOperation
 from .._models import RunError
 from .._operations.requests import RequestFrame
@@ -32,7 +32,7 @@ class _StartupEnded(Exception):
 @dataclass(frozen=True, slots=True)
 class _Prepared:
     core: Path
-    request: RequestFrame | bytes | SessionOpenEncodings
+    request: RequestFrame | bytes
     inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
 
 

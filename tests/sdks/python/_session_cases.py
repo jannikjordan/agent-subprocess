@@ -3,8 +3,8 @@
 import asyncio
 import json
 from contextvars import ContextVar
-from dataclasses import asdict, replace
-from contextlib import contextmanager
+from dataclasses import asdict
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -12,7 +12,10 @@ from uuid import uuid4
 from _repository import RUNNER
 from _scenarios import wait_for_path
 from agent_subprocess import AppToolsConfig, CommandResult, SessionError, SessionFinished, SessionRequest
-from agent_subprocess import _session_api
+from agent_subprocess import _protocol_tables, _session_api
+from agent_subprocess._operations.requests import SessionOperation
+from agent_subprocess._session_queue import SessionQueue
+from agent_subprocess._transport.handshake import Handshake
 
 BOUND = 45
 ADAPTER_HOOK = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER"
@@ -24,17 +27,34 @@ METADATA = {"kind", "session_ref", "provider", "sequence", "turn_id"}
 _command_name = ContextVar("script_command", default=None)
 
 
-@contextmanager
-def legacy_event_stream():
-    """Exercise queue-and-reserve compatibility without selecting event credit."""
-    from agent_subprocess._transport.core_transport import CoreTransport
-    original = CoreTransport._on_hello
-    def legacy_hello(transport, hello):
-        hello = replace(hello, features=tuple(name for name in hello.features
-                                             if name != "interactive_event_credit"))
-        original(transport, hello)
-    with patch.object(CoreTransport, "_on_hello", legacy_hello):
-        yield
+def small_window(test, frames):
+    """Negotiate an event window of `frames` and bound the queue by the same
+    for the rest of the test. Returns the event set once that queue is full."""
+    full = asyncio.Event()
+
+    class ObservedQueue(SessionQueue):
+        def offer(self, event, wire_bytes):
+            accepted = super().offer(event, wire_bytes)
+            if len(self._fifo) == frames:
+                full.set()
+            return accepted
+
+    test.enterContext(patch.object(_protocol_tables, "EVENT_WINDOW_FRAMES", frames))
+    test.enterContext(patch.object(_session_api, "SessionQueue", partial(ObservedQueue, frames=frames)))
+    return full
+
+
+def older_sdk_request(*members):
+    """Write chat requests without `members`, as an SDK that did not know them."""
+    original = Handshake._send_request
+
+    def send(transport, remaining):
+        if isinstance(transport._operation, SessionOperation):
+            for member in members:
+                transport._request = transport._request.replace(f',"{member}":true'.encode(), b"")
+        return original(transport, remaining)
+
+    return patch.object(Handshake, "_send_request", send)
 
 
 def scripted_id():

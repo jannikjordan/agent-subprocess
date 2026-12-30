@@ -33,8 +33,6 @@ Run scripted core scenarios against the SDK transport and public API.
   it.
 - `handshake/reply_right_after_hello` omits the barrier on purpose, and the handshake
   failure cases never reach it.
-- A `transport` run request can list `opt_in` fields. The runner passes these through an SDK transport test hook.
-- A name without a matching opt-in field stands for a feature of that name. This tests the `hello.features` gate with a synthetic feature before any public field opts in.
 
 ## Scope
 

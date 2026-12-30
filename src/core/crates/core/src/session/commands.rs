@@ -100,80 +100,100 @@ impl<'a> Session<'a> {
                 self.closing = true;
                 return Ok(());
             }
-            "interrupt" => {
-                {
-                    let mut state = self.gate.lock().unwrap();
-                    if self.request.app_tools.is_some() && let Some(turn) = &self.turn {
-                        state.stop_grants(turn.id);
-                    }
-                    // Executions reported after this command are stopped too.
-                    state.revoke_agents();
-                    self.agents_running = state.ledger.running(Instant::now());
-                }
-                return self.interrupt(Some(command));
-            }
-            "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
-                if self.request.approval_policy.is_some()
-                    && !crate::rules::run_rules::POLICY_MODES.contains(&mode)
-                {
-                    return Err(Failure::unsupported(crate::rules::run_rules::POLICY_ELEVATED));
-                }
-                crate::rules::check::chat::validate_mode(self.id.provider, mode, acknowledged)?;
-                require_mode_mapping(mode, self.permission_modes)?;
-                Ok(mode)
-            }) {
-                Err(error) => error,
-                Ok(mode)
-                    if self
-                        .mode_changes_after
-                        .is_some_and(|minimum| self.turn_count >= minimum)
-                        && self.startup.is_none()
-                        && self.pending_mode.is_none()
-                        && self.pending_title.is_none() =>
-                {
-                    self.pending_mode = Some((Some(command), mode.to_owned()));
-                    self.idle = None;
-                    return Ok(());
-                }
-                Ok(_) => unsupported(),
-            },
-            "set_title" => match frame
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|title| !title.trim().is_empty())
-            {
-                None => invalid(),
-                Some(title)
-                    if self.title_control != TitleControl::Unsupported
-                        && self.startup.is_none()
-                        && self.pending_mode.is_none()
-                        && self.pending_title.is_none() =>
-                {
-                    if self.writer.event_credit_enabled() {
-                        let Some(slot) = self.writer.title_slot() else {
-                            self.result(command, Some(&event_backlog()));
-                            return Ok(());
-                        };
-                        self.pending_title_slot = Some(slot);
-                    }
-                    self.pending_title = Some((command, Some(title.to_owned())));
-                    self.idle = None;
-                    return Ok(());
-                }
-                Some(_) => unsupported(),
-            },
+            "interrupt" => return self.stop_tree(command),
+            "set_mode" => return self.queue_mode(command, mode.expect("set_mode")),
+            "set_title" => return self.queue_title(command, &frame),
             "approval_reply" => return self.approval_reply(command, &frame),
             _ => unsupported(),
         };
+        self.refuse(command, rejection)
+    }
+
+    /// Answer a command that is not taken; the session idles again.
+    fn refuse(&mut self, command: Command, rejection: Failure) -> Result<()> {
         self.reset_idle();
         self.result(command, Some(&rejection));
         Ok(())
     }
 
+    fn stop_tree(&mut self, command: Command) -> Result<()> {
+        {
+            let mut state = self.gate.lock().unwrap();
+            if self.request.app_tools.is_some() && let Some(turn) = &self.turn {
+                state.stop_grants(turn.id);
+            }
+            // Executions reported after this command are stopped too.
+            state.revoke_agents();
+            self.agents_running = state.ledger.running(Instant::now());
+        }
+        self.interrupt(Some(command))
+    }
+
+    /// Check a mode change and hold it until the adapter can take it.
+    fn queue_mode(&mut self, command: Command, mode: Result<(&str, bool)>) -> Result<()> {
+        let checked = mode.and_then(|(mode, acknowledged)| {
+            if self.request.approval_policy.is_some()
+                && !crate::rules::run_rules::POLICY_MODES.contains(&mode)
+            {
+                return Err(Failure::unsupported(crate::rules::run_rules::POLICY_ELEVATED));
+            }
+            crate::rules::check::chat::validate_mode(self.id.provider, mode, acknowledged)?;
+            require_mode_mapping(mode, self.permission_modes)?;
+            Ok(mode)
+        });
+        let rejection = match checked {
+            Err(error) => error,
+            Ok(mode)
+                if self
+                    .mode_changes_after
+                    .is_some_and(|minimum| self.turn_count >= minimum)
+                    && self.startup.is_none()
+                    && self.pending_mode.is_none()
+                    && self.pending_title.is_none() =>
+            {
+                self.pending_mode = Some((Some(command), mode.to_owned()));
+                self.idle = None;
+                return Ok(());
+            }
+            Ok(_) => unsupported(),
+        };
+        self.refuse(command, rejection)
+    }
+
+    /// Check a title and hold it until the adapter can take it.
+    fn queue_title(&mut self, command: Command, frame: &Map<String, Value>) -> Result<()> {
+        let rejection = match frame
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+        {
+            None => invalid(),
+            Some(title)
+                if self.title_control != TitleControl::Unsupported
+                    && self.startup.is_none()
+                    && self.pending_mode.is_none()
+                    && self.pending_title.is_none() =>
+            {
+                if self.writer.event_credit_enabled() {
+                    let Some(slot) = self.writer.title_slot() else {
+                        self.result(command, Some(&event_backlog()));
+                        return Ok(());
+                    };
+                    self.pending_title_slot = Some(slot);
+                }
+                self.pending_title = Some((command, Some(title.to_owned())));
+                self.idle = None;
+                return Ok(());
+            }
+            Some(_) => unsupported(),
+        };
+        self.refuse(command, rejection)
+    }
+
     /// Hold a message or a compaction until the adapter can take it.
     fn queue_turn(&mut self, command: Command, kind: &str, frame: &Map<String, Value>) -> Result<()> {
         let text = frame.get("text").and_then(Value::as_str).filter(|text| {
-            !text.is_empty() && text.len() <= TEXT_LIMIT && !text.contains('\0')
+            !text.is_empty() && text.len() <= MAX_PROMPT_BYTES && !text.contains('\0')
         });
         let pending = if kind == "send" {
             text.map(|text| Some(text.to_owned())).ok_or_else(invalid)
@@ -188,10 +208,7 @@ impl<'a> Session<'a> {
                 self.pending_send = Some((command, text));
                 self.idle = None;
             }
-            Err(rejection) => {
-                self.reset_idle();
-                self.result(command, Some(&rejection));
-            }
+            Err(rejection) => return self.refuse(command, rejection),
         }
         Ok(())
     }

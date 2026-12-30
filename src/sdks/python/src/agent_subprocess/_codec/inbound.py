@@ -36,8 +36,7 @@ def _reject(_value: object) -> bool:
 class InboundFrames:
     """Checks the frames of one operation, in order, and converts them.
 
-    Pass the run's ID and provider for a run, nothing for an inventory, and
-    the opt-in request fields the request carries. `accept` takes each line
+    Pass the run's ID and provider for a run, nothing for an inventory. `accept` takes each line
     from `LineReader` and returns `Hello`, then a `RunEvent` per event (still
     numbered by the wire), then `Finished`. After `Finished` it rejects every
     frame; the caller ignores them.
@@ -50,7 +49,6 @@ class InboundFrames:
         self,
         run_id: str | None = None,
         provider: Provider | None = None,
-        opt_ins: frozenset[str] = frozenset(),
         reports: ReportSpec | None = None,
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
@@ -72,11 +70,6 @@ class InboundFrames:
         # Read each control frame with the table that checks it.
         self._tables = {**self._tables, **{kind: self._controls._tables[kind]
                                            for kind in ("session_event", "commands_done")}}
-
-    def select_credit(self, enabled: bool) -> None:
-        """Use the shared command ledger for configured run controls."""
-        assert self._controls is not None
-        self._controls.select_credit(enabled)
 
     def command_sent(self, command_id: str, closing: bool) -> None:
         """Record configured reply transmission before it reaches stdin."""
@@ -169,7 +162,7 @@ class InboundFrames:
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
             result = frame["result"]
-            if self._controls is not None and self._controls.credited:
+            if self._controls is not None:
                 barrier = self._controls.barrier
                 status = "closed" if result["status"] == "succeeded" else result["status"]
                 code = result["error"]["code"] if result["error"] else None

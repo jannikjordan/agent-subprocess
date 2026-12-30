@@ -51,13 +51,13 @@ class ConfiguredPolicyTest(unittest.TestCase):
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 request = dataclasses.replace(self.request(provider), approval_policy=choice)
-                _, bits = prepare_run('configured', request, None)
+                self.assertEqual(json.loads(prepare_run('configured', request, None))['approval_policy'], choice)
                 for features in ([], ['run_user_cli'], ['run_user_cli', 'interactive_event_credit']):
-                    decoder = InboundFrames('configured', provider, bits)
+                    decoder = InboundFrames('configured', provider)
                     with self.subTest(provider=provider, choice=choice, features=features), self.assertRaises(WireError) as caught:
                         decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=features)).encode())
                     self.assertEqual(caught.exception.code, 'core_error')
-                decoder = InboundFrames('configured', provider, bits)
+                decoder = InboundFrames('configured', provider)
                 decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0',
                     features=CURRENT)).encode())
 
@@ -140,47 +140,45 @@ class ConfiguredPolicyTest(unittest.TestCase):
 
 
 class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
-    def session(self, provider, choice, credited):
+    def session(self, provider, choice):
         with patch.object(_client, 'CoreTransport', ScriptedTransport):
             session = _client.Session(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                 workspace_trusted=True, approval_policy=choice, approval_timeout_seconds=30), None)
-        session._negotiate(credited)
         return session
 
     async def test_no_iterator_saturated_queue_delayed_receipts_and_manual_refusal(self):
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
-                for credited in (False, True):
-                    for delayed in (False, True):
-                        with self.subTest(provider=provider, choice=choice, credited=credited, delayed=delayed):
-                            session = self.session(provider, choice, credited)
-                            transport = session._transport
-                            transport.delay = delayed
-                            for i in range(256):
-                                session._emit('activity', activity='synthetic')
-                            data = answered(choice, card('tool' if provider == 'claude' else 'command'))
-                            # Feed the production control callback without starting an iterator.
-                            async with asyncio.timeout(_BUDGET):
-                                await session._on_control(control(provider, 1, 'approval_request', **data), 100)
-                                await transport.ready.wait()
-                                if delayed:
-                                    await transport.receipt(transport.frames[0])
-                                await asyncio.gather(*session._policy_tasks)
-                            expected = ('allow' if provider == 'claude' else 'accept') if choice == 'auto_approve' else ('deny' if provider == 'claude' else 'decline')
-                            self.assertEqual([x['decision'] for x in transport.frames], [expected])
-                            self.assertFalse(session._receipts)
-                            with self.assertRaises(SessionError):
-                                await session.reply('a1', expected)
-                            await session._on_control(control(provider, 3, 'approval_resolved', request_id='a1',
-                                decision=expected, reason='replied'), 100)
-                            self.assertFalse(session._approvals)
+                for delayed in (False, True):
+                    with self.subTest(provider=provider, choice=choice, delayed=delayed):
+                        session = self.session(provider, choice)
+                        transport = session._transport
+                        transport.delay = delayed
+                        for i in range(256):
+                            session._emit('activity', activity='synthetic')
+                        data = answered(choice, card('tool' if provider == 'claude' else 'command'))
+                        # Feed the production control callback without starting an iterator.
+                        async with asyncio.timeout(_BUDGET):
+                            await session._on_control(control(provider, 1, 'approval_request', **data), 100)
+                            await transport.ready.wait()
+                            if delayed:
+                                await transport.receipt(transport.frames[0])
+                            await asyncio.gather(*session._policy_tasks)
+                        expected = ('allow' if provider == 'claude' else 'accept') if choice == 'auto_approve' else ('deny' if provider == 'claude' else 'decline')
+                        self.assertEqual([x['decision'] for x in transport.frames], [expected])
+                        self.assertFalse(session._receipts._pending)
+                        with self.assertRaises(SessionError):
+                            await session.reply('a1', expected)
+                        await session._on_control(control(provider, 3, 'approval_resolved', request_id='a1',
+                            decision=expected, reason='replied'), 100)
+                        self.assertFalse(session._approvals)
 
     async def test_excluded_refusal_only_accept_only_and_rejected_receipt_cancel(self):
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 for variant in ('excluded', 'refusal_only', 'accept_only', 'rejected'):
                     with self.subTest(provider=provider, choice=choice, variant=variant):
-                        session = self.session(provider, choice, True)
+                        session = self.session(provider, choice)
                         transport = session._transport
                         data = card('tool' if provider == 'claude' else 'command')
                         refusal = data['decisions'][-1]
@@ -209,7 +207,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
         for choice in ('auto_approve', 'auto_deny'):
             for answer in ({}, {'policy_decision': None}, {'policy_decision': 'cancel'}):
                 with self.subTest(choice=choice, answer=answer):
-                    session = self.session('claude', choice, True)
+                    session = self.session('claude', choice)
                     transport = session._transport
                     async with asyncio.timeout(_BUDGET):
                         await session._on_control(control('claude', 1, 'approval_request', **card('tool', **answer)), 100)
@@ -221,9 +219,9 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 with self.subTest(provider=provider, choice=choice):
-                    session = self.session(provider, choice, True)
+                    session = self.session(provider, choice)
                     transport = session._transport
-                    decoder = InboundFrames(RUN, provider, frozenset({'workspace_trusted'}))
+                    decoder = InboundFrames(RUN, provider)
                     decoder.use_control_lane()
                     decoder.accept(json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.18.0',
                                                'features': list(CURRENT)}).encode())
@@ -247,7 +245,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*(n for n in CURRENT if n != 'approval_policy'), 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[n for n in CURRENT if n != 'approval_policy'])},
                         {'read_stdin': {'lines': 1}},
                     ]}, 'observed.jsonl')
                     writes = []
@@ -268,47 +266,46 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
         from agent_subprocess._codec.results import Finished
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
-                for credited in (False, True):
-                    for shutdown in ('eof', 'capacity', 'blocked_write'):
-                        with self.subTest(provider=provider, choice=choice, credited=credited, shutdown=shutdown):
-                            session = self.session(provider, choice, credited)
-                            transport = session._transport
-                            transport.delay = True
-                            count = 4
-                            blocked = asyncio.Event()
-                            async def writable():
-                                blocked.set()
-                                await asyncio.Future()
+                for shutdown in ('eof', 'capacity', 'blocked_write'):
+                    with self.subTest(provider=provider, choice=choice, shutdown=shutdown):
+                        session = self.session(provider, choice)
+                        transport = session._transport
+                        transport.delay = True
+                        count = 4
+                        blocked = asyncio.Event()
+                        async def writable():
+                            blocked.set()
+                            await asyncio.Future()
+                        if shutdown == 'blocked_write':
+                            transport.session_writable = writable
+                        async with asyncio.timeout(_BUDGET):
+                            for i in range(count):
+                                data = answered(choice, card('tool' if provider == 'claude' else 'command',
+                                                             request_id=f'pending-{i}'))
+                                await session._on_control(control(provider, i + 1, 'approval_request', **data), 100)
                             if shutdown == 'blocked_write':
-                                transport.session_writable = writable
-                            async with asyncio.timeout(_BUDGET):
-                                for i in range(count):
-                                    data = answered(choice, card('tool' if provider == 'claude' else 'command',
-                                                                 request_id=f'pending-{i}'))
-                                    await session._on_control(control(provider, i + 1, 'approval_request', **data), 100)
-                                if shutdown == 'blocked_write':
-                                    await blocked.wait()
-                                else:
-                                    await transport.ready.wait()
-                                    self.assertEqual(len(transport.frames), count)
+                                await blocked.wait()
+                            else:
+                                await transport.ready.wait()
+                                self.assertEqual(len(transport.frames), count)
+                            tasks = tuple(session._policy_tasks)
+                            self.assertEqual(len(tasks), count)
+                            if shutdown == 'capacity':
+                                # Exhaust protected control storage while consumption stays paused.
+                                with self.assertRaises(WireError) as caught:
+                                    for i in range(tables.SESSION_QUEUE_FRAMES + 1):
+                                        data = answered(choice, card(request_id=f'overflow-{i}'))
+                                        await session._on_control(control(provider, count + i + 1, 'approval_request', **data), 100)
+                                self.assertEqual(caught.exception.code, 'consumer_stalled')
                                 tasks = tuple(session._policy_tasks)
-                                self.assertEqual(len(tasks), count)
-                                if shutdown == 'capacity':
-                                    # Exhaust protected control storage while consumption stays paused.
-                                    with self.assertRaises(WireError) as caught:
-                                        for i in range(tables.SESSION_QUEUE_FRAMES + 1):
-                                            data = answered(choice, card(request_id=f'overflow-{i}'))
-                                            await session._on_control(control(provider, count + i + 1, 'approval_request', **data), 100)
-                                    self.assertEqual(caught.exception.code, 'consumer_stalled')
-                                    tasks = tuple(session._policy_tasks)
-                                frames = list(transport.frames)
-                                session._publish(Finished(RunResult(session.run_id, provider, 'failed',
-                                    error=RunError('core_error', 'Synthetic EOF without receipts.'))))
-                                await asyncio.gather(*tasks, return_exceptions=True)
-                                self.assertFalse(session._receipts)
-                                self.assertFalse(session._policy_tasks)
-                                self.assertFalse(session._approvals)
-                                self.assertEqual(transport.frames, frames)
-                                with self.assertRaises(SessionError):
-                                    await session._reply('pending-0', 'deny')
-                                self.assertEqual(transport.frames, frames)
+                            frames = list(transport.frames)
+                            session._publish(Finished(RunResult(session.run_id, provider, 'failed',
+                                error=RunError('core_error', 'Synthetic EOF without receipts.'))))
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                            self.assertFalse(session._receipts._pending)
+                            self.assertFalse(session._policy_tasks)
+                            self.assertFalse(session._approvals)
+                            self.assertEqual(transport.frames, frames)
+                            with self.assertRaises(SessionError):
+                                await session._reply('pending-0', 'deny')
+                            self.assertEqual(transport.frames, frames)

@@ -113,7 +113,7 @@ def frame(executable=None, **settings) -> dict:
     fields = {"provider": "codex", "cwd": WORK, "prompt": Prompt.text("Synthetic."), **settings}
     operation = RunOperation("r1", RunRequest(**fields), executable)
     operation.check_frame(None)  # reads the settings once, as before every run
-    return json.loads(operation.prepare(30.0)[0])
+    return json.loads(operation.prepare(30.0))
 
 
 class RunFrameShapeTest(unittest.TestCase):

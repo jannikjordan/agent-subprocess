@@ -85,6 +85,10 @@ class SessionWireTest(unittest.TestCase):
         decoder = SessionFrames("s1", "claude")
         hello = json.loads(_HELLO)
         decoder.accept(json.dumps(hello).encode())
+        decoder.accept(json.dumps({
+            "type": "commands_done", "session_ref": "s1", "provider": "claude", "last_sequence": 0,
+            "ordinary_count": 0, "close_id": None, "status": "closed", "error_code": None,
+        }).encode())
         return decoder.accept(json.dumps({"type": "finished", "session": {
             "session_ref": "s1", "provider": "claude", "status": "closed", "error": None,
             "native_session_id": None, **members,
@@ -136,7 +140,6 @@ class SessionWireTest(unittest.TestCase):
             with self.subTest(configured_run=configured_run, code=code):
                 decoder = SessionFrames("s1", "claude", configured_run=configured_run)
                 decoder.accept(_HELLO)
-                decoder.select_credit(True)
                 frame = json.dumps({
                     "type": "commands_done", "session_ref": "s1", "provider": "claude",
                     "last_sequence": 0, "ordinary_count": 0, "close_id": None,

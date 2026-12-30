@@ -169,11 +169,10 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "core_error")
         from agent_subprocess._codec.inbound import InboundFrames
         from agent_subprocess._codec.run_request import prepare_run
-        frame, options = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
+        frame = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
         self.assertEqual(json.loads(frame)["approval_policy"], "auto_deny")
-        self.assertEqual(options, frozenset({"approval_policy"}))
         with self.assertRaises(WireError) as caught:
-            InboundFrames("r", "codex", options).accept(hello)
+            InboundFrames("r", "codex").accept(hello)
         self.assertEqual(caught.exception.code, "core_error")
 
 
@@ -245,7 +244,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                                 await asyncio.gather(*session._policy_tasks)
                                 self.assertEqual(len(transport.frames), 1)
                                 self.assertEqual(transport.frames[0]["decision"], data["policy_decision"])
-                                self.assertFalse(session._receipts)
+                                self.assertFalse(session._receipts._pending)
                                 self.assertFalse(transport.session_cancelled)
                                 with self.assertRaises(SessionError):
                                     await session.reply("a1", "accept")
@@ -265,7 +264,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*session._policy_tasks)
                 self.assertEqual([x["type"] for x in transport.frames], ["approval_reply", "interrupt"])
                 self.assertTrue(transport.session_cancelled)
-                self.assertFalse(session._receipts)
+                self.assertFalse(session._receipts._pending)
             session._fail_pending(_CLOSING)
 
     async def test_a_card_without_an_offered_answer_interrupts_the_turn(self):
@@ -340,64 +339,57 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                         for frame in transport.frames:
                             await transport.receipt(frame)
                     await asyncio.gather(*tasks, return_exceptions=lost)
-                    self.assertFalse(session._receipts)
+                    self.assertFalse(session._receipts._pending)
                     self.assertEqual(len({x["command_id"] for x in transport.frames}), 4)
                 session._fail_pending(_CLOSING)
 
 class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
-    async def test_legacy_core_policy_with_paused_reader_and_exhausted_reserve(self):
+    async def test_policy_with_a_paused_reader(self):
         import os
         from functools import partial
         from agent_subprocess._transport.core_transport import CoreTransport
         from test_session_conformance import CloseWithoutConsumerTest
         from _binaries import debug_core
-        from _session_cases import ADAPTER_HOOK, adapter_handoff
+        from _session_cases import ADAPTER_HOOK, adapter_handoff, small_window
         from _scenarios import wait_for_path
         from agent_subprocess import Client, _session_api
-        from agent_subprocess._session_queue import SessionQueue
-        from _session_cases import legacy_event_stream
-        self.enterContext(legacy_event_stream())
+        full = small_window(self, 8)
         for choice in ("auto_approve", "auto_deny"):
-            for overflow in (False, True):
-                owner = CloseWithoutConsumerTest()
-                case, root, workspace, executable, environment = owner.fixture()
-                self.addAsyncCleanup(owner.remove_fixture, root)
-                environment.update(AGENT_SUBPROCESS_CORE_PATH=str(debug_core()),
-                                   AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI=executable[0])
-                adapter = case["adapter"]
-                adapter["turns"] = [[{"approval": card("tool", decisions=["deny"]), "as": "pending"},
-                    {"await_reply": "pending"}, {"touch": "replied"},
-                    {"snapshots": {"count": 30 if overflow else 4, "text_bytes": 1024}},
-                    {"touch": "filled"}, {"await_interrupt_request": {}},
-                    {"touch": "interrupt-observed"}, {"stop_reading": {}}]]
-                adapter["turns"][0][0]["approval"].pop("request_id")
-                environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
-                class Queue(SessionQueue):
-                    def __init__(self, ref, provider):
-                        super().__init__(ref, provider, frames=3, reserve_bytes=4096 if overflow else 65536)
-                session = None
-                try:
-                    with patch.dict(os.environ, environment, clear=True), patch.object(_session_api, "SessionQueue", Queue), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET / 4 if overflow else _BUDGET)):
-                        async with asyncio.timeout(_BUDGET):
-                            session = await Client(executables={"codex": executable}).open_session(
-                                SessionRequest("codex", workspace, workspace_trusted=True, approval_policy=choice))
-                            await session.send("Synthetic task.")
-                            self.assertTrue(await wait_for_path(root / "replied", _BUDGET))
-                            if overflow:
-                                await session._transport.closed()
-                            else:
-                                self.assertTrue(await wait_for_path(root / "filled", _BUDGET))
-                                await session.close()
-                            events = [event async for event in session.events()]
-                            self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
-                            receipts = [event for event in events if event.kind == "command_result"]
-                            self.assertGreaterEqual(len(receipts), 2)
-                            observed = json.loads((root / "adapter-observed.json").read_text())
-                            self.assertEqual([x["decision"] for x in observed["replies"]], ["deny"])
-                            self.assertFalse(session._receipts)
-                            self.assertEqual(events[-1].result.status, "failed" if overflow else "closed")
-                finally:
-                    (root / "release-provider").touch()
-                    if session is not None:
-                        session._transport.cancel()
-                        await asyncio.wait_for(session._transport.closed(), _BUDGET)
+            owner = CloseWithoutConsumerTest()
+            case, root, workspace, executable, environment = owner.fixture()
+            self.addAsyncCleanup(owner.remove_fixture, root)
+            environment.update(AGENT_SUBPROCESS_CORE_PATH=str(debug_core()),
+                               AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI=executable[0])
+            adapter = case["adapter"]
+            adapter["turns"] = [[{"approval": card("tool", decisions=["deny"]), "as": "pending"},
+                {"await_reply": "pending"}, {"touch": "replied"},
+                {"snapshots": {"count": 16, "text_bytes": 1024}},
+                {"touch": "filled"}, {"await_interrupt_request": {}},
+                {"touch": "interrupt-observed"}, {"stop_reading": {}}]]
+            adapter["turns"][0][0]["approval"].pop("request_id")
+            environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
+            full.clear()
+            session = None
+            try:
+                with patch.dict(os.environ, environment, clear=True), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET)):
+                    async with asyncio.timeout(_BUDGET):
+                        session = await Client(executables={"codex": executable}).open_session(
+                            SessionRequest("codex", workspace, workspace_trusted=True, approval_policy=choice))
+                        await session.send("Synthetic task.")
+                        self.assertTrue(await wait_for_path(root / "replied", _BUDGET))
+                        self.assertTrue(await wait_for_path(root / "filled", _BUDGET))
+                        await full.wait()  # nothing is read: the window is used up
+                        await session.close()
+                        events = [event async for event in session.events()]
+                        self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
+                        receipts = [event for event in events if event.kind == "command_result"]
+                        self.assertGreaterEqual(len(receipts), 2)
+                        observed = json.loads((root / "adapter-observed.json").read_text())
+                        self.assertEqual([x["decision"] for x in observed["replies"]], ["deny"])
+                        self.assertFalse(session._receipts._pending)
+                        self.assertEqual(events[-1].result.status, "closed")
+            finally:
+                (root / "release-provider").touch()
+                if session is not None:
+                    session._transport.cancel()
+                    await asyncio.wait_for(session._transport.closed(), _BUDGET)

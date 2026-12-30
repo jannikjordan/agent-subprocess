@@ -8,7 +8,7 @@
   "x-public-auth-reasons": ["cli_too_old"],
   "x-image-cleanup-message": "Image processing could not be fully cleaned up.",
   "x-persistent-session-commands": ["set_mode", "set_title"],
-  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024, "run_tags": 16, "run_tag_key_bytes": 64, "run_tag_value_bytes": 256, "run_tags_bytes": 2048, "compaction_places": 32},
+  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024, "run_tags": 16, "run_tag_key_bytes": 64, "run_tag_value_bytes": 256, "run_tags_bytes": 2048, "compaction_places": 32, "prompt_bytes": 1048576},
   "x-status-of-code": {"timeout": "timed_out", "cancelled": "cancelled"},
   "x-opt-in": {
     "event_kinds": {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},
