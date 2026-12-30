@@ -504,6 +504,8 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         script.event("answer_snapshot", "t1", text="retained")
         script.steps.extend([{"touch": "filled"}, _READ])
         script.result("interrupt")
+        # The window is full: the next event waits for the credit of a delivered one.
+        script.steps.append(_READ)
         script.event("turn_finished", "t1", outcome="interrupted", error=None)
         script.finish()
 
