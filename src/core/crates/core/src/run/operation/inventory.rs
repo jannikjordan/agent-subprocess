@@ -170,9 +170,9 @@ async fn provider_info_with_models(
         return info;
     }
     let help = HelpCache::default();
-    let environment = crate::account::folder::environment(provider, stop, deadline).await;
-    let (probed, environment) = match environment {
-        Ok(environment) => {
+    let folder = crate::account::folder::environment(provider, stop, deadline).await;
+    let (probed, folder) = match folder {
+        Ok(folder) => {
             let probes = probe_provider(
                 &mut info,
                 (executable, &help),
@@ -182,7 +182,7 @@ async fn provider_info_with_models(
                 stop,
                 deadline,
             );
-            (CHILD_ENVIRONMENT.scope(environment.clone(), probes).await, Some(environment))
+            (CHILD_ENVIRONMENT.scope(folder.environment.clone(), folder.keep(probes)).await, Some(folder))
         }
         Err(error) => (Err(error), None),
     };
@@ -214,9 +214,9 @@ async fn provider_info_with_models(
         facts["deferred"] = json!([]);
         info.feature_checks = Some(json!({operation: facts}));
     }
-    if let Some(environment) = environment {
+    if let Some(folder) = folder {
         let facts = app_tools_facts(&mut info, operation, executable, &help, stop, deadline);
-        CHILD_ENVIRONMENT.scope(environment, facts).await;
+        CHILD_ENVIRONMENT.scope(folder.environment.clone(), folder.keep(facts)).await;
     }
     info
 }

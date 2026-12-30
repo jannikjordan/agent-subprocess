@@ -74,6 +74,7 @@ async fn check_codex(
         initialized: false,
         include_usage,
         api_key: false,
+        answered: false,
         plan: None,
         limits: Vec::new(),
         home: None,
@@ -88,8 +89,9 @@ async fn check_codex(
         deadline,
     )
     .await;
-    // Before any reading counts: the CLI must have used the folder the app set.
-    if account.plan.is_some() {
+    // Before any account reading counts, signed out and API key included: the CLI
+    // must have used the folder the app set.
+    if account.answered {
         verify_codex_home(account.home.as_deref(), stop, deadline).await?;
     }
     let code = match code {

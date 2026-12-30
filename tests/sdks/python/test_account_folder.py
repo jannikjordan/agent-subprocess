@@ -1,13 +1,16 @@
 """Every call uses the account folder the app set with CLAUDE_CONFIG_DIR and CODEX_HOME.
 
 One `Client` serves every call of a test. Each call has the environment of its
-own account, laid out as `<account>/home/.claude` and `<account>/home/.codex`.
+own account: HOME=<account>, CODEX_HOME=<account>/.codex,
+CLAUDE_CONFIG_DIR=<account>/.claude, XDG_CONFIG_HOME=<account>/.config, and a
+workspace below <account>.
 """
 
 import json
 import os
 import re
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +18,10 @@ from unittest import IsolatedAsyncioTestCase, skipIf
 from unittest.mock import patch
 
 from _binaries import fake_cli, needs_debug_core, real_core
-from _rule_launches import _app_script, _app_tools, _claude, _codex
+from _rule_launches import _IMAGE_CASE, _app_script, _app_tools, _claude, _codex
+from _rule_usage import _RESETS, _STORED_ACCOUNT
+from _rule_usage import _claude as claude_usage
+from _rule_usage import _codex as codex_usage
 from _rule_values import _CLAUDE_ACCOUNT, CASES
 from _rule_values import scenario as provider_scenario
 from _scenarios import ScopedCoreTestMixin, install_sidecar, launches, observations, workspace_directory, write_scenario
@@ -33,8 +39,6 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         await super().asyncSetUp()
         real_core()
         self.root = Path(self.enterContext(workspace_directory())).resolve()
-        self.workspace = self.root / "work"
-        self.workspace.mkdir()
         self.binaries = {provider: self.root / (provider + fake_cli().suffix) for provider in VARIABLES}
         for provider in VARIABLES:
             self.script(provider, provider_scenario(provider, CASES["clis"]["current"]))
@@ -59,9 +63,11 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             install_sidecar(fake_cli(), binary, scenario, f"{provider}.observations.jsonl")
 
     def account(self, name):
-        home = self.root / name / "home"
-        for folder in FOLDERS.values():
+        """The home of one account. Its workspace is the one the next calls use."""
+        home = self.root / name
+        for folder in (*FOLDERS.values(), ".config", "work"):
             (home / folder).mkdir(parents=True, exist_ok=True)
+        self.workspace = home / "work"
         return home
 
     @contextmanager
@@ -132,7 +138,15 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
 
     def calls(self, home):
         """Every way one account calls a CLI: (provider, name, scenario, call)."""
-        recorder = SimpleNamespace(workspace=self.workspace, root=home.parent, fake=fake_cli())
+        recorder = SimpleNamespace(workspace=self.workspace, root=self.root, fake=fake_cli())
+
+        def reporting(scenario):
+            """The dialogue's handshake names the folder the CLI was given."""
+            named = json.dumps(str(self.root / "home" / ".codex"))
+            usage = json.dumps(str(self.workspace.parent.parent / "home" / ".codex"))
+            text = json.dumps(scenario).replace(named, '{"$var": "codex_home"}')
+            return json.loads(text.replace(usage, '{"$var": "codex_home"}'))
+
         for provider in VARIABLES:
             plain = provider_scenario(provider, CASES["clis"]["current"])
             yield provider, "auth_status", None, lambda provider=provider: self.client.auth_status(provider)
@@ -148,15 +162,31 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         opened = SessionRequest("claude", str(self.workspace), permissions="app_tools", app_tools=apps,
                                 session="ephemeral")
         yield "claude", "app tool chat", app, lambda: self.chat(opened)
+        image = json.loads(_IMAGE_CASE.read_text("utf-8"))["fake"]["codex"]
+        yield "codex", "image run", image, lambda: self.run_to_end(RunRequest(
+            "codex", str(self.workspace), Prompt.text("Synthetic task input."), native_tools=["image_generation"],
+            artifact_dir=str(self.workspace), deadline_seconds=30))
         for provider in VARIABLES:
-            if provider == "claude":
-                scenario = _claude(recorder, "manual")
-            else:
-                text = json.dumps(_codex(recorder, "open_session", [], ephemeral=True))
-                reported = json.dumps(str(recorder.root / "home" / ".codex"))
-                scenario = json.loads(text.replace(reported, '{"$var": "codex_home"}'))
+            guarded = self.run_request(provider, "prompt_only", max_used_percent={"weekly": 90})
+            usage = (claude_usage(home, 10) if provider == "claude"
+                     else reporting(codex_usage(self.workspace, 10)))
+            yield provider, "guarded run", usage, lambda guarded=guarded: self.run_to_end(guarded)
+            configured = (_claude(recorder, "manual") if provider == "claude"
+                          else reporting(_codex(recorder, "run", [], ephemeral=True)))
+            request = self.run_request(provider, "user_cli", workspace_trusted=True)
+            yield provider, "configured run", configured, lambda request=request: self.run_to_end(request)
+        for provider in VARIABLES:
+            scenario = (_claude(recorder, "manual") if provider == "claude"
+                        else reporting(_codex(recorder, "open_session", [], ephemeral=True)))
             chat = SessionRequest(provider, str(self.workspace), workspace_trusted=True, session="ephemeral")
             yield provider, "chat", scenario, lambda chat=chat: self.chat(chat)
+
+    def usage_record(self, home):
+        """What Claude Code keeps about the account, which a guarded run reads."""
+        cached = {"accountUuid": "synthetic-account", "fetchedAtMs": int(time.time() * 1000),
+                  "utilization": {"seven_day": {"utilization": 10, "resets_at": _RESETS}}}
+        record = {"oauthAccount": _STORED_ACCOUNT, "cachedUsageUtilization": cached}
+        (home / ".claude" / ".claude.json").write_text(json.dumps(record), "utf-8")
 
     def host_auth_scenario(self, provider):
         from test_host_auth import ELIGIBLE, HANDSHAKE, read_account
@@ -174,9 +204,11 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         for provider, name, scenario, call in self.calls(home):
             with self.environment(home, **folders):
                 self.script(provider, scenario or self.host_auth_scenario(provider))
+                self.usage_record(home)
                 result, rows = await self.recorded(provider, call)
             self.assertNotIsInstance(result, Exception, f"{provider} {name}")
-            self.assertIsNone(getattr(result, "error", None), f"{provider} {name}")
+            for entry in result if name == "inventory" else [result]:
+                self.assertIsNone(getattr(entry, "error", None), f"{provider} {name}: {entry}")
             expected = folders.get(provider, str(home / FOLDERS[provider]))
             self.assert_folder(rows, provider, expected or None, name)
 
@@ -233,6 +265,16 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             link.symlink_to(home / folder, target_is_directory=True)
             with self.subTest(provider=provider):
                 await self.assert_status_and_run_get(home, provider, str(link), str(home / folder))
+        for provider, name, scenario, call in self.calls(home):
+            if name != "chat":
+                continue
+            with self.subTest(provider=provider, call=name), \
+                    self.environment(home, **{provider: str(self.root / f"{provider}-link")}):
+                self.script(provider, scenario)
+                result, rows = await self.recorded(provider, call)
+                self.assertNotIsInstance(result, Exception)
+                self.assert_folder(rows, provider, str(home / FOLDERS[provider]), name)
+                self.assertIn("help", [row["kind"] for row in rows])
         script = {**self.host_auth_scenario("claude"), "logout": {"expect_argv": ["auth", "logout"]}}
         with self.environment(home, claude=str(self.root / "claude-link")):
             self.script("claude", script)
@@ -261,34 +303,84 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         await self.assert_refused(home, "claude", str(file / "folder"),
                                   "Claude Code's credential store could not be bound.")
 
-    @skipIf(sys.platform in ("win32", "darwin"), "only Linux takes such a folder name")
+    @skipIf(sys.platform == "win32", "Windows names are UTF-16")
     async def test_a_folder_that_is_not_unicode_is_refused(self):
         home = self.account("one")
         folder = os.fsdecode(os.fsencode(self.root) + b"/\xff")
-        os.mkdir(folder)
         for provider, variable in VARIABLES.items():
             with self.subTest(provider=provider):
                 await self.assert_refused(home, provider, folder, f"{variable} must be valid Unicode.")
+        # Codex ignores such a value, so no route may fall back to its default folder.
+        for name, call in (("chat", lambda: self.chat(SessionRequest(
+                               "codex", str(self.workspace), workspace_trusted=True, session="ephemeral"))),
+                           ("configured run", lambda: self.run_to_end(
+                               self.run_request("codex", "user_cli", workspace_trusted=True)))):
+            with self.subTest(call=name), self.environment(home, codex=folder):
+                result, rows = await self.recorded("codex", call)
+            error = getattr(result, "error", None) or result
+            self.assertIn("CODEX_HOME must be valid Unicode.", str(getattr(error, "message", error)), name)
+            self.assertEqual(rows, [], name)
+
+    def altered(self, provider, change):
+        """Script a plain run whose account reply `change` edits."""
+        self.script(provider, provider_scenario(provider, CASES["clis"]["current"]))
+        path = self.binaries[provider].with_name(self.binaries[provider].name + ".scenario.json")
+        script = json.loads(path.read_text("utf-8"))
+        change(script["account"])
+        path.write_text(json.dumps(script), "utf-8")
+
+    async def assert_no_prompt(self, home, provider, expected):
+        request = self.run_request(provider, "prompt_only")
+        with self.environment(home):
+            result, rows = await self.recorded(provider, lambda: self.run_to_end(request))
+            entries = await self.client.list_providers(operation="run")
+        self.assertIsNotNone(result.error)
+        self.assertEqual((result.error.code, result.error.message), expected)
+        self.assertNotIn("run", [row["kind"] for row in rows])
+        entry = next(entry for entry in entries if entry.provider == provider)
+        self.assertEqual((entry.error.message, entry.auth_status), (expected[1], "unknown"))
 
     async def test_a_cli_that_uses_another_folder_gets_no_prompt(self):
         home, other = self.account("one"), self.account("two")
-        for provider, folder in FOLDERS.items():
-            scenario = provider_scenario(provider, CASES["clis"]["current"])
-            self.script(provider, scenario)
-            path = self.binaries[provider].with_name(self.binaries[provider].name + ".scenario.json")
-            script = json.loads(path.read_text("utf-8"))
-            if provider == "claude":
-                script["account"]["result"]["configDirectory"] = str(other / folder)
-            else:
-                script["account"]["codex_home"] = str(other / folder)
-            path.write_text(json.dumps(script), "utf-8")
-            with self.subTest(provider=provider), self.environment(home):
-                request = self.run_request(provider, "prompt_only")
-                result, rows = await self.recorded(provider, lambda: self.run_to_end(request))
-                self.assertIsNotNone(result.error)
-                self.assertEqual((result.error.code, result.error.message),
-                                 ("core_error", "The provider reported a different session store."))
-                self.assertNotIn("run", [row["kind"] for row in rows])
+        different = ("core_error", "The provider reported a different session store.")
+        signed_out = {"account": None, "requiresOpenaiAuth": True}
+        api_key = {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
+        for reply in (None, signed_out, api_key):
+            def change(account, reply=reply):
+                account["codex_home"] = str(other / ".codex")
+                account["result"] = reply or account["result"]
+            self.altered("codex", change)
+            with self.subTest(provider="codex", reply=reply):
+                await self.assert_no_prompt(home, "codex", different)
+        self.altered("claude", lambda account: account["result"].update(configDirectory=str(other / ".claude")))
+        with self.subTest(provider="claude"):
+            await self.assert_no_prompt(home, "claude", different)
+
+    @staticmethod
+    def silence(account):
+        account.pop("report_config_dir")
+        account["result"].pop("configDirectory", None)
+
+    async def test_a_cli_that_reports_no_folder_gets_no_prompt(self):
+        home = self.account("one")
+        unverified = ("auth_check_failed", "The provider CLI could not verify subscription sign-in.")
+        for provider, change in (("codex", lambda account: account.update(codex_home=None)),
+                                 ("claude", self.silence)):
+            self.altered(provider, change)
+            with self.subTest(provider=provider):
+                await self.assert_no_prompt(home, provider, unverified)
+
+    @skipIf(sys.platform == "win32", "a symbolic link needs a privilege on Windows")
+    async def test_a_folder_not_yet_created_is_known_by_another_spelling(self):
+        home = self.account("one")
+        link = self.root / "home-link"
+        link.symlink_to(home, target_is_directory=True)
+        self.altered("claude", lambda account: account["result"].update(configDirectory=str(link / "fresh")))
+        request = self.run_request("claude", "prompt_only")
+        with self.environment(home, claude=str(home / "fresh")):
+            result, rows = await self.recorded("claude", lambda: self.run_to_end(request))
+        self.assertIsNone(result.error)
+        self.assert_folder(rows, "claude", str(home / "fresh"), "run")
 
     async def test_the_folder_changes_no_isolation_flag_and_no_private_profile(self):
         home = self.account("one")

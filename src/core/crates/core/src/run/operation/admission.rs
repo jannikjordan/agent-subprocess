@@ -243,7 +243,7 @@ async fn command_line(
     if let Session::Resume(id) = prepared.session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
-        let store = Store::new(provider, provider.store(&restricted_environment(), cwd));
+        let store = crate::account::folder::store(provider, &restricted_environment(), cwd);
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let mut command = command(argv, prepared.launch.argv());

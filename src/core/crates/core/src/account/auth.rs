@@ -464,6 +464,7 @@ mod tests {
             api_key: false,
             plan: None,
             limits: Vec::new(),
+            answered: false,
             home: None,
         };
         assert_eq!(probe.initial(), rpc(&[initialize_request(1)]));

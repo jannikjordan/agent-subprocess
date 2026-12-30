@@ -29,14 +29,16 @@ pub(super) async fn prepare(
 ) -> Result<Option<Prepared>> {
     let mut request = mode.bind_environment(request?);
     if mode.one_turn().is_none() {
-        crate::account::folder::spell(id.provider, &mut request.environment, false);
+        crate::account::folder::spell(id.provider, &mut request.environment, false)?;
     }
     let startup = deadline_after(request.startup, start);
     let (adapter, claim, modes) = {
         let (cancel, prep_stop) = crate::system::process::stop_channel();
         let prep = async {
+            let folder =
+                crate::account::folder::chat(id.provider, &mut request.environment, &prep_stop, startup).await;
             let adapter = Box::pin(adapter(id.provider, &request, &prep_stop, startup, mode));
-            let adapter = crate::account::folder::probing(id.provider, &request.environment, adapter).await?;
+            let adapter = folder.probing(adapter).await?;
             let modes = adapter.permission_modes();
             require_mode_mapping(&request.mode, modes)?;
             let store = adapter.store(id.provider, Path::new(&request.cwd));

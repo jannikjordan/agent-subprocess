@@ -64,6 +64,8 @@ pub(super) struct CodexAccountRead {
     pub(super) initialized: bool,
     pub(super) include_usage: bool,
     pub(super) api_key: bool,
+    /// The account reply arrived.
+    pub(super) answered: bool,
     pub(super) plan: Option<String>,
     pub(super) limits: Vec<Window>,
     /// The home that App Server reports.
@@ -110,6 +112,7 @@ impl ControlProbe for CodexAccountRead {
         if request_id != 2 || !self.initialized || self.plan.is_some() {
             return Err(unverified());
         }
+        self.answered = true;
         self.api_key = codex_api_key(result);
         let plan = codex_account_plan(result)?;
         self.plan = Some(plan);

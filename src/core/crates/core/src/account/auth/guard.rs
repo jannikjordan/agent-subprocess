@@ -595,10 +595,11 @@ pub(crate) async fn claude_state(
         .state_folder(configured, &path)
         .ok_or_else(unverified)?
         .join(".claude.json");
-    let store = Store::new(Provider::Claude, Some(path));
+    let store = crate::account::folder::bound_store(Provider::Claude)
+        .unwrap_or_else(|| Store::new(Provider::Claude, Some(path)));
     let account = claude_account_with(argv, cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
     claude_subscription_plan(account)?;
-    if store.bound_path().is_none() {
+    if store.bound_path().is_none_or(|folder| !folder.is_dir()) {
         return Err(unverified().into());
     }
     Ok(state)

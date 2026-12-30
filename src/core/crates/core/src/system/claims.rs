@@ -192,6 +192,11 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the folder did not exist when it was bound.
+    pub(crate) fn is_first_use(&self) -> bool {
+        self.binding.get().is_some_and(|binding| binding.missing_target.is_some())
+    }
+
     pub(crate) fn bound_path(&self) -> Option<&Path> {
         self.binding.get().map(Binding::launch_path)
     }

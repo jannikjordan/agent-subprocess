@@ -606,7 +606,7 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
         .try_with(|f| (f.environment.clone(), f.home.clone(), Some(f.home.join("system"))))
         .unwrap_or((environment, home, system));
     let mut spelled: Vec<_> = environment.into_iter().collect();
-    crate::account::folder::spell(request.provider, &mut spelled, true);
+    crate::account::folder::spell(request.provider, &mut spelled, true)?;
     let environment: crate::system::platform::Environment = spelled.into_iter().collect();
     {
         let selected = match request.provider {
