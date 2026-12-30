@@ -14,7 +14,7 @@ The verdict checks three core test jobs and all six fixture jobs.
 The core test jobs run the Rust suite, one per system.
 
 It also requires the artifact builds and packaged smoke tests for main,
-sync PRs and dev changes that require packaging. The base revision's classifier decides whether a dev change
+sync merges and dev changes that require packaging. The base revision's classifier decides whether a dev change
 needs packaging.
 
 ### When CI runs
@@ -150,9 +150,11 @@ build backend (`src/sdks/python`, `scripts/release`) and GitHub Actions every we
 
 ## Sync main into dev
 
+After a release, **Release** brings main back into dev without a PR, so nobody is asked for a review.
+
 ### Fast-forward
 
-**Release** first tries to fast-forward dev to the selected main commit, without a PR.
+**Release** first tries to fast-forward dev to the selected main commit.
 
 All four conditions must hold:
 
@@ -166,45 +168,50 @@ After those checks:
 1. Post `ci-ok (dev)` on the main commit and push to dev without force.
    GitHub rejects the push if dev diverged.
 2. If dev does not take the commit, set that status to `failure`, including on a later run.
-3. Close any open sync PR whose main commit is already in dev.
 
 The job log names the path and reason.
 
-### Sync PR
+### Tested merge
 
-If the conditions fail or GitHub refuses the push, sync goes through a PR.
-The workflow token may lack permission to push workflow file changes.
-The PR can still show approval prompts.
+If the conditions fail, usually because dev moved during the release, sync tests a merge and then moves dev to it.
 
-1. **Release** opens or updates the bot's draft sync PR against `ci/bot-pr-base`, sets the base to dev and marks it ready.
-2. Create the PR head as a child of the selected main commit with the same tree.
-3. Dispatch checks at that exact head. Verify the full CI inventory, including packaging, even if the sampled dev diff would skip it.
-4. Recheck the live PR before publishing `ci-ok (dev)` for that head and destination branch.
+1. Merge main into the dev tip and push that commit to the bot's `sync/main` branch.
+2. Dispatch **Release checks** there with `sync_head`, without a PR.
+   - The run recreates the merge from history.
+   - It verifies the full CI inventory, including packaging.
+3. Publish `ci-ok (dev)` on that head if `sync/main` still holds it.
+4. Fast-forward dev with a plain push, only while dev is still the merge's first parent.
 
-After preparation, a job keyed to the sync PR recreates the expected child of the selected main snapshot and verifies its SHA.
+dev requires that status for a push as for a merge.
+[Required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
+
+If dev moved on, the job prepares a new merge and tests it, up to three times.
 
 | Dispatch state | Observer action |
 | --- | --- |
-| Verified pass | Use passing dispatch |
-| Active for same PR and head | Wait up to 95 minutes per attempt, even if a newer dispatch was cancelled |
-| Terminal failure or passing dispatch without status | Retry once |
-| Overdue | Leave the run active |
+| Verified pass | Fast-forward dev |
+| Active for the same head | Wait up to 95 minutes per attempt, even if a newer dispatch was cancelled |
+| Terminal failure or passing dispatch without status | Retry once, then fail the run |
+| Overdue | Leave the run active and fail the observing run |
+
+### When sync stops
+
+| Situation | What happens | Action |
+| --- | --- | --- |
+| main conflicts with dev | One comment on the main commit, no failed run | Merge main into dev in a reviewed PR |
+| Red checks | The run fails | Fix dev; the next recovery merges the new tip |
+| GitHub refuses the push | The run fails and names the merge and the rule | Resolve the rule named in the log |
+| `sync/main` holds other work | The run fails without overwriting it | Delete the branch once its commits are not needed |
+
+⚠️ GitHub can refuse the workflow token a workflow file that no branch already holds.
+If main and dev both changed the same workflow file, merge main into dev in a reviewed PR.
+[Workflow files](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes)
 
 ### Scheduled recovery
 
 - Twice an hour, scheduled recovery checks whether dev contains the current main tip.
-  - If dev still needs main, recovery uses the same preparation lock as **Release** to create a missing sync PR or finish preparing an existing one.
-  - The same observer then picks up the checks and merges the PR without an owner review or manual merge.
-  - If a retargeted sync PR was closed or merged elsewhere, recovery opens a fresh PR for the current main tip.
-
-- The merge request pins the tested head SHA and GitHub applies dev's branch rules.
-  - GitHub's merge API has no atomic destination precondition.
-  - A maintainer can retarget the PR in the short window between the final dev base check and the merge.
-  - On main, branch rules require owner approval and `ci-ok (main)`, which a sync dispatch cannot provide.
-  - The workflow rechecks the PR immediately after the request and fails with the observed base if it changed.
-
-- If sync conflicts, **Release** comments and leaves the PR open. The
-  Orchestrator checks open sync PRs daily for conflicts that appear later.
+- If dev still needs main, it uses the same preparation as **Release** and the same observer.
+- A stopped sync resumes: the same dev and main give the same head, so finished or active checks are reused.
 
 ## Dependency advisories
 

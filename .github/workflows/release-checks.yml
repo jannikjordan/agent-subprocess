@@ -7,8 +7,7 @@ run-name: >-
   github.event_name == 'pull_request' && github.actor == 'github-actions[bot]' &&
   github.event.pull_request.user.login == 'github-actions[bot]' &&
   github.event.pull_request.head.repo.full_name == github.repository &&
-  ((github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) ||
-   (github.base_ref == 'dev' && github.head_ref == 'sync/main')) && ' / dispatched separately' || '' }}
+  github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && ' / dispatched separately' || '' }}
 
 on:
   pull_request:
@@ -25,7 +24,7 @@ on:
         options: [unset, dev, main]
         default: unset
       sync_head:
-        description: Expected generated head of a bot sync PR
+        description: Expected merge of main into dev on sync/main
         type: string
 
 permissions:
@@ -48,28 +47,45 @@ jobs:
       !(github.event_name == 'pull_request' && github.actor == 'github-actions[bot]' &&
       github.event.pull_request.user.login == 'github-actions[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      ((github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) ||
-       (github.base_ref == 'dev' && github.head_ref == 'sync/main')))
+      github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      base: ${{ steps.resolve.outputs.base }}
-      base_sha: ${{ steps.resolve.outputs.base_sha }}
-      head_sha: ${{ steps.resolve.outputs.head_sha }}
-      head_branch: ${{ steps.resolve.outputs.head_branch }}
+      base: ${{ steps.sync.outputs.base || steps.resolve.outputs.base }}
+      base_sha: ${{ steps.sync.outputs.base_sha || steps.resolve.outputs.base_sha }}
+      head_sha: ${{ steps.sync.outputs.head_sha || steps.resolve.outputs.head_sha }}
+      head_branch: ${{ steps.sync.outputs.head_branch || steps.resolve.outputs.head_branch }}
     steps:
+      # A sync candidate is a merge commit without a PR, checked from its history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.sync_head
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the sync candidate
+        id: sync
+        if: inputs.sync_head
+        env:
+          PR: ${{ inputs.pr }}
+          BASE: ${{ inputs.base }}
+          SYNC_HEAD: ${{ inputs.sync_head }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/sync/main &&
+             "$BASE" == dev && -z "$PR" && "$SYNC_HEAD" == "$GITHUB_SHA" ]]
+          python3 scripts/ci/ci_sync.py verify-head --sha "$SYNC_HEAD" --output "$GITHUB_OUTPUT"
       - name: Resolve candidate
         id: resolve
+        if: ${{ !inputs.sync_head }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           EVENT_BASE: ${{ github.base_ref || inputs.base }}
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          SYNC_HEAD: ${{ inputs.sync_head }}
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
@@ -95,20 +111,6 @@ jobs:
           head_branch=$(jq -er '.head.ref' <<< "$live")
           git check-ref-format "refs/heads/$head_branch"
           printf 'head_branch=%s\n' "$head_branch" >> "$GITHUB_OUTPUT"
-          if [[ -n "$SYNC_HEAD" ]]; then
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/sync/main &&
-               "$base" == dev && "$SYNC_HEAD" == "$head_sha" ]]
-            jq -e --arg repo "$GITHUB_REPOSITORY" '
-              .head.repo.full_name == $repo and .head.ref == "sync/main" and
-              .user.login == "github-actions[bot]" and .draft == false
-            ' <<< "$live" > /dev/null
-            commit=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head_sha")
-            parent=$(jq -er --arg msg "Sync main into dev (#$PR)" '
-              select((.message | rtrimstr("\n")) == $msg and (.parents | length) == 1) | .parents[0].sha
-            ' <<< "$commit")
-            parent_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$parent" --jq .tree.sha)
-            [[ "$(jq -er .tree.sha <<< "$commit")" == "$parent_tree" ]]
-          fi
 
   # The Rust suite does not depend on the Python version and takes too long to
   # share a time limit with the fixture suites.
@@ -287,10 +289,7 @@ jobs:
     # Give the skipped bot PR job a name outside the required contexts.
     name: >-
       ${{ needs.candidate.result == 'skipped' && 'Release checks handled by dispatch' ||
-          (((github.ref == 'refs/heads/sync/main' && inputs.base == 'dev') ||
-           (github.base_ref == 'dev' && github.head_ref == 'sync/main' &&
-            github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.login == 'github-actions[bot]')) && 'Validate sync CI') ||
+          (github.ref == 'refs/heads/sync/main' && inputs.base == 'dev' && 'Validate sync CI') ||
           format('ci-ok ({0})', needs.candidate.outputs.base || github.base_ref || inputs.base || 'unresolved') }}
     needs: [candidate, core, fixtures, classify, artifacts]
     if: always() && needs.candidate.result != 'skipped'
@@ -318,7 +317,7 @@ jobs:
         run: >-
           python scripts/release/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA"
           --base-branch "$BASE" --head-branch "$HEAD_BRANCH" --release-source refs/remotes/origin/dev
-      - name: Verify the live PR and required jobs
+      - name: Verify the live candidate and required jobs
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
@@ -352,7 +351,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Post the required status for the live bot PR head
+      - name: Post the required status for the live head
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
@@ -384,7 +383,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Post the required status for the live bot PR head
+      - name: Post the required status for the live head
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}

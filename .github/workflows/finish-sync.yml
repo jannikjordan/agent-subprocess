@@ -3,9 +3,6 @@ name: Finish main-to-dev sync
 on:
   workflow_call:
     inputs:
-      pr:
-        type: string
-        required: true
       main_sha:
         type: string
         required: true
@@ -21,9 +18,9 @@ env:
 
 jobs:
   finish:
-    name: Wait for sync status and merge
+    name: Wait for sync checks and move dev
     concurrency:
-      group: release-sync-pr-${{ inputs.pr }}
+      group: release-sync-finish
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 195
@@ -31,17 +28,14 @@ jobs:
       actions: write
       statuses: read
       contents: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           fetch-depth: 0
-          persist-credentials: false
-      - name: Verify the generated sync head, wait for checks and merge
+      - name: Verify the generated sync head, wait for checks and fast-forward dev
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head_sha }}
           MAIN_SHA: ${{ inputs.main_sha }}
-        run: python3 scripts/ci/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"
+        run: python3 scripts/ci/ci_sync.py finish --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"

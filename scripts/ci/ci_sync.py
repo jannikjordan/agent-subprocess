@@ -1,0 +1,381 @@
+"""Bring main back into dev after a release, without a pull request."""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import ci_validation as ci
+import package  # found through the path ci_validation adds
+from release import COMMIT, REPOSITORY, git, github
+
+SUMMARY = __doc__
+SYNC_ROUNDS = 3
+SYNC_RUN_WAIT = 95 * 60
+SYNC_RECEIPT_WAIT = 120
+SYNC_POLL = 30
+PUSH_RETRY_DELAY = 5
+SYNC_RUN_TITLE = "Release checks / PR none / dev / sync"
+
+
+def is_ancestor(ancestor: str, tip: str) -> bool:
+    """Distinguish a negative ancestry test from a failed Git command."""
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, tip], check=False)
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.returncode == 0
+
+
+def dev_tip() -> str:
+    """Fetch dev and return its tip, also left in FETCH_HEAD."""
+    git("fetch", "origin", "refs/heads/dev")
+    return git("rev-parse", "FETCH_HEAD")
+
+
+def dev_contains(main: str) -> bool:
+    """Check current dev history against the snapshot this run must sync."""
+    return is_ancestor(main, dev_tip())
+
+
+def merge_commit(dev: str, main: str) -> str | None:
+    """Create the reproducible merge of main into this dev tip, or None on a conflict."""
+    merged = subprocess.run(
+        ["git", "merge-tree", "--write-tree", dev, main], check=False, capture_output=True, encoding="utf-8",
+    )
+    # Exit 1 also reports some errors; only a conflict prints the tree it got to.
+    if merged.returncode == 1 and merged.stdout.strip():
+        return None
+    merged.check_returncode()
+    stamp = git("show", "-s", "--format=%cI", main)
+    identity = os.environ.copy()
+    for role in ("AUTHOR", "COMMITTER"):
+        identity.update({
+            f"GIT_{role}_NAME": ci.BOT,
+            f"GIT_{role}_EMAIL": f"{ci.BOT}@users.noreply.github.com",
+            f"GIT_{role}_DATE": stamp,
+        })
+    return subprocess.check_output(
+        ["git", "-c", "commit.gpgsign=false", "commit-tree", merged.stdout.split()[0],
+         "-p", dev, "-p", main, "-m", ci.SYNC_TITLE],
+        env=identity, encoding="utf-8",
+    ).strip()
+
+
+def sync_parent(head: str, main: str) -> str | None:
+    """Return the dev parent of a generated merge of main history, else None."""
+    parents = git("show", "-s", "--format=%P", head).split()
+    if len(parents) != 2 or not is_ancestor(parents[1], main) or merge_commit(*parents) != head:
+        return None
+    return parents[0]
+
+
+def verify_head(sha: str) -> str:
+    """Check the dispatched sync candidate and return its dev parent."""
+    git("fetch", "origin", "refs/heads/main")
+    main = git("rev-parse", "FETCH_HEAD")
+    parent = sync_parent(sha, main)
+    if parent is None or not is_ancestor(parent, dev_tip()):
+        raise ValueError(f"{sha} is not the generated merge of main into dev.")
+    return parent
+
+
+def release_evidence(repo: str, main: str) -> tuple[int, str]:
+    """Prove that the release already tested main's tree.
+
+    Return the release PR number and the link of its verdict's run.
+    """
+    parents = git("show", "-s", "--format=%P", main).split()
+    if len(parents) != 2:
+        raise ValueError("The selected main commit is not a release merge.")
+    before, released = parents
+    # A PR run tests the head merged into the main tip of its time. Main only
+    # moves forward, so a head containing the last tip was tested as its own tree.
+    if not is_ancestor(before, released):
+        raise ValueError("The released head was not up to date with main.")
+    if git("rev-parse", f"{main}^{{tree}}") != git("rev-parse", f"{released}^{{tree}}"):
+        raise ValueError("Main's tree differs from the released head's tree.")
+    merged = [
+        pr for pr in ci.paged(repo, f"commits/{released}/pulls")
+        if pr["merged_at"] and pr["merge_commit_sha"] == main and ci.matches_head(pr, "main", released)
+        and ci.same_repo(pr, repo) and pr["head"]["ref"].startswith("release/")
+    ]
+    if len(merged) != 1:
+        raise ValueError(f"No single release PR merged {released} as {main}.")
+    number = merged[0]["number"]
+    state, run = ci.head_verdict(repo, merged[0], released)
+    if state != "success":
+        raise ValueError(f"{ci.status_context('main')} of release PR #{number} is {state}.")
+    return number, ci.status_target(run)
+
+
+def push_dev(sha: str) -> None:
+    """Fast-forward dev. A plain push: GitHub rejects it if dev moved meanwhile."""
+    push = ("push", "origin", f"{sha}:refs/heads/dev")
+    try:
+        git(*push)
+    except subprocess.CalledProcessError:
+        # The new status may not be visible to branch protection yet.
+        time.sleep(PUSH_RETRY_DELAY)
+        git(*push)
+
+
+def fast_forward_dev(repo: str, main: str) -> bool:
+    """Move dev to a main commit the release already tested.
+
+    Expects dev's tip in FETCH_HEAD. Return False when a merge commit is needed.
+    """
+    try:
+        if not is_ancestor("FETCH_HEAD", main):
+            raise ValueError("Dev has commits that main lacks.")
+        number, target = release_evidence(repo, main)
+        ci.post_status(repo, main, "dev", "success", f"Release PR #{number}", target)
+        push_dev(main)
+    except (ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"Syncing dev through a merge commit. {error}", flush=True)
+        return False
+    print(f"Fast-forwarded dev to {main} on the verdict of release PR #{number}.", flush=True)
+    return True
+
+
+def retract_dev_status(repo: str, main: str) -> None:
+    """Turn a ci-ok (dev) success red on a main commit dev did not take.
+
+    It would otherwise vouch for that commit after dev has diverged.
+    """
+    latest = next((item for item in ci.paged(repo, f"commits/{main}/statuses")
+                   if item["context"] == ci.status_context("dev")), None)
+    if latest and latest["state"] == "success" and (latest.get("creator") or {}).get("login") == ci.BOT:
+        ci.post_status(repo, main, "dev", "failure", "Dev was not fast-forwarded to this commit",
+                       latest["target_url"])
+
+
+def report_conflict(repo: str, main: str) -> None:
+    """Leave a single comment on a main commit that conflicts with dev."""
+    print(f"::warning::Main commit {main} conflicts with dev.", flush=True)
+    marker = "<!-- release-sync-conflict -->"
+    comments = ci.paged(repo, f"commits/{main}/comments")
+    if any(item["user"]["login"] == ci.BOT and marker in item["body"] for item in comments):
+        return
+    body = (f"@{ci.OWNER} main conflicts with dev, so dev did not take this release. "
+            f"Merge main into dev in a reviewed PR.\n\n{marker}")
+    ci.api(repo, f"commits/{main}/comments", "--method", "POST", "-f", f"body={body}")
+
+
+def sync_branch_tip() -> str:
+    """Read the reserved branch, empty if it does not exist."""
+    refs = git("ls-remote", "--refs", "origin", ci.SYNC_REF).splitlines()
+    return next((sha for sha, ref in (line.split("\t") for line in refs) if ref == ci.SYNC_REF), "")
+
+
+def replaceable(old: str, main: str) -> bool:
+    """Accept a head that main or dev already holds, or an unmerged generated merge."""
+    git("fetch", "--no-write-fetch-head", "origin", old)
+    return is_ancestor(old, main) or is_ancestor(old, dev_tip()) or sync_parent(old, main) is not None
+
+
+def push_sync_head(repo: str, main: str) -> str | None:
+    """Put the merge of main into the live dev tip on the reserved branch.
+
+    Return None after reporting a conflict.
+    """
+    head = merge_commit(dev_tip(), main)
+    if head is None:
+        report_conflict(repo, main)
+        return None
+    old = sync_branch_tip()
+    if old != head:
+        if old and not replaceable(old, main):
+            raise ValueError(f"Refusing to overwrite {ci.SYNC_BRANCH}: {old} is not a generated merge. "
+                             "Delete the branch once its commits are no longer needed.")
+        # Each merge replaces the last one, so only the lease protects this bot branch.
+        git("push", f"--force-with-lease={ci.SYNC_REF}:{old}", "origin", f"{head}:{ci.SYNC_REF}")
+    return head
+
+
+def prepare(repo: str) -> tuple[str, str] | None:
+    """Fast-forward dev, or return main and the merge commit that needs checks."""
+    main = git("rev-parse", "HEAD")
+    if dev_contains(main):
+        return None
+    git("merge-base", main, "FETCH_HEAD")
+    # A push can succeed although its response was lost.
+    if fast_forward_dev(repo, main) or dev_contains(main):
+        return None
+    # Also covers a run that stopped between the status and the push.
+    retract_dev_status(repo, main)
+    head = push_sync_head(repo, main)
+    return None if head is None else (main, head)
+
+
+def dispatch_state(repo: str, head: str, after: int = 0) -> tuple[int, str]:
+    """Prefer a verified success or an active run for the exact candidate."""
+    runs = ci.paged(repo, "actions/workflows/release-checks.yml/runs", "workflow_runs",
+                    event="workflow_dispatch", branch=ci.SYNC_BRANCH, head_sha=head)
+    matching = [run for run in runs if (
+        run["head_sha"] == head and run["head_branch"] == ci.SYNC_BRANCH
+        and (run.get("head_repository") or {}).get("full_name") == repo
+        and run["display_title"] == SYNC_RUN_TITLE
+    )]
+    matching.sort(key=lambda run: run["id"], reverse=True)
+    successful = [run for run in matching if run["status"] == "completed" and run["conclusion"] == "success"]
+    if successful:
+        statuses = ci.paged(repo, f"commits/{head}/statuses")
+        receipts = [item for item in statuses if item["context"] == ci.status_context("dev")]
+        verified = [
+            item for item in receipts if item["state"] == "success" and item["description"] == ci.SYNC_TITLE
+            and (item.get("creator") or {}).get("login") == ci.BOT
+        ]
+        if receipts and verified and receipts[0] == verified[0]:
+            targets = {status["target_url"] for status in verified}
+            for run in successful:
+                if ci.status_target(run) in targets:
+                    return run["id"], "published"
+
+    active = next((run for run in matching if run["status"] != "completed"), None)
+    if active is not None:
+        # A retry can still be active even if a newer dispatch was cancelled.
+        return active["id"], "pending"
+    latest = next((run for run in matching if run["id"] > after), None)
+    if latest is None:
+        return after, "missing"
+    return latest["id"], "missing-status" if latest["conclusion"] == "success" else "failed"
+
+
+def sync_state(main: str, parent: str) -> str:
+    """Tell whether dev took main, still is the merge's parent, or moved on."""
+    if dev_contains(main):
+        return "done"
+    return "open" if git("rev-parse", "FETCH_HEAD") == parent else "moved"
+
+
+def take_merge(main: str, head: str, parent: str) -> str:
+    """Fast-forward dev to the tested merge, only from its own first parent."""
+    state = sync_state(main, parent)
+    if state != "open":
+        return state
+    try:
+        push_dev(head)
+    except subprocess.CalledProcessError:
+        state = sync_state(main, parent)
+        if state == "open":
+            raise ValueError(f"GitHub refused to move dev to the tested merge {head}. "
+                             "The push output above names the rule.") from None
+        return state
+    print(f"Fast-forwarded dev to the tested merge {head}.", flush=True)
+    return "done"
+
+
+def watch_merge(repo: str, main: str, head: str) -> str:
+    """Watch an exact dispatch, replace it once if it fails, then move dev.
+
+    Return "done", or "moved" when the merge no longer sits on the dev tip.
+    """
+    parent = git("rev-parse", f"{head}^1")
+    run_id, verdict = dispatch_state(repo, head)
+    for attempt in range(2):
+        after = 0
+        deadline = time.monotonic() + SYNC_RUN_WAIT
+        if attempt or verdict == "missing":
+            state = sync_state(main, parent)
+            if state != "open":
+                return state
+            if sync_branch_tip() != head:
+                raise ValueError(f"{ci.SYNC_BRANCH} no longer points to {head}.")
+            after = run_id
+            print(f"Dispatching sync checks at {head} (attempt {attempt + 1}/2).", flush=True)
+            github(
+                "workflow", "run", "release-checks.yml", "--repo", repo, "--ref", ci.SYNC_BRANCH,
+                "-f", "base=dev", "-f", f"sync_head={head}",
+            )
+        receipt_deadline = None
+        while True:
+            observed, verdict = dispatch_state(repo, head, after)
+            run_id = max(run_id, observed)
+            if verdict == "published":
+                return take_merge(main, head, parent)
+            if dev_contains(main):
+                return "done"
+            now = time.monotonic()
+            if verdict == "missing-status":
+                receipt_deadline = receipt_deadline or (now + SYNC_RECEIPT_WAIT)
+            else:
+                receipt_deadline = None
+            if verdict == "failed" or (receipt_deadline is not None and now >= receipt_deadline):
+                break
+            if now >= deadline:
+                raise ValueError(f"Sync checks at {head} are overdue ({verdict}). "
+                                 "Any active run can finish. Scheduled recovery will resume observation.")
+            time.sleep(SYNC_POLL)
+    state = sync_state(main, parent)
+    if state != "open":
+        return state
+    raise ValueError(f"Sync merge {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
+
+
+def finish(repo: str, main: str, head: str) -> None:
+    """Bring the tested merge into dev, preparing it again while dev moves on."""
+    # Another preparation may have replaced the branch since the checkout.
+    git("fetch", "--no-write-fetch-head", "origin", head)
+    if not is_ancestor(main, "HEAD") or sync_parent(head, main) is None:
+        raise ValueError("The sync head is not the generated merge of the selected main snapshot.")
+    for round_number in range(1, SYNC_ROUNDS + 1):
+        if watch_merge(repo, main, head) == "done":
+            return
+        if round_number == SYNC_ROUNDS:
+            break
+        print("Dev moved on. Preparing the merge again.", flush=True)
+        head = push_sync_head(repo, main)
+        if head is None:
+            return
+    raise ValueError(f"Dev moved during each of {SYNC_ROUNDS} sync attempts. "
+                     "Scheduled recovery prepares the merge again.")
+
+
+def write_outputs(path: Path, **values: str) -> None:
+    """Append step outputs for the workflow."""
+    with path.open("a", encoding="utf-8") as output:
+        output.writelines(f"{name}={value}\n" for name, value in values.items())
+
+
+class ArgumentParser(package.ArgumentParser):
+    """Use the repository's shared script help format."""
+
+    summary = SUMMARY
+
+
+def main() -> int:
+    """Run one step of the main to dev synchronization."""
+    parser = ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    preparing = commands.add_parser("prepare", help="fast-forward dev, or push the merge that needs checks")
+    preparing.add_argument("--output", type=Path, required=True)
+    checking = commands.add_parser("verify-head", help="check the candidate of a sync checks run")
+    checking.add_argument("--sha", required=True)
+    checking.add_argument("--output", type=Path, required=True)
+    finishing = commands.add_parser("finish", help="wait for the checks and move dev")
+    finishing.add_argument("--sha", required=True)
+    finishing.add_argument("--main-sha", required=True)
+    args = parser.parse_args()
+    try:
+        if any(not COMMIT.fullmatch(getattr(args, name)) for name in ("sha", "main_sha") if hasattr(args, name)):
+            raise ValueError("Invalid commit SHA.")
+        if args.command == "verify-head":
+            parent = verify_head(args.sha)
+            write_outputs(args.output, base="dev", base_sha=parent, head_sha=args.sha, head_branch=ci.SYNC_BRANCH)
+            return 0
+        repo = os.environ["GITHUB_REPOSITORY"]
+        if not REPOSITORY.fullmatch(repo):
+            raise ValueError("Invalid repository name.")
+        if args.command == "finish":
+            finish(repo, args.main_sha, args.sha)
+        elif (candidate := prepare(repo)) is not None:
+            write_outputs(args.output, main_sha=candidate[0], head_sha=candidate[1])
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        print(f"Sync of main into dev failed. {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

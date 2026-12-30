@@ -22,11 +22,11 @@ flowchart TD
 | Reconciliation fails after eligible owner review | Recovery workflow dispatches **Release** on main. |
 | Maintainer-triggered publish and sync | Dispatch **Release** on main. |
 | Write-free rehearsal | Use **Publish release**. |
-| Dev sync only | Scheduled recovery uses the same fast-forward or sync PR. |
+| Dev sync only | Scheduled recovery uses the same fast-forward or [tested merge](ci-and-dependencies.md#sync-main-into-dev). |
 
-After main advances past the sync workflow update, dispatch a fresh run on main
+After main advances past a sync workflow update, dispatch a fresh run on main
 for a **Release** run started before that update.
-The old workflow calls `sync-dev` without `--output` and has no `finish-sync` job.
+The old workflow calls sync commands that the scripts on main no longer have.
 
 ```sh
 gh workflow run release.yml --ref main
