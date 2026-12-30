@@ -283,7 +283,7 @@ fn claude_scenario(script: Vec<Value>) -> Value {
     json!({
         "version":"2.1.353 (Claude Code)",
         "account":{"result":{"loggedIn":true, "authMethod":"claude.ai", "apiProvider":"firstParty",
-            "subscriptionType":"pro"}},
+            "subscriptionType":"pro"}, "report_config_dir":true},
         "session":{"script":script, "allow_unexpected":true},
     })
 }

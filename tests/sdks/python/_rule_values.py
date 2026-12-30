@@ -234,6 +234,8 @@ def scenario(provider: str, cli: dict) -> dict:
         account = CODEX_ACCOUNT if signed_in else {"account": None, "requiresOpenaiAuth": True}
         result["run"] = {"steps": [READ_PROMPT, *ANSWER]}
     result["account"] = {"result": account}
+    if provider == "claude":
+        result["account"]["report_config_dir"] = True
     if cli.get("omit_help"):
         result["help"] = {"raw": "Usage: synthetic\n"}
     return result

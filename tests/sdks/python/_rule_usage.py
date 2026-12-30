@@ -83,8 +83,10 @@ def _signed_in(root: Path, used: int):
     (home / ".claude.json").write_text(
         json.dumps({"oauthAccount": _STORED_ACCOUNT, "cachedUsageUtilization": cached}), "utf-8")
     elsewhere = str(home / "conflicting")
-    with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": elsewhere,
+    with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home),
                                  "ANTHROPIC_CONFIG_DIR": elsewhere, "ANTHROPIC_PROFILE": "conflicting"}):
+        # The record lies beside the default store.
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         yield home
 
 

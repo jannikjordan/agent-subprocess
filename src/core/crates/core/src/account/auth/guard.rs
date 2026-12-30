@@ -447,8 +447,7 @@ impl ControlProbe for CodexProbe {
         match self.step {
             Initialize => {
                 self.home = result["codexHome"].as_str().map(str::to_owned);
-                self.expected = 2;
-                self.step = SignIn;
+                (self.expected, self.step) = (2, SignIn);
                 Ok(Reply::Send(rpc(&[
                     initialized_notification(),
                     json!({"id":2,"method":"account/read","params":{"refreshToken":false}}),

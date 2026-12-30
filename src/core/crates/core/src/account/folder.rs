@@ -95,24 +95,29 @@ pub(crate) async fn probing<T>(
 
 /// Spell the folder of a user CLI launch as sign-in does. Screening refuses a
 /// relative folder and a link in a configured run, so `screened` leaves both.
+/// A chat keeps its links, which the adapter follows as it binds the store, and
+/// only counts a relative folder from the core's working directory.
 pub(crate) fn spell(provider: Provider, environment: &mut [(OsString, OsString)], screened: bool) {
     let Some(folder) = provider.configured_folder(environment) else {
         return;
     };
     let path = Path::new(&folder);
-    let refused = || {
-        !path.is_absolute()
-            || path.ancestors().any(|part| {
-                std::fs::symlink_metadata(part).is_ok_and(|meta| crate::screening::user_cli::filesystem::alias(&meta))
-            })
+    let link = |part: &Path| {
+        std::fs::symlink_metadata(part).is_ok_and(|meta| crate::screening::user_cli::filesystem::alias(&meta))
     };
-    if screened && refused() {
+    let spelled = if !screened && path.is_relative() {
+        std::path::absolute(path).ok()
+    } else if screened && path.is_absolute() && !path.ancestors().any(link) {
+        Some(platform::resolve_lenient(path))
+    } else {
+        None
+    };
+    let Some(spelled) = spelled else {
         return;
-    }
-    let spelled = platform::resolve_lenient(path).into_os_string();
+    };
     for (name, value) in environment {
         if provider.is_store_variable(name) {
-            value.clone_from(&spelled);
+            spelled.as_os_str().clone_into(value);
         }
     }
 }
