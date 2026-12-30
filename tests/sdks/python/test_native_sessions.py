@@ -47,8 +47,9 @@ def claude_control(subtype, request_id):
     return expected({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
 
 
-def claude_interrupt(turn):
-    request_id = f"interrupt-{turn}"
+def claude_interrupt(turn, again=0):
+    """The stop of a turn, or with `again` the one that an `init` after it brings."""
+    request_id = f"interrupt-{turn}" + (f"-again-{again}" if again else "")
     return [claude_control("interrupt", request_id), native("claude.control_success", response={"request_id": request_id})]
 
 

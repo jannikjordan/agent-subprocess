@@ -1,9 +1,9 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "A hello without features, as an older core sends it, advertises nothing, so an opt-in request fails the handshake as core_error before any write.",
+  "description": "A hello without features, as an older core sends it, advertises nothing, so the run fails the handshake as core_error before any write.",
   "scope": "transport",
   "operation": "run",
-  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "opt_in": ["test_feature"]},
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
   "core": {
     "scenario": {
       "stdin": "on_demand",

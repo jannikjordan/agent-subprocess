@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import PurePosixPath, PureWindowsPath
 
 from _policy_cells import load_generator
+from _repository import SCHEMA_DIR
 
 load_generator()  # puts the writers on the import path
 
@@ -19,7 +20,7 @@ from protocol_writers.model import (FORBIDDEN, Check, EveryMember, Items, Payloa
                                     Table)
 
 _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
-MAX_PROMPT_BYTES = 1_048_576
+MAX_PROMPT_BYTES = json.loads((SCHEMA_DIR / "common.schema.json").read_text("utf-8"))["x-limits"]["prompt_bytes"]
 
 
 def _bounded(text: str) -> str:

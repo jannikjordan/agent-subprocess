@@ -169,11 +169,10 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "core_error")
         from agent_subprocess._codec.inbound import InboundFrames
         from agent_subprocess._codec.run_request import prepare_run
-        frame, options = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
+        frame = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
         self.assertEqual(json.loads(frame)["approval_policy"], "auto_deny")
-        self.assertEqual(options, frozenset({"approval_policy"}))
         with self.assertRaises(WireError) as caught:
-            InboundFrames("r", "codex", options).accept(hello)
+            InboundFrames("r", "codex").accept(hello)
         self.assertEqual(caught.exception.code, "core_error")
 
 

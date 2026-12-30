@@ -77,10 +77,10 @@ class SessionFlow:
                     deadline = now + self._watchdog_seconds
                 if now >= deadline:
                     raise
-                if timer is None or timer.when() != deadline:
-                    if timer is not None:
-                        timer.cancel()
-                    timer = self._loop.call_at(deadline, self.flow_changed)
+                # A timer may run up to one clock tick early, so every refusal arms it anew.
+                if timer is not None:
+                    timer.cancel()
+                timer = self._loop.call_at(deadline, self.flow_changed)
                 return False
 
         try:

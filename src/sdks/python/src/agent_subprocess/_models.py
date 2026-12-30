@@ -7,9 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from ._image_input import ImageInput, snapshot_images
-from ._protocol_tables import STATUS_OF_CODE
-
-MAX_PROMPT_BYTES = 1_048_576
+from ._protocol_tables import MAX_PROMPT_BYTES, STATUS_OF_CODE
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
@@ -23,6 +21,11 @@ EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
+
+
+def _text_for_images(content: str) -> bool:
+    """Whether images can be sent with this text."""
+    return bool(content.strip()) and "\0" not in content
 
 
 def _status_of(code: str) -> RunStatus:
@@ -52,7 +55,7 @@ class Prompt:
 
     def __post_init__(self) -> None:
         images = snapshot_images(self.images)
-        if images and (not isinstance(self.content, str) or not self.content.strip() or "\0" in self.content):
+        if images and not (isinstance(self.content, str) and _text_for_images(self.content)):
             raise ValueError("Supply nonempty text without NUL characters with images.")
         object.__setattr__(self, "images", images)
 

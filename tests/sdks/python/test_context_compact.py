@@ -183,7 +183,9 @@ class ClaudeCompactTest(CompactCase):
     async def test_an_interrupt_ends_it_as_interrupted_and_nothing_runs_beside_it(self):
         script = claude_chat(
             self.workspace, command(CLAUDE_ID), compacting(), *claude_interrupt(1),
-            verdict("failed", compact_error="API Error: Request was aborted."), *attested(), answered(1), asked(1),
+            # Claude names its session only now, so the stop is written once more.
+            verdict("failed", compact_error="API Error: Request was aborted."), reported(),
+            *claude_interrupt(1, again=1), *attested()[1:], answered(1), asked(1),
         )
 
         async def use(session, events):

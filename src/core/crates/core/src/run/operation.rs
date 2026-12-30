@@ -57,7 +57,7 @@ use {
     outcome::{FailureOrder, generation_unavailable, settle_provider, usable_run_answer},
 };
 
-const MAX_PROMPT_BYTES: usize = 1_048_576;
+use crate::rules::run_rules::MAX_PROMPT_BYTES;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
 
 pub(crate) fn check_answer_bytes(

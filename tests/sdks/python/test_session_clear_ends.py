@@ -44,11 +44,17 @@ class ClearEndsTest(ClearCase):
             steps += [{"touch": "reached"}, *claude_interrupt(number)]
         if stage != "awaiting init" or cause == "interrupt":
             steps.append(init(NEW_ID))
+            # The stop was written before this `init`, and is written again.
+            if cause == "interrupt" and stage == "awaiting init":
+                steps += claude_interrupt(number, again=1)
         else:
             steps.append({"touch": "reached"})
         if cause == "interrupt":
             if stage != "awaiting init":
                 steps += claude_interrupt(number)
+                # The core reads the command before the `init` that waits.
+                if stage == "claiming the old session":
+                    steps += claude_interrupt(number, again=1)
             steps.append(ended("", number, user_message_uuid=MINE, session_id=NEW_ID, **INTERRUPTED))
         if cause == "eof":
             steps += [{"wait_for_file": "leave"}, {"exit": 0}]

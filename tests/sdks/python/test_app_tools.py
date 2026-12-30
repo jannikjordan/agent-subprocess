@@ -48,8 +48,7 @@ class AppToolsTest(unittest.TestCase):
         items.append("lookup")
         args.append("later")
         preflight(request)
-        line, opt_ins = prepare_run("run", request, None)
-        self.assertEqual(opt_ins, {"app_tools"})
+        line = prepare_run("run", request, None)
         config = json.loads(line)["app_tools"]
         self.assertEqual(config["allowed_tools"], ["ping"])
         self.assertEqual(config["args"], ["a b", ""])
@@ -75,13 +74,12 @@ class AppToolsTest(unittest.TestCase):
         options = AppToolsServers(mapping, native_tools=["Read"])
         mapping["late"] = server
         request = replace(self.request, app_tools=pickle.loads(pickle.dumps(options)))
-        line, opt_ins = prepare_run("run", request, None)
-        self.assertEqual(opt_ins, {"app_tools", "app_tools_multi_server"})
+        line = prepare_run("run", request, None)
         self.assertEqual(json.loads(line)["app_tools"], {
             "servers": [["local-cache", {"command": server.command, "args": ["", "--literal"], "allowed_tools": ["ping"]}]],
             "native_tools": ["Read"],
         })
-        inbound = InboundFrames("run", "claude", opt_ins)
+        inbound = InboundFrames("run", "claude")
         with self.assertRaises(WireError) as caught:
             self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
         self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
@@ -90,11 +88,11 @@ class AppToolsTest(unittest.TestCase):
         request = replace(self.request, system_prompt="Synthetic house rules")
         self.assertNotIn("house rules", repr(request))
         self.assertEqual(pickle.loads(pickle.dumps(request)), request)
-        line, opt_ins = prepare_run("run", request, None)
-        self.assertEqual(opt_ins, {"app_tools", "system_prompt"})
+        line = prepare_run("run", request, None)
+        self.assertIn("app_tools", json.loads(line))
         self.assertEqual(json.loads(line)["system_prompt"], "Synthetic house rules")
-        self.assertNotIn("system_prompt", json.loads(prepare_run("run", self.request, None)[0]))
-        inbound = InboundFrames("run", "claude", opt_ins)
+        self.assertNotIn("system_prompt", json.loads(prepare_run("run", self.request, None)))
+        inbound = InboundFrames("run", "claude")
         with self.assertRaises(WireError) as caught:
             self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
         self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
@@ -131,7 +129,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_longest_json_spelling_fits_the_core_limit(self):
         config = replace(self.request.app_tools, args=["\x01" * 7900], allowed_tools=["ping"])
-        line, _ = prepare_run("run", replace(self.request, app_tools=config), None)
+        line = prepare_run("run", replace(self.request, app_tools=config), None)
         self.assertLess(len(json.dumps(json.loads(line)["app_tools"])), 64 * 1024)
 
     def test_restores_pickles_with_the_removed_attestation_slot(self):
@@ -163,14 +161,13 @@ class AppToolsTest(unittest.TestCase):
         self.assertEqual(refused.exception.code, "limit_unsupported")
 
     def test_older_core_refuses_before_sending_app_config(self):
-        _, opt_ins = prepare_run("run", self.request, None)
-        inbound = InboundFrames("run", "claude", opt_ins)
+        inbound = InboundFrames("run", "claude")
         with self.assertRaises(WireError):
             self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["run_usage"])
 
     def test_typed_tool_inventory_and_events(self):
         provider = "claude"
-        inbound = InboundFrames("run", provider, frozenset({"app_tools"}))
+        inbound = InboundFrames("run", provider)
         self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
         raw = {"native_tools": None, "mcp_servers": [
             {"name": "app", "status": "connected", "source": "dynamic", "tools": ["ping"]},
@@ -196,7 +193,7 @@ class AppToolsTest(unittest.TestCase):
             ("app_server_lost", "provider_error"),
         ):
             with self.subTest(reason=reason, code=code):
-                inbound = InboundFrames("run", "claude", frozenset({"app_tools"}))
+                inbound = InboundFrames("run", "claude")
                 self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
                 result = {"run_id": "run", "provider": "claude", "status": "failed", "text": None,
                           "error": {"code": code, "reason": reason, "message": "Synthetic."}}

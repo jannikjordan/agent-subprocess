@@ -1,9 +1,9 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "A request that opts into a feature the core's hello does not list fails the handshake as core_error, before the SDK writes the operation frame.",
+  "description": "A core whose hello lacks the required features fails the handshake as core_error, before the SDK writes the operation frame.",
   "scope": "transport",
   "operation": "run",
-  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "opt_in": ["test_feature"]},
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
   "core": {
     "scenario": {
       "stdin": "on_demand",
