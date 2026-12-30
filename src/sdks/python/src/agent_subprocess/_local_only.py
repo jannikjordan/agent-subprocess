@@ -15,6 +15,7 @@ from ._models import RunError, RunSettingError
 from ._run_check import ask_core
 from ._transport import core_transport, locate
 
+
 @dataclass(frozen=True, slots=True)
 class LocalOnlyFunction:
     """One function a CLI could use to reach beyond this computer."""
