@@ -174,3 +174,47 @@ fn a_later_join_keeps_the_limit_an_earlier_one_broke() {
     trees.followed(4, Some(3), None);
     assert!(trees.take_broken().is_some());
 }
+
+/// Later executions of no tree, enough to fill the map and drop one entry.
+fn move_many(trees: &mut Trees) {
+    for number in 0..HIDDEN {
+        trees.reassign(&data(&format!("c{number:04}"), 1, "running", None), 3);
+    }
+}
+
+#[test]
+fn a_full_map_drops_the_oldest_ended_entry_and_keeps_a_running_one() {
+    let mut trees = Trees::new(Some(LIMITS));
+    // Both have the smallest keys; the running one is the older.
+    let [running, ended] = ["b", "a"].map(|agent| data(agent, 1, "running", None));
+    for moved in [&running, &ended] {
+        trees.reassign(moved, 2);
+    }
+    start(&mut trees, 2, "b", true);
+    move_many(&mut trees);
+    assert_eq!(trees.reassigned_turn(&running), Some(2));
+    assert_eq!(trees.reassigned_turn(&ended), None, "oldest of the ended ones");
+    assert_eq!(trees.reassigned.len(), HIDDEN);
+}
+
+#[test]
+fn a_late_event_of_an_unmoved_execution_is_kept_after_many_moves() {
+    let mut trees = Trees::new(Some(LIMITS));
+    move_many(&mut trees);
+    move_many(&mut trees);
+    trees.reassign(&data("d", 1, "running", None), 3);
+    let unmoved = data("a", 1, "completed", None);
+    assert!(!trees.is_hidden(&unmoved));
+    assert_eq!(trees.turn_of(&unmoved), None, "its event keeps its own turn");
+}
+
+#[test]
+fn updating_an_entry_of_a_full_map_drops_no_other() {
+    let mut trees = Trees::new(Some(LIMITS));
+    move_many(&mut trees);
+    let [first, last] = ["c0000", "c1023"].map(|agent| data(agent, 1, "running", None));
+    trees.reassign(&last, 4);
+    assert_eq!(trees.reassigned.len(), HIDDEN);
+    assert_eq!(trees.reassigned_turn(&first), Some(3));
+    assert_eq!(trees.reassigned_turn(&last), Some(4));
+}

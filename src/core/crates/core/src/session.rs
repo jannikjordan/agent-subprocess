@@ -5,6 +5,7 @@ mod approval_cards;
 pub(crate) mod authority;
 mod cli_turns;
 mod commands;
+mod compaction;
 mod dispatch;
 mod driver;
 mod events;
@@ -361,7 +362,7 @@ async fn run_open(
                 .unwrap()
                 .graceful_close_deadline
                 .unwrap_or_else(Instant::now);
-            let cleanup = crate::system::process::settle_orphans(cleanup_deadline).await;
+            let cleanup = crate::system::process::settle_operation(cleanup_deadline).await;
             let outcome = outcome.and(cleanup).and(claim.release());
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())
@@ -682,6 +683,8 @@ mod tests {
             policy_decision,
             child_requests: authority::ChildRequests::Detached,
             provider_turns: false,
+            context_events: false,
+            context_window: None,
             sub_agents: Default::default(),
             app_tools,
             idle: None,
@@ -730,6 +733,25 @@ mod tests {
     }
 
     #[test]
+    fn a_context_reading_on_a_full_queue_replaces_the_older_one_and_fails_no_turn() {
+        with_request_turn(None, None, |mut session, _, _, _, _| {
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit("plan", Some(1), json!({}), SessionCapacity::Event));
+            }
+            for used in [1, 2] {
+                let data = json!({"used_tokens":used, "window_tokens":100});
+                session.provider_event(ProviderEvent::SessionEvent("context", data), None).unwrap();
+            }
+            assert!(!session.backlog);
+            let readings: Vec<Value> = std::iter::from_fn(|| session.writer.take_session_event())
+                .filter(|frame| frame["kind"] == "context")
+                .map(|frame| frame["data"]["used_tokens"].clone())
+                .collect();
+            assert_eq!(readings, [json!(2)]);
+        });
+    }
+
+    #[test]
     fn a_reported_sign_in_failure_revokes_the_source_before_it_is_consumed() {
         for (code, expected) in [
             ("provider_error", Some(crate::account::auth::AuthSource::Subscription)),
@@ -770,7 +792,7 @@ mod tests {
                             id: "send".into(),
                             result: session.writer.command_slots_for_test(),
                         },
-                        "first".into(),
+                        Some("first".into()),
                     ));
                     let control = session.control.clone();
                     session.begin_turn(control.try_reserve().unwrap(), &mut provider.gate.lock().unwrap());
@@ -885,6 +907,20 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn policy_context_reading_without_credit_starts_no_deadline() {
+        with_policy_turn(Some("auto_approve"), |mut session, _, _, _, _| {
+            let window = json!({"event_window":{"frames":1,"bytes":33554432}});
+            session.writer.configure_event_window("s", window.as_object().unwrap()).unwrap();
+            session.emit("answer_snapshot", Some(1), json!({"text":"synthetic"}), SessionCapacity::Event);
+            assert!(session.writer.select_credit_for_test(0));
+            let data = json!({"used_tokens":1, "window_tokens":100});
+            session.provider_event(ProviderEvent::SessionEvent("context", data), None).unwrap();
+            assert!(!session.writer.select_credit_for_test(1));
+            assert!(session.writer.credit_deadline().is_none());
+        });
     }
 
     #[test]
@@ -1704,7 +1740,7 @@ mod tests {
         }
     }
 
-    fn request(name: &str) -> approval::Request {
+    pub(super) fn request(name: &str) -> approval::Request {
         approval::Request {
             evidence: None,
             key: approval::Key {
@@ -1722,7 +1758,7 @@ mod tests {
         }
     }
 
-    fn runtime() -> tokio::runtime::Runtime {
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

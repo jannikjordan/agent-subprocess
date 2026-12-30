@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import test_core_terminal as core_terminal
 import test_host_auth as host_auth
-from _binaries import fake_cli, needs_debug_core, real_core
+from _binaries import FAKE_CLI_VARIABLE, fake_cli, needs_debug_core, real_core
 from _scenarios import (
     Handler, ScopedCoreTestMixin, install_sidecar, serve, wait_for_path, wait_until, workspace_directory,
     write_scenario,
@@ -188,8 +188,8 @@ class UnixInstallTest(InstallerFixture):
                         self.assertEqual((await session.wait()).outcome, "succeeded")
 
     async def test_the_installer_of_a_plain_child_has_no_terminal(self):
-        # The worker repeats the setup, which needs the host's own tools.
-        with patch.dict(os.environ, {"PATH": self.host_path}):
+        # The worker repeats the setup under this HOME, where cargo has no crates.
+        with patch.dict(os.environ, {"PATH": self.host_path, FAKE_CLI_VARIABLE: str(self.cli)}):
             if await self.run_in_test_terminal():
                 return
         recorder = self.root / "recorder"

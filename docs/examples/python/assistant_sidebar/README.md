@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the v0.20.0 platform wheel or follow the
+Install the v0.21.0 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 
@@ -35,6 +35,8 @@ The fake records your decision without applying the patch.
 The console declines questions, permission grants and incomplete previews.
 It reads provider events while waiting for input.
 On Ctrl-C the async context settles the session and the core declines pending approvals before ending the provider process.
+
+It skips [context and compaction events](../../../reference/chat-events.md#context-use-and-compaction).
 
 ## Sub-agents
 

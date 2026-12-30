@@ -16,7 +16,7 @@ SCHEMA_OF_TYPE = {
     "hello": "hello", "event": "event", "finished": "finished", "status": "status",
     "checked": "checked", "session_event": "session-event", "commands_done": "commands-done",
     "auth_event": "auth-event",
-    **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "close"), "session-command"),
+    **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "compact", "close"), "session-command"),
 }
 # Above this length a limit is tried at one place only, not in every frame.
 LARGE = 5000
@@ -122,6 +122,9 @@ EXTRA_FRAMES.append({**_TURN, "kind": "approval_request", "turn_id": "t1", "data
     "request_id": "a1", "kind": "command", "decisions": ["accept", "cancel"], "preview_complete": True,
     "action": {"command": "ls", "cwd": "/w"}, "policy_decision": None}})
 EXTRA_FRAMES.append({**_TURN, "kind": "agents_finished", "turn_id": "t1", "data": {"complete": True}})
+EXTRA_FRAMES.append({**_TURN, "kind": "context", "turn_id": None, "data": {"used_tokens": 1, "window_tokens": None}})
+EXTRA_FRAMES.append({**_TURN, "kind": "compaction", "turn_id": "t1", "data": {
+    "status": "failed", "trigger": None, "message": "m"}})
 EXTRA_FRAMES.append({**_TURN, "kind": "agent_update", "turn_id": "t1", "data": {
     "agent_id": "g1-1", "parent_agent_id": None, "execution": 1, "state": "completed", "task": "do", "result": "done",
     "truncated": False}})

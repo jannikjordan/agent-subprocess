@@ -46,6 +46,9 @@ pub(super) struct Cli {
     /// False when the SDK did not ask for such turns or has no place for one.
     pub(super) shown: bool,
     pub(super) answered: bool,
+    /// The app asked to stop while it ran.
+    pub(super) interrupted: bool,
+    pub(super) compaction: crate::providers::compaction::Compaction,
     /// Background records started in it, which take its cause.
     pub(super) runs: Vec<String>,
 }

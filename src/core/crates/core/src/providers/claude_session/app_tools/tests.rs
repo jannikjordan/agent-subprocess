@@ -10,6 +10,7 @@ mod servers;
 mod session;
 mod status;
 mod system_prompt;
+mod window;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
 const BASE_RUN: Needs = Needs {
@@ -1419,7 +1420,10 @@ async fn app_tools_cancel_during_final_settlement_never_reports_success() {
         stop.request(process::StopReason::Cancel);
         resume.send(()).unwrap();
     });
-    let (result, _) = SETTLEMENT.scope(gate, run).await;
+    // A run that skips the gate would leave the trigger waiting forever.
+    let (result, _) = tokio::time::timeout(PATIENCE, SETTLEMENT.scope(gate, run))
+        .await
+        .expect("the run never settled");
     assert_eq!(result["status"], "cancelled", "{result:?}");
     assert!(result["text"].is_null());
 }

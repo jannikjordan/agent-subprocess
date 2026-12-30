@@ -24,19 +24,22 @@ pub(super) fn id(value: &Value) -> Result<&str> {
         .ok_or_else(|| invalid().into())
 }
 
-pub(super) fn supports_rename(commands: &Value) -> bool {
-    let Some(commands) = commands.as_array() else {
-        return false;
-    };
-    let mut candidates = commands.iter().filter(|command| {
-        command["name"] == "rename"
+/// The commands of a list that answer to the name.
+pub(super) fn answers_to<'a>(commands: &'a Value, name: &'a str) -> impl Iterator<Item = &'a Value> {
+    commands.as_array().into_iter().flatten().filter(move |command| {
+        command["name"] == name
             || command["aliases"]
                 .as_array()
-                .is_some_and(|aliases| aliases.iter().any(|alias| alias == "rename"))
-    });
+                .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
+    })
+}
+
+/// Exactly one command answers to the name, and it is the CLI's own.
+pub(super) fn supports_builtin(commands: &Value, name: &str) -> bool {
+    let mut candidates = answers_to(commands, name);
     candidates
         .next()
-        .is_some_and(|command| command["name"] == "rename" && command["builtin"] == true)
+        .is_some_and(|command| command["name"] == name && command["builtin"] == true)
         && candidates.next().is_none()
 }
 

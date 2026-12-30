@@ -26,6 +26,8 @@ pub(super) enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
+    // The newest context reading. It waits in a place of its own and never fails a turn.
+    Context,
     // The identity after a reset. Never merged; its turn bounds how many wait.
     Identity,
     // At saturation one reserved slot carries the latest provider title.
@@ -38,6 +40,8 @@ pub(crate) enum SessionCapacity {
     TurnStart,
     TurnEnd(OwnedSemaphorePermit),
     ApprovalEnd(OwnedSemaphorePermit),
+    // The start or end of a compaction; its place is free once written.
+    Compaction(OwnedSemaphorePermit),
 }
 
 pub(super) struct EventCredit {
@@ -153,6 +157,13 @@ impl Queue {
                 return None;
             }
             if credit.ledger.len() >= credit.frames || size > credit.bytes - credit.used {
+                // A context reading is optional: it starts no deadline and
+                // waits behind everything else.
+                if matches!(capacity, SessionCapacity::Context) {
+                    let behind = !self.frames.is_empty();
+                    self.frames.push_back(pending);
+                    return behind.then(|| self.next_write(sequence)).flatten();
+                }
                 credit.blocked_since.get_or_insert_with(Instant::now);
                 if matches!(capacity, SessionCapacity::Event) {
                     self.session_events += 1;
@@ -185,6 +196,7 @@ impl Queue {
                     frame,
                     SessionCapacity::Event
                     | SessionCapacity::Report
+                    | SessionCapacity::Context
                     | SessionCapacity::DrainEvent
                     | SessionCapacity::TitleUpdate,
                 ) => self.count(&frame, false),

@@ -48,6 +48,8 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn publish_inventory(&mut self, frame: &Value) -> Result<()> {
+        self.compact_proof.observe_init(frame);
+        self.report_commands().await?;
         if self.settings.configured.is_some()
             && let Some(inventory) = crate::rules::tool_inventory::ToolInventory::from_init(frame)
         {

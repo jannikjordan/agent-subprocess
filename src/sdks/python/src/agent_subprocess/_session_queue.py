@@ -4,8 +4,9 @@ from collections import deque
 from typing import Any
 
 from ._models import Provider
-from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, PROTECTED_KINDS, SESSION_QUEUE_FRAMES,
-                               EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES, RECEIPT_FRAMES, RECEIPT_BYTES)
+from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, MAX_COMPACTION_PLACES, PROTECTED_KINDS,
+                               SESSION_QUEUE_FRAMES, EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES, RECEIPT_FRAMES,
+                               RECEIPT_BYTES)
 from ._codec.errors import WireError, _bad_frame
 
 _Event = dict[str, Any]
@@ -67,6 +68,38 @@ class SessionQueue:
         self._core_discarded = 0
         self._sdk_discarded = 0
         self._finished = False
+        # Compaction frames of a drain, outside the other bounds.
+        self._lane: deque[_Event] = deque()
+
+    def _draining(self) -> bool:
+        return self._closing
+
+    def _takes_lane(self, event: _Event) -> bool:
+        """While draining, a compaction frame waits in a small lane of its own,
+        as large as the core's places, so neither a full queue nor a second
+        start stops the drain."""
+        if event["kind"] != "compaction" or not self._draining():
+            return False
+        if len(self._lane) >= MAX_COMPACTION_PLACES:
+            raise WireError("consumer_stalled", "The session consumer did not drain events.")
+        self._lane.append(event)
+        return True
+
+    def _drop_reading(self) -> bool:
+        """Discard a waiting context reading, which is optional."""
+        for queued in self._ready:
+            if queued["kind"] == "context":
+                self._ready.remove(queued)
+                self._reserve_bytes -= self._refill(self._ready, self._reserve)
+                break
+        else:
+            entry = next((entry for entry in self._reserve if entry[0]["kind"] == "context"), None)
+            if entry is None:
+                return False
+            self._reserve.remove(entry)
+            self._reserve_bytes -= entry[1]
+        self._sdk_discarded += 1
+        return True
 
     def begin_close(self, command_id: str) -> None:
         """Switch to close draining when the caller initiates close."""
@@ -104,8 +137,13 @@ class SessionQueue:
                 return True
         if _droppable(event) and _stream(event) in self._truncated:
             return True
+        if self._takes_lane(event):
+            return True
 
         control = closing or awaiting_result or settled_result
+        while (closing and not _droppable(event) and kind != "context" and len(self._ready) >= self._frames
+               and not self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes) and self._drop_reading()):
+            pass
         if len(self._ready) < self._frames or (
             control and not _droppable(event) and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
         ):
@@ -117,7 +155,9 @@ class SessionQueue:
             self._append(event, wire_bytes)
             return True
         # An identity report is never discarded: it arrives, or the delivery fails.
-        if kind != "session" and (self._close_ack or (closing and kind not in PROTECTED_KINDS)):
+        # A context reading is optional and never a reason to fail.
+        if (kind == "context" and control) or (
+                kind != "session" and (self._close_ack or (closing and kind not in PROTECTED_KINDS))):
             self._sdk_discarded += 1
             if _ends(event):
                 self._truncated.discard(_stream(event))
@@ -206,6 +246,8 @@ class SessionQueue:
         if self._turn_notice is not None:
             notice, self._turn_notice = self._turn_notice, None
             return notice
+        if self._lane and (not self._ready or self._lane[0]["sequence"] < self._ready[0]["sequence"]):
+            return self._lane.popleft()
         if self._ready:
             event = self._ready.popleft()
             self._reserve_bytes -= self._refill(self._ready, self._reserve)
@@ -263,6 +305,18 @@ class CreditedSessionQueue(SessionQueue):
         if self._closing:
             self._close_ack = True
 
+    def _draining(self) -> bool:
+        return self._closing or self._terminal_drain
+
+    def _drop_reading(self) -> bool:
+        entry = next((entry for entry in self._fifo if entry[0]["kind"] == "context"), None)
+        if entry is None:
+            return False
+        self._fifo.remove(entry)
+        self._used -= entry[1]
+        self._sdk_discarded += 1
+        return True
+
     def _fits(self, size: int) -> bool:
         return len(self._fifo) < self._frames and self._used + size <= self._window_bytes
 
@@ -294,7 +348,14 @@ class CreditedSessionQueue(SessionQueue):
         if not self._fits(wire_bytes) and _droppable(event):
             self._truncate(_stream(event))
             return True
+        if self._takes_lane(event):
+            return True
         while not self._fits(wire_bytes):
+            if kind == "context" and self._draining():
+                self._sdk_discarded += 1
+                return True
+            if self._draining() and self._drop_reading():
+                continue
             victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
             if victim is None:
                 if self._closing and kind in PROTECTED_KINDS:
@@ -319,14 +380,20 @@ class CreditedSessionQueue(SessionQueue):
         self._used += wire_bytes
         return True
 
+    def _delivered(self, event: _Event) -> _Event:
+        """Return the credit of a delivered event."""
+        if not self._terminal_drain and not _droppable(event):
+            self.consumed = event["sequence"]
+        return event
+
     def peek(self) -> _Event | None:
         """Inspect the next delivery without returning credit or retiring accounting."""
         if self._turn_notice is not None:
             return self._turn_notice
-        if self._receipts and (not self._fifo or self._receipts[0]["sequence"] < self._fifo[0][0]["sequence"]):
-            return self._receipts[0]
-        if self._fifo:
-            return self._fifo[0][0]
+        heads = [lane[0] for lane in (self._receipts, self._lane) if lane]
+        heads += [self._fifo[0][0]] if self._fifo else []
+        if heads:
+            return min(heads, key=lambda event: event["sequence"])
         if self._finished and (self._core_discarded or self._sdk_discarded):
             return self._notice("events_discarded", None, count=self._core_discarded+self._sdk_discarded,
                 core_count=self._core_discarded, sdk_count=self._sdk_discarded)
@@ -337,13 +404,14 @@ class CreditedSessionQueue(SessionQueue):
         if self._turn_notice is not None:
             notice, self._turn_notice = self._turn_notice, None
             return notice
-        if self._receipts and self.peek() is self._receipts[0]:
+        head = self.peek()
+        if self._receipts and head is self._receipts[0]:
             return self._receipts.popleft()
+        if self._lane and head is self._lane[0]:
+            return self._delivered(self._lane.popleft())
         if self._fifo:
             event, size = self._fifo.popleft()
             self._used -= size
-            if not self._terminal_drain and not _droppable(event):
-                self.consumed = event["sequence"]
             self._note_truncation(event)
-            return event
+            return self._delivered(event)
         return super().pop()

@@ -47,7 +47,7 @@ impl<'a> Connection<'a> {
         if self
             .prompt
             .as_ref()
-            .is_some_and(|prompt| matches!(prompt.input, Input::Turn(turn, _) if turn == id))
+            .is_some_and(|prompt| prompt.input.turn() == Some(id))
         {
             let started = self
                 .prompt
@@ -61,6 +61,10 @@ impl<'a> Connection<'a> {
         self.sweep().await?;
         // Nothing held may be asked after the stop.
         self.drop_held(None)?;
+        // The app's stop covers a turn of the CLI's own too.
+        if let attribution::Lane::Cli(cli) = &mut self.turns.lane {
+            cli.interrupted = true;
+        }
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             if turn.interrupt.is_some() {
                 return Ok(());

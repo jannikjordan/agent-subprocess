@@ -75,6 +75,7 @@ The wording of the answer varies.
 | --- | :---: | :---: |
 | [One-shot runs](docs/guides/one-shot.md#wait-for-a-one-shot-result) with typed events and stable error codes | ✅ | ✅ |
 | [Interactive chat](docs/guides/chat.md#embed-an-interactive-chat) with approvals | ✅ | ✅ |
+| [Context use and compactions](docs/reference/chat-events.md#context-use-and-compaction) in chats, [compaction on request](docs/reference/chat-events.md#compact-now) and an own [window size](docs/reference/chat-events.md#context-window), fake-CLI coverage | ⚠️ | ⚠️ |
 | [Continue a persistent session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
 | [JSON output](docs/reference/structured-output.md#structured-output) checked against your schema on `prompt_only` runs | ✅ | ✅ |
 | [Task reports](docs/reference/reports.md#task-reports) with typed milestones on `prompt_only` runs | ⚠️ macOS only | ⚠️ fresh ephemeral `prompt_only` |

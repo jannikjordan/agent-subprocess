@@ -16,6 +16,8 @@ fn settings() -> Settings {
     Settings {
         child_requests: ChildRequests::AsBefore,
         provider_turns: false,
+        context_events: false,
+        context_window: None,
         sub_agents: Default::default(),
         configured: Some(configured::Policy::new(
             None,
@@ -167,6 +169,7 @@ async fn prompt_exchange<const OVERLAPPED: bool>(case: PromptCase) {
             .await
             .unwrap();
         connection.prompt = Some(Prompt {
+            slash: false,
             input: Input::Turn(1, text.clone()),
             deadline: Instant::now() + CONTROL_TIMEOUT,
             store_check: None,
@@ -378,6 +381,9 @@ async fn writer_verification_orders_tool_use_and_results_and_discards_on_failure
                 initialized: false,
                 refused: false,
                 answered: false,
+                slash: false,
+                compaction: Default::default(),
+                requested: None,
             });
             if existing_call {
                 connection.receive(tool_use(), false).await.unwrap();
@@ -624,6 +630,9 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
                 initialized: false,
                 refused: false,
                 answered: false,
+                slash: false,
+                compaction: Default::default(),
+                requested: None,
             });
             connection.configured_turn.prompt = Some("prompt-1".into());
             let release = pending_verification(&mut connection);
@@ -761,6 +770,9 @@ async fn session_turn_usage_preserves_legacy_usage_before_writer_verification() 
             initialized: false,
             refused: false,
             answered: false,
+            slash: false,
+            compaction: Default::default(),
+            requested: None,
         });
         let release = pending_verification(&mut connection);
         let usage = json!({"input_tokens":11, "cache_read_input_tokens":9, "output_tokens":2});
@@ -817,6 +829,9 @@ async fn refused_after(
         initialized: false,
         refused: false,
         answered: false,
+        slash: false,
+        compaction: Default::default(),
+        requested: None,
     });
     events.ledger(|ledger| ledger.verifying());
     let _release = pending_verification(&mut connection);
@@ -912,6 +927,9 @@ async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
         initialized: false,
         refused: false,
         answered: false,
+        slash: false,
+        compaction: Default::default(),
+        requested: None,
     });
     events.ledger(|ledger| ledger.verifying());
     let _release = pending_verification(&mut connection);
@@ -968,6 +986,9 @@ async fn a_configured_run_follows_no_reset() {
         initialized: false,
         refused: false,
         answered: false,
+        slash: false,
+        compaction: Default::default(),
+        requested: None,
     });
     let mut reset = json!({"type":"conversation_reset", "trigger":"clear", "session_id":ID,
         "user_message_uuid":"prompt-1"});

@@ -898,6 +898,9 @@ STATUS_ROW = {
             'run_usage',
             'live_usage',
             'turn_usage',
+            'context_usage',
+            'compact',
+            'context_window',
             'max_turns',
             'usage_headroom',
             'image_input',
@@ -1021,6 +1024,9 @@ STATUS = _ClosedMembers({
                         'run_usage',
                         'live_usage',
                         'turn_usage',
+                        'context_usage',
+                        'compact',
+                        'context_window',
                         'max_turns',
                         'usage_headroom',
                         'image_input',
@@ -1128,6 +1134,8 @@ SESSION_EVENT = {
             'turn_finished',
             'agent_update',
             'agents_finished',
+            'context',
+            'compaction',
         ),
     ),
     'turn_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')))),
@@ -1530,6 +1538,15 @@ SESSION_DATA = {
     'agents_finished': {
         'complete': Field(_is_bool),
     },
+    'context': {
+        'used_tokens': Field(_optional(_whole(0, 9223372036854775807))),
+        'window_tokens': Field(_optional(_whole(0, 9223372036854775807))),
+    },
+    'compaction': {
+        'status': Field(_one_of('started', 'completed', 'failed', 'interrupted')),
+        'trigger': Field(_optional(_one_of('requested', 'automatic'))),
+        'message': Field(_is_optional_str),
+    },
 }
 COMMANDS_DONE = {
     'session_ref': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), unique=True),
@@ -1636,6 +1653,7 @@ SESSION_COMMANDS = {
     'set_title': {
         'title': Field(_is_nonempty_str),
     },
+    'compact': _ClosedMembers({}),
     'close': {},
 }
 AUTH_EVENT = _ClosedMembers({

@@ -211,10 +211,11 @@ class RunSnapshotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.reads, 1)
 
     async def test_a_getter_that_raises_is_a_value_the_core_refuses(self):
+        # One core for all cases: Windows may hold a program that ran, so it is not replaced.
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [
+            {"emit": _HELLO}, _LINE, checked(refusal=refusal("setting")), _EOF]}, "observed.jsonl")
         for name in ("provider", "cwd", "model", "native_tools"):
             with self.subTest(name):
-                install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [
-                    {"emit": _HELLO}, _LINE, checked(refusal=refusal("setting")), _EOF]}, "observed.jsonl")
                 (self.root / "observed.jsonl").unlink(missing_ok=True)
                 request = raising(RunRequest, name, ValueError("Synthetic getter."), provider="codex",
                                   cwd=str(self.root), prompt=Prompt.text("Synthetic."))

@@ -307,20 +307,23 @@ class SynchronousDeadlineTest(unittest.TestCase):
         self.assertEqual([answer.code for answer in answers], ["timeout"])
         self.assertLess(elapsed, budget + 4)
 
-    def reaped(self, thread: str) -> None:
-        """The core was reaped, by `thread` alone, and nothing signalled it later."""
+    def reaped(self, *threads: str) -> None:
+        """The core was reaped, by one of `threads` alone, and nothing signalled it later."""
         deadline = time.monotonic() + BOUND
         while not any(what == "reap" for what, _ in self.events) and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertIsNotNone(self.processes[0].returncode)
-        self.assertEqual({name for _, name in self.events}, {thread})
+        signalled = {name for _, name in self.events}
+        self.assertEqual(len(signalled), 1, self.events)
+        self.assertLessEqual(signalled, set(threads))
+        self.assertIn("kill", [what for what, _ in self.events])  # it did not just exit by itself
         self.assertEqual(self.events[-1][0], "reap")
 
-    def dialogue_ends(self, reaper: str) -> None:
-        """The dialogue ends, and `reaper` stays the only thread that ever signalled the core."""
+    def dialogue_ends(self, *reapers: str) -> None:
+        """The dialogue ends, and one of `reapers` is the only thread that ever signalled the core."""
         self.threads[0].join(BOUND)
         self.assertFalse(self.threads[0].is_alive())
-        self.reaped(reaper)
+        self.reaped(*reapers)
 
     def fake(self, *steps) -> Path:
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -410,9 +413,9 @@ class SynchronousDeadlineTest(unittest.TestCase):
         deadline = time.monotonic() + BOUND
         while not self.threads and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.threads[0].join(BOUND)
-        self.assertFalse(self.threads[0].is_alive())
-        self.assertIsNotNone(self.processes[0].returncode)
+        # The core is the reaper's if it existed at the interrupt, else the dialogue's,
+        # and the dialogue may end before the reaper has reaped.
+        self.dialogue_ends("agent-subprocess-check", "agent-subprocess-check-reaper")
 
     def test_a_dialogue_that_cannot_start_raises_to_the_caller(self):
         with patch.object(threading.Thread, "start", side_effect=RuntimeError("synthetic")), \

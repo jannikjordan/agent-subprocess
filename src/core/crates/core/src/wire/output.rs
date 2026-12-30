@@ -158,7 +158,8 @@ pub(super) fn write_frames(
                         // newline reaches the pipe, before this write returns.
                         drop(permit);
                     }
-                    SessionCapacity::ApprovalEnd(permit) => {
+                    SessionCapacity::ApprovalEnd(permit)
+                    | SessionCapacity::Compaction(permit) => {
                         reservation = Some(permit);
                     }
                     _ => {}

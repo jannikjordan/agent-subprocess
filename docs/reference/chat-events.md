@@ -68,6 +68,8 @@ SessionRequest(..., sub_agents=False)        # switch them off
   interrupts fails with `agent_limit`.
 - With no turn open, you get one `SessionNotice` with reason `agent_limit`, the
   agents end as `stopped` and `AgentsFinished.complete` is `False`.
+- A turn the CLI starts by itself can join its agents to those of an earlier turn
+  and so break a limit. This is reported during `interrupt` or `close` too.
 - A session also keeps places for the ends of 32 tasks and 8 turns with agents
   at once; past that it stops the same way.
 - `AgentsFinished` follows `TurnFinished` once, only for a turn that had agents.
@@ -99,6 +101,68 @@ After a background agent or shell command ended, Claude can write a new answer w
 - `TurnFinished.follows_turn_id` names the turn whose background work caused it, so the answer can sit under its question. It can be `None`.
 - Your own turn may run at the same time, and its events come in between.
 - When the CLI does not say whose answer it is, you see it as a turn of its own. If it never says, your turn fails with reason `answer_unassigned`: the text is on the screen but not marked as the answer.
+
+### Context use and compaction
+
+A chat reports how full it is and when the CLI compacts it. Nothing has to be set.
+
+`ContextUpdate` carries `used_tokens` and `window_tokens`. A number the CLI did not report is `None`, and an unchanged reading is not repeated. It belongs to no turn (`turn_id` is `None`).
+
+| Provider | When it arrives |
+| --- | --- |
+| Codex | During a turn, on each change. After a resume, from the replayed usage, but with your own `context_window` only from the first turn on |
+| Claude | After a turn, often after `TurnFinished`. Nothing before the first turn |
+
+- `TurnFinished` never waits for a reading.
+- A newer reading can replace one that has not arrived yet, so you may not see every change.
+- Claude: if the CLI answers the request with an error, this process is not asked again.
+- After `/clear`, the next reading follows the turn after it.
+
+`CompactionUpdate` has `status`, `trigger` and `message`.
+
+- `status` is `started`, `completed`, `failed` or `interrupted`. Every `started` has exactly one end, before the turn's `TurnFinished`.
+- `trigger` is `requested`, `automatic` or `None`. When you send a text that starts with `/` to Claude, `started` has `None` and the end names it.
+- `message` is the CLI's own sentence for a failure, at most 4096 bytes. It can quote your content, so keep it out of logs.
+- A `failed` end does not end the chat. A turn you interrupt can still report `failed` first, when the compaction had already failed.
+- Codex: your message is kept even when a compaction before the turn fails or is interrupted. Do not send it again.
+- A sub-agent's own compaction is not shown.
+
+`feature_status(operation="interactive", selected=("context_usage",))` on a `ProviderInfo` says whether a chat reports both. Runs and image runs do not, and an image run still fails on a compaction.
+
+### Compact now
+
+`await session.compact()` asks the CLI to shorten its own context, in a turn of its own.
+
+```python
+receipt = await session.compact()
+if receipt.outcome == "accepted":
+    ...  # TurnStarted, CompactionUpdate, TurnFinished
+```
+
+- It works only while no turn runs, yours or one the CLI started by itself. Otherwise it is rejected with `turn_active`.
+- The turn has no answer and no `usage_summary`. `CompactionUpdate.trigger` is `requested`.
+- It succeeds only when the CLI says so for this turn and the turn itself does not fail. Else `TurnFinished` is `failed` and `CompactionUpdate` carries the CLI's sentence, if it gave one.
+- If Codex leaves it unclear which turn runs the compaction, the chat ends with `protocol_error`.
+- In a fresh chat Claude fails it ("Not enough messages to compact.") and the chat stays usable. Codex completes it.
+- `interrupt()` ends it as `interrupted`.
+- After a failed or interrupted compaction the chat stays usable. Codex keeps your messages, so do not send them again.
+- Claude needs its own `/compact` command. If your settings, a skill or a plugin take that name, it is rejected with `unsupported_operation`, as in a chat with app tools.
+- If Claude starts a compaction and the turn ends without its result, later `compact()` calls in that chat fail with `unsupported_operation`. Close it and resume the session.
+- After `/clear`, the new session has to list `/compact` again. Claude names a command's origin only when the chat starts, so a project command named `compact` that you add later is not refused: its turn ends `failed`.
+- Check `feature_status(operation="interactive", selected=("compact",))`.
+
+### Context window
+
+`SessionRequest(context_window=200_000)` makes the CLI work as if the window had that many tokens. When it compacts by itself follows from that size and is up to the CLI.
+
+- It applies to every start and resume of the chat. `None`, the default, leaves it to the CLI.
+- Claude takes at least 100,000 and receives `--autocompact`. A Claude CLI that does not list the flag is refused.
+- If `CLAUDE_CODE_AUTO_COMPACT_WINDOW` reaches Claude, for example through `env_passthrough`, it wins over `context_window`.
+- Codex receives `model_context_window`.
+- Check `feature_status(operation="interactive", selected=("context_window",))`.
+- The CLI may raise or cap the value. `ContextUpdate.window_tokens` shows what it uses.
+- A value refused by the library ends the chat on its event stream with `invalid_request` or `unsupported_setting`, before the CLI starts a session.
+- If Codex refuses it when the chat opens, the code is `unsupported_setting` when its error names the setting, else `provider_error`. Claude's refusals at start are `provider_error`.
 
 ### Command receipts
 

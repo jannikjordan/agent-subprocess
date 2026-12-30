@@ -11,6 +11,7 @@ How the core and SDKs are checked.
 - Each SDK runs every conformance case through the real core with a small
   runner: `unittest` for Python. The planned runners are `node:test` and
   xUnit.
+- The delegation tests check the installed core's `hello` through the public SDK. The fake CLI records the core as its parent.
 - CI runs the core and the Python SDK on macOS 26 (Apple Silicon), Windows
   and Linux with Python 3.11 and 3.15.
 - Build and publish jobs use 3.11. A later SDK adds its own runtime versions.

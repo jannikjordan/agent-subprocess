@@ -11,7 +11,11 @@ impl<'a> Connection<'a> {
         close_by: &std::sync::OnceLock<Instant>,
         diagnostic: Option<&process::CloseDiagnostic>,
     ) -> Result<Next> {
-        let next = self.serve(controls, store, close_by, diagnostic).await;
+        // Startup calls can have read the replay of a resumed thread.
+        let next = match self.report_context().await {
+            Ok(()) => self.serve(controls, store, close_by, diagnostic).await,
+            Err(error) => Err(error),
+        };
         // The one way an error leaves the session loop.
         if next.is_err() {
             self.abandon().await;
@@ -104,7 +108,7 @@ impl<'a> Connection<'a> {
                     return Err(control_timeout().into());
                 }
                 control = controls.recv() => match control {
-                    Some(Control::Send { .. } | Control::SetMode { .. } | Control::SetTitle(_))
+                    Some(Control::Send { .. } | Control::Compact { .. } | Control::SetMode { .. } | Control::SetTitle(_))
                         if self.drifted() => {}
                     Some(Control::SetMode { mode, deadline }) if turn.is_none() => {
                         // The new process reports no end of an earlier run.
@@ -115,68 +119,14 @@ impl<'a> Connection<'a> {
                         return Ok(Next::Reopen { mode, deadline, thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
-                        let home = self.home.clone();
-                        let deadline = Instant::now() + CONTROL_TIMEOUT;
-                        let checked = Self::verify_store(&home, store, hook_label!("store-send"), deadline);
-                        tokio::pin!(checked);
-                        let mut title = None;
-                        let send = loop {
-                            process::check_deadline(deadline)?;
-                            let place_by = self.events.ledger(|ledger| ledger.deadline());
-                            tokio::select! {
-                                biased;
-                                Ok(()) = approval_changes.changed() => {}
-                                // A request that waits for its record is decided now.
-                                () = at(place_by) => {
-                                    self.events.send(ProviderEvent::AgentsChanged).await?;
-                                }
-                                control = controls.recv() => match control {
-                                    Some(Control::Close) | None => {
-                                        self.refuse_asked();
-                                        closing = true;
-                                        break false;
-                                    }
-                                    Some(Control::Interrupt(turn)) if turn == id => {
-                                        self.events.send(ProviderEvent::Interrupted(id)).await?;
-                                        break false;
-                                    }
-                                    Some(Control::SetTitle(name)) => title = Some(name),
-                                    // A sub-agent can still ask and be stopped.
-                                    Some(Control::Approval(dispatch)) => self.reply(dispatch)?,
-                                    Some(Control::Interrupt(_)) => {}
-                                    _ => return Err(unexpected_control().into()),
-                                },
-                                incoming = self.receive("before turn/start") => {
-                                    self.handle(incoming?, None).await?;
-                                    if self.drifted() { break false; }
-                                },
-                                result = &mut checked => {
-                                    result?;
-                                    break true;
-                                }
-                            }
-                            self.sweep(None).await?;
-                        };
-                        if send {
-                            let params = json!({
-                                "threadId": self.thread,
-                                "input": [{"type":"text", "text":text}],
-                            });
-                            let usage = self.events.collect_usage.then(|| {
-                                let baseline = self.resume_usage.take()
-                                    .map_or(self.empty_baseline, |resume| resume.totals.final_totals());
-                                ThreadUsage::new(baseline)
-                            });
-                            let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
-                            self.interactive_usage.start();
-                            turn = Some(Turn {
-                                id, start: Some(start), start_by: Some(control_deadline(hook_label!("codex-turn-start"))),
-                                revoked: Some(revoked),
-                                usage,
-                                ..Turn::default()
-                            });
-                        }
-                        if let Some(title) = title.filter(|_| !closing && !self.drifted()) { self.rename(title)?; }
+                        let (started, closed) = self.start_turn(id, Some(text), controls, store, &mut approval_changes).await?;
+                        turn = started;
+                        closing |= closed;
+                    }
+                    Some(Control::Compact { turn: id }) if turn.is_none() => {
+                        let (started, closed) = self.start_turn(id, None, controls, store, &mut approval_changes).await?;
+                        turn = started;
+                        closing |= closed;
                     }
                     Some(Control::Interrupt(id)) if turn.as_ref().is_some_and(|turn| turn.id == id) => {
                         turn.as_mut().unwrap().interrupt = true;
@@ -225,6 +175,13 @@ impl<'a> Connection<'a> {
                         .failure
                         .take()
                         .filter(|_| active.outcome == Some("failed"));
+                    let refusal = active.requested.as_mut().and_then(|requested| requested.refusal.take());
+                    if let Some(refusal) = refusal {
+                        self.events.send(ProviderEvent::TurnFailure(active.id, refusal)).await?;
+                    }
+                    if let Some(native) = &active.native {
+                        self.known.remember(native);
+                    }
                     let done = turn.take();
                     if self.configured {
                         ended = done;
@@ -240,7 +197,7 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn reply(&mut self, dispatch: approval::Dispatch) -> Result<()> {
+    pub(super) fn reply(&mut self, dispatch: approval::Dispatch) -> Result<()> {
         let pending = self.pending.get(&dispatch.reply.key.request).cloned();
         self.writer
             .approval(Arc::clone(self.events), dispatch, pending)

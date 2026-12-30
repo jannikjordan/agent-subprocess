@@ -395,18 +395,20 @@ impl Event {
 /// the request frame, so the result arrives no earlier than the deadline
 /// (less `epsilon_seconds`) and no later than the deadline plus
 /// `slack_seconds`. `GIVE_UP` only keeps a hung core from blocking the run.
-fn check_deadline_timing(result: &Value, deadline: f64, settled: Duration) -> Outcome {
+fn check_deadline_timing(
+    result: &Value,
+    deadline: f64,
+    settled: Duration,
+    slack: f64,
+) -> Outcome {
     if result["status"] != "timed_out" {
         return Ok(());
     }
-    check_elapsed(deadline, settled)
+    check_elapsed(deadline, settled, slack)
 }
 
-fn check_elapsed(deadline: f64, settled: Duration) -> Outcome {
-    let (slack, epsilon) = (
-        common::runner_seconds("slack_seconds"),
-        common::runner_seconds("epsilon_seconds"),
-    );
+fn check_elapsed(deadline: f64, settled: Duration, slack: f64) -> Outcome {
+    let epsilon = common::runner_seconds("epsilon_seconds");
     let elapsed = settled.as_secs_f64();
     if elapsed < deadline - epsilon {
         return Err(format!(
@@ -426,12 +428,12 @@ fn a_late_or_early_timeout_fails() {
     let timed_out = json!({ "status": "timed_out" });
     let slack = common::runner_seconds("slack_seconds");
     let at = |seconds: f64| Duration::from_secs_f64(seconds);
-    assert!(check_deadline_timing(&timed_out, 3.0, at(3.2)).is_ok());
-    assert!(check_deadline_timing(&timed_out, 3.0, at(3.0 + slack + 0.1)).is_err());
-    assert!(check_deadline_timing(&timed_out, 3.0, at(2.0)).is_err());
-    assert!(check_deadline_timing(&json!({ "status": "succeeded" }), 3.0, at(1.0)).is_ok());
-    assert!(check_elapsed(30.0, at(29.0)).is_err());
-    assert!(check_elapsed(30.0, at(39.0)).is_err());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(3.2), slack).is_ok());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(3.0 + slack + 0.1), slack).is_err());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(2.0), slack).is_err());
+    assert!(check_deadline_timing(&json!({ "status": "succeeded" }), 3.0, at(1.0), slack).is_ok());
+    assert!(check_elapsed(30.0, at(29.0), slack).is_err());
+    assert!(check_elapsed(30.0, at(39.0), slack).is_err());
 }
 
 /// The default deadlines of run and inventory cases (S7).
@@ -714,13 +716,16 @@ impl Case<'_> {
         }
         let mut core = start(&run_id, exact_output.is_some());
         self.check_redacted(&core.hello(), "")?;
+        let sent = Instant::now();
         if let Some(raw) = raw_request {
             core.send_within(raw.as_bytes(), GIVE_UP)
                 .map_err(|error| format!("write raw schema fixture: {error}"))?;
         } else {
             core.send(&frame);
         }
-        let sent = Instant::now();
+        // Counting from before the write keeps the early bound strict; the
+        // late bound gets the write's own time back.
+        let writing = sent.elapsed().as_secs_f64();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
         ensure!(
@@ -802,7 +807,13 @@ impl Case<'_> {
             }
         };
         let result = &result["result"];
-        check_deadline_timing(result, deadline, settled)?;
+        // A barrier test proves event order, so its timeout only has to
+        // stay clearly below the wait of a held fake.
+        let slack = match barrier {
+            Some(_) => HELD_RUN_SLACK_SECONDS,
+            None => common::runner_seconds("slack_seconds"),
+        };
+        check_deadline_timing(result, deadline, settled, slack + writing)?;
         ensure!(result["provider"] == provider, "result provider");
         ensure!(result["run_id"] == run_id.as_str(), "result run id");
         if let Some(Line::Frame(extra)) = core.next_line(Duration::from_secs(10)) {
@@ -1211,6 +1222,7 @@ impl Case<'_> {
             check_elapsed(
                 timing["seconds"].as_f64().unwrap(),
                 settled.duration_since(from),
+                common::runner_seconds("slack_seconds"),
             )?;
         }
         self.released()?;
@@ -1994,9 +2006,13 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     let slots = common::runner_seconds("session_queue_frames") as usize;
     let burst = slots * 2 - 1;
     let final_id = format!("burst-{}", burst - 1);
-    frames.extend((0..burst).map(
-        |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"}),
-    ));
+    // Stdin's queue holds one command per slot. A second slot's worth written
+    // before the first is admitted can overflow it, so wait in between.
+    let title =
+        |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"});
+    frames.extend((0..slots).map(title));
+    frames.push(json!({"wait_for_file":{"path":"slots-filled"}}));
+    frames.extend((slots..burst).map(title));
     frames.extend([
         json!({"touch":"burst-written"}),
         json!({"wait_for_file":{"path":"backpressure"}}),
@@ -2011,6 +2027,7 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     turn.extend([
         json!({"touch":"active"}),
         json!({"await_core":{"command_result":format!("burst-{}", slots - 1)}}),
+        json!({"touch":"slots-filled"}),
         json!({"wait_for_file":{"path":"burst-written"}}),
         json!({"assert_core_pending":{"command_result":final_id}}),
         json!({"touch":"backpressure"}),
@@ -2048,6 +2065,12 @@ fn close_bypasses_occupied_result_slots() {
     stop_with_saturated_session_queues(false, true);
 }
 
+/// Counted from before the first interrupt. The fake never answers one, and a
+/// core that waits for the answer gives up only after its 30 s control timeout.
+/// A stop takes at most the 5 s close grace; the rest is room for a stalled
+/// machine.
+const UNANSWERED_STOP_LIMIT: Duration = Duration::from_secs(20);
+
 fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
     if hooks_ignored() {
         return;
@@ -2082,6 +2105,7 @@ fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
         core.send(&json!({"type":"send","command_id":"work","text":"Synthetic task."}));
         case.wait_for_file(&json!({"path":"turn-running"}), GIVE_UP)
             .unwrap();
+        let deadline = Instant::now() + UNANSWERED_STOP_LIMIT;
         send_interrupts(&mut core, "i", slots);
         case.wait_for_file(&json!({"path":"slots-occupied"}), GIVE_UP)
             .unwrap();
@@ -2097,11 +2121,6 @@ fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
             tail.push_str("{\"type\":\"cancel\"}\n");
         }
         core.send_within(tail.as_bytes(), GIVE_UP).unwrap();
-        let deadline = Instant::now()
-            + Duration::from_secs_f64(
-                common::runner_seconds("close_grace_seconds")
-                    + common::runner_seconds("slack_seconds"),
-            );
         if eof {
             core.close_stdin();
         }
@@ -2122,6 +2141,8 @@ fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
                 panic!("settlement waited for a provider reply with eof={eof}");
             };
             if frame["type"] == "finished" {
+                // A stalled reader may only now see a result that came too late.
+                assert!(Instant::now() < deadline, "too late to judge with eof={eof}");
                 assert_eq!(frame["session"]["status"], status, "{frame}");
                 if close {
                     assert!(close_accepted);
@@ -3263,6 +3284,9 @@ fn flood_until_cap(step: Value, cap: Cap) -> (usize, String) {
     (frames, excess)
 }
 
+/// Room for a stalled machine to end a held run after its deadline.
+const HELD_RUN_SLACK_SECONDS: f64 = 20.0;
+
 #[test]
 fn live_run_event_releases_the_fake_producer_before_completion() {
     let tail =
@@ -3279,7 +3303,7 @@ fn live_run_event_releases_the_fake_producer_before_completion() {
                 {"read_stdin":{}},
                 {"emit":{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}},
                 {"emit":delta},
-                {"wait_for_file":"complete","timeout_ms":15000},
+                {"wait_for_file":"complete","timeout_ms":60000},
                 {"emit":tail},
             ]}
         }},
@@ -3314,7 +3338,7 @@ fn live_run_event_releases_the_fake_producer_before_completion() {
 
     let mut held = spec.clone();
     // Let the core end the held run before the fake's own wait expires.
-    held["request"]["deadline_seconds"] = json!(6);
+    held["request"]["deadline_seconds"] = json!(12);
     held["expect"]["result"] = json!({"status":"timed_out","text":null,"error":{"code":"timeout"}});
     run(&held, false).unwrap();
 

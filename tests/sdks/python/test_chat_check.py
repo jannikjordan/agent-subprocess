@@ -58,11 +58,12 @@ class ChatFixture(unittest.TestCase):
                         patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)})):
             self.enterContext(patched)
 
-    def script(self, *steps):
-        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
+    def script(self, *steps, hello=_HELLO):
+        # A file of its own: Windows keeps the last one while its core exits.
+        self.core = Path(tempfile.mkdtemp(dir=self.root)) / self.core.name
+        os.environ[_locate.CORE_PATH_VARIABLE] = str(self.core)
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": hello}, *steps]},
                         _OBSERVED)
-        for name in (_OBSERVED, "asked"):
-            self.core.with_name(name).unlink(missing_ok=True)
         self.transports.clear()
 
     def request(self, **settings) -> SessionRequest:
@@ -163,7 +164,7 @@ class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
             with self.subTest(times=times):
                 self.script(_LINE, {"touch": "asked"}, _EOF, answer())
                 opening = asyncio.create_task(self.opening())
-                self.assertTrue(await wait_until((self.root / "asked").exists, _BOUND))
+                self.assertTrue(await wait_until(self.core.with_name("asked").exists, _BOUND))
                 for _ in range(times):
                     opening.cancel()
                     await asyncio.sleep(0)
@@ -212,7 +213,7 @@ class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
 class ChatLoopShutdownTest(ChatFixture):
     async def asked(self) -> asyncio.Task:
         opening = asyncio.create_task(self.opening())
-        await wait_until((self.root / "asked").exists, _BOUND)
+        await wait_until(self.core.with_name("asked").exists, _BOUND)
         return opening
 
     def test_a_loop_that_closes_while_checking_ends_the_core(self):

@@ -27,6 +27,7 @@ _IDENTIFIER = _matches(re.compile(tables.IDENTIFIER_PATTERN))
 # Sent with every session the core lists it for; the app sets nothing.
 AGENT_APPROVALS_FEATURE = "agent_approvals"
 PROVIDER_TURNS_FEATURE = "provider_turns"
+CHAT_CONTEXT_FEATURE = "chat_context"
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ def encode_open_session(
         "resume_session_id": request.resume_session_id,
         "title": request.title,
         "approval_policy": request.approval_policy,
+        "context_window": request.context_window,
     }.items():
         if value is not None:
             frame[key] = value

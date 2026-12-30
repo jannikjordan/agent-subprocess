@@ -3,7 +3,7 @@
 use super::{Ask, Status, chat};
 use crate::base::failure::Failure;
 use crate::install::compat::release_triplet;
-use crate::providers::Provider;
+use crate::providers::{Provider, compaction, context};
 use crate::providers::claude_session::app_tools::{MULTI_SERVER, Needs, Route, SYSTEM_PROMPT, minimum};
 use crate::rules::run_rules::table;
 use crate::run::run_usage::TURN_USAGE;
@@ -25,10 +25,13 @@ pub(super) fn part_refusal(name: &str) -> Option<Status> {
     })
 }
 
-/// What a query of the profile can ask beside it. A chat reports turn usage too.
+/// What a chat of the profile reports on top; they ride on the profile.
+const CHAT_PARTS: [&str; 4] = [TURN_USAGE, context::USAGE, context::WINDOW, compaction::COMMAND];
+
+/// What a query of the profile can ask beside it.
 fn parts(ask: &Ask) -> impl Iterator<Item = &'static str> {
-    let usage = ask.query.chat.then_some(TURN_USAGE);
-    PARTS.iter().map(|&(part, _)| part).chain(usage)
+    let chat = ask.query.chat.then_some(CHAT_PARTS);
+    PARTS.iter().map(|&(part, _)| part).chain(chat.into_iter().flatten())
 }
 
 pub(super) fn statuses(ask: &Ask) -> Vec<Status> {
@@ -45,8 +48,7 @@ type Found = (Option<String>, Option<String>, bool);
 
 /// The part the inventory reports for `name`, and whether it reports one.
 fn reported(ask: &Ask, name: &'static str) -> Found {
-    // Turn usage has no part of its own: it rides on the profile.
-    let source = if name == TURN_USAGE { PROFILE } else { name };
+    let source = if CHAT_PARTS.contains(&name) { PROFILE } else { name };
     let part = ask.candidate().and_then(|facts| {
         facts.app.iter().find_map(|(part, found)| (*part == source).then_some(found))
     });
@@ -59,13 +61,24 @@ fn reported(ask: &Ask, name: &'static str) -> Found {
         let unverified = table::STATUS_TURN_USAGE_UNVERIFIED.to_owned();
         return (Some(unverified), None, part.is_some());
     }
+    if name == context::WINDOW && problem.is_none() {
+        // The app launch takes the flag from the same CLI as a chat does.
+        let key = format!("user_cli/ephemeral/{}", context::WINDOW);
+        let known = ask.route(&key);
+        return (known.cloned().flatten(), minimum, part.is_some() && known.is_some());
+    }
     (problem, minimum, part.is_some())
 }
 
 /// The worker bits a part needs.
 fn bits(ask: &Ask, name: &'static str) -> Vec<&'static str> {
     let base = if ask.query.chat { CHAT_PROFILE } else { PROFILE };
-    let bit = if name == PROFILE { base } else { name };
+    let bit = match name {
+        PROFILE => base,
+        context::USAGE => context::FEATURE,
+        context::WINDOW | compaction::COMMAND => compaction::FEATURE,
+        _ => name,
+    };
     let session = ["interactive", "interactive_ephemeral", base];
     let mut bits = if ask.query.chat { session.to_vec() } else { vec![base] };
     bits.push(bit);
@@ -132,6 +145,12 @@ fn floor(ask: &Ask, name: &str) -> Result<[u32; 3], Failure> {
 
 fn status(ask: &Ask, name: &'static str) -> Status {
     let (problem, reason, minimum) = problem(ask, name);
+    if problem.is_none() && name == compaction::COMMAND {
+        return Status {
+            live_verified: Some(false),
+            ..Status::closed(name, "unsupported_operation", compaction::APP_ONLY)
+        };
+    }
     let qualified = minimum.is_some();
     let open = problem.is_none();
     let native: &[&str] = if qualified && !ask.query.chat { table::APP_TOOLS_NATIVE } else { &[] };

@@ -12,9 +12,9 @@ See the [example session](sessions.md#example-session) for real event frames in 
   never in diagnostics.
 - `turn_id` is required on `turn_started`, `turn_finished` and the kinds that only occur
   in a turn (`answer_delta`, `answer_snapshot`, `tool_call`, `approval_request`,
-  `approval_resolved`, `approval_review_started`, `approval_review_completed`, `agent_update`),
-  null on
-  `session` and `command_result`; `plan`, `usage`, `title` and `notice` carry their turn
+  `approval_resolved`, `approval_review_started`, `approval_review_completed`, `agent_update`,
+  `compaction`), null on
+  `session`, `context` and `command_result`; `plan`, `usage`, `title` and `notice` carry their turn
   or null.
 
 ## Event size limits
@@ -50,12 +50,33 @@ See the [example session](sessions.md#example-session) for real event frames in 
 | `usage` | no | token counts |
 | `title` | no | title and `title_source` |
 | `notice` | no | `reason`, with `count` for accounting, `method` for unsupported requests, or `message` for `guardian_warning` |
+| `context` | no | `used_tokens`, `window_tokens`, each a whole number or null |
+| `compaction` | no | `status`, `trigger`, `message` |
 | `command_result` | no | `command_id`, `outcome`, `error` |
 | `turn_finished` | no | `outcome`, `error`, `next_mode` |
 | `agent_update` | no | see [sub-agents](#sub-agents) |
 
 The droppable set is the schema annotation `x-droppable`; each SDK
 generates its table from it with `scripts/checks/gen_protocol_tables.py`.
+
+## Context and compaction
+
+- A core with these events lists `chat_context` in `hello.features`. An SDK
+  then sends `context_events: true` in `open_session`. Without it no frame
+  differs.
+- `context.used_tokens` is the fill: Codex `tokenUsage.last.totalTokens`, Claude
+  `totalTokens` of `get_context_usage`.
+- Each `compaction` with `status: started` has one end before the turn's
+  `turn_finished`. The core writes a missing end: `interrupted` if the turn was
+  interrupted or a plan accepted, else `failed`.
+- A `compaction` is never discarded. While an SDK closes or drains, its
+  compaction frames wait in a lane of their own, as large as the core's places
+  (`compaction_places` in `x-limits`). Over that it reports `consumer_stalled`.
+- A `context` reading is optional, and a newer one replaces one the core has not
+  written yet. Waiting for event credit, it starts no credit deadline. A draining
+  SDK with a full queue drops it.
+- Required frames of a drain take the place of a waiting reading. A new identity
+  after a reset removes it.
 
 ## Sub-agents
 
@@ -76,6 +97,10 @@ A chat decides with `sub_agents` in `open_session` what happens with sub-agents.
   Codex `agents.max_concurrent_threads_per_session`.
 - Over a limit, the whole session tree is stopped. Each interrupted turn fails
   with `agent_limit`; with no turn open a `notice` with that reason is sent.
+- A limit broken when a turn of the CLI's own joins the tree of an earlier turn
+  is reported during an interrupt or close too.
+- After more than 1,024 executions of one chat moved to a later turn, a late
+  event of an ended one can name its first turn.
 - A session keeps places for the ends of 32 executions and 8 trees.
 - `agents_finished` (`turn_id`, `complete`) follows the `turn_finished` of a
   turn that had agents, once every execution of it has ended.

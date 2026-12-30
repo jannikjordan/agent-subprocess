@@ -9,6 +9,7 @@ use crate::providers::{
     codex_run_launch, config_path,
 };
 use crate::rules::evidence::{self, RunOptIn, RunRoute};
+use crate::providers::context;
 use crate::run::image_input;
 use crate::system::platform::{self, Platform};
 use crate::system::process::{Stop, check_deadline};
@@ -323,6 +324,14 @@ async fn add_interactive_facts(info: &mut ProviderInfo, candidate: &mut Installa
                 format!("user_cli/{retention}"),
                 json!(candidate.missing(&[&launch]).await?),
             );
+            if provider == Provider::Claude {
+                let mut windowed = launch;
+                claude_session::add_window(&mut windowed, Some(0));
+                route_checks.insert(
+                    format!("user_cli/{retention}/{}", context::WINDOW),
+                    json!(candidate.missing(&[&windowed]).await?),
+                );
+            }
         }
         Ok(json!({"version": version, "ephemeral_error": ephemeral_error, "route_checks": route_checks}))
     }

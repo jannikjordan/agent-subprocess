@@ -21,6 +21,8 @@ impl Adapter for Claude {
             configured: self.policy.clone(),
             child_requests: request.child_requests,
             provider_turns: request.provider_turns,
+            context_events: request.context_events,
+            context_window: request.context_window,
             sub_agents: request.sub_agents,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
@@ -87,6 +89,7 @@ impl Claude {
                 .filter(|_| settings.generation == 1),
             settings.ephemeral,
         );
+        add_window(&mut launch, settings.context_window);
         if settings.configured.is_some() {
             launch = configured_overlay(launch);
         }

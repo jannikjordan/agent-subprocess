@@ -10,7 +10,9 @@
 //! `send` writes a frame, and the shared steps sleep, write raw output or exit.
 //! After the script the session waits, within `eof_timeout_ms`, for stdin to
 //! close, like the real CLIs at EOF. Input the script never consumed fails the
-//! run unless the scenario allows it, also before a scripted `exit`. Only a
+//! run unless the scenario allows it, also before a scripted `exit`. A
+//! `get_context_usage` request that no step expects stays unanswered: it asks
+//! for a reading only, and a CLI may give none. Only a
 //! script that ran to its end writes the `completed` record, so a runner can
 //! tell a finished conversation from a fake that was killed or failed; each
 //! step writes a `step` record first, which shows where a fake stopped.
@@ -252,6 +254,11 @@ fn read_line(input: &mut impl BufRead) -> (Inbound, Value) {
     (inbound, record)
 }
 
+/// A request that a script may leave out, as if the CLI never answered it.
+fn optional(frame: &Value) -> bool {
+    frame["type"] == "control_request" && frame["request"]["subtype"] == "get_context_usage"
+}
+
 impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
@@ -338,6 +345,10 @@ impl Session<'_> {
                 self.buffered.fetch_sub(size, Ordering::SeqCst);
                 break frame;
             }
+            if optional(&frame) {
+                self.buffered.fetch_sub(size, Ordering::SeqCst);
+                continue;
+            }
             if defer.iter().any(|kept| matches(kept, &frame)) {
                 deferred.push((frame, size));
                 continue;
@@ -409,6 +420,9 @@ impl Session<'_> {
 
     /// Queue a frame the script did not ask for, or fail when none is allowed.
     fn unexpected(&mut self, (frame, size): (Value, u64)) -> Result<(), String> {
+        if optional(&frame) {
+            return Ok(());
+        }
         if !self.allow_unexpected {
             return Err(format!("unexpected frame {frame}"));
         }

@@ -68,6 +68,10 @@ pub(crate) struct OpenSession {
     pub(crate) child_requests: authority::ChildRequests,
     /// The SDK accepts turns the CLI starts by itself.
     pub(crate) provider_turns: bool,
+    /// The SDK accepts context and compaction events.
+    pub(crate) context_events: bool,
+    /// The context window, in tokens, the app asked the CLI to work with.
+    pub(crate) context_window: Option<u64>,
     pub(crate) sub_agents: SubAgents,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
@@ -99,6 +103,7 @@ fn readable(frame: &Map<String, Value>) -> Result<()> {
             ],
             Value::is_number,
         )
+        && typed(&["context_window"], Value::is_number)
         && typed(&["env_passthrough"], |value| {
             value
                 .as_array()
@@ -183,17 +188,22 @@ impl OpenSession {
                 Some(_) => return Err(invalid()),
             },
             approval_policy,
-            policy_decision: match frame.get(approval::POLICY_DECISION) {
-                None => false,
-                Some(value) => value.as_bool().ok_or_else(invalid)?,
-            },
+            policy_decision: switch(&frame, approval::POLICY_DECISION)?,
             app_tools: app_tools.map(Arc::new),
             sub_agents: sub_agents(provider, &frame)?,
-            provider_turns: match frame.get("provider_turns") {
-                None => false,
-                Some(value) => value.as_bool().ok_or_else(invalid)?,
-            },
+            provider_turns: switch(&frame, "provider_turns")?,
+            context_events: switch(&frame, "context_events")?,
+            // A run has no such setting; the chat check has judged the value.
+            context_window: frame.get("context_window").filter(|_| !one_turn).and_then(Value::as_u64),
         })
+    }
+}
+
+/// An opt-in of the SDK; absent is off.
+fn switch(frame: &Map<String, Value>, name: &str) -> Result<bool> {
+    match frame.get(name) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(invalid),
     }
 }
 

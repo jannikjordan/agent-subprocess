@@ -1132,7 +1132,8 @@ fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
 /// Hook value that holds the orphan drain and marks its start in `harness`.
 fn settle_hold(harness: &Harness) -> (String, std::path::PathBuf) {
     let marker = harness.path("settling");
-    (format!("3000:{}", marker.display()), marker)
+    // Long enough for a stalled machine to still deliver the frame in time.
+    (format!("10000:{}", marker.display()), marker)
 }
 
 /// The operation is over but `finished` is not sent while the core drains

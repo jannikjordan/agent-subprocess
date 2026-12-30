@@ -107,9 +107,13 @@ pub(super) struct Trees {
     /// Turns up to this one may have been reported and forgotten.
     floor: u64,
     hidden: BTreeSet<Key>,
-    reassigned: BTreeMap<Key, u64>,
+    /// Executions given to another turn: when, counted, and to which.
+    reassigned: BTreeMap<Key, (u64, u64)>,
+    reassignments: u64,
     /// The limit a joined tree breaks, until the driver takes it.
     broken: Option<String>,
+    /// A notice said a broken limit, and the stop it belongs to still runs.
+    pub(super) limit_said: bool,
 }
 
 impl Trees {
@@ -123,7 +127,9 @@ impl Trees {
             floor: 0,
             hidden: BTreeSet::new(),
             reassigned: BTreeMap::new(),
+            reassignments: 0,
             broken: None,
+            limit_said: false,
         }
     }
 
@@ -162,14 +168,26 @@ impl Trees {
     /// An execution that was given to another turn than its own: the app saw
     /// that turn on its start, so everything later of it has it too.
     pub(super) fn reassign(&mut self, data: &Value, turn: u64) {
-        if self.reassigned.len() == HIDDEN {
-            self.reassigned.pop_first();
+        let key = key(data);
+        if self.reassigned.len() >= HIDDEN && !self.reassigned.contains_key(&key) {
+            self.forget_reassigned();
         }
-        self.reassigned.insert(key(data), turn);
+        self.reassignments += 1;
+        self.reassigned.insert(key, (self.reassignments, turn));
+    }
+
+    /// Make room: drop the oldest entry of an execution that no longer runs.
+    fn forget_reassigned(&mut self) {
+        let ended = |key: &Key| !self.trees.values().any(|tree| tree.running.contains_key(key));
+        let entries = self.reassigned.iter().filter(|(key, _)| ended(key));
+        let oldest = entries.min_by_key(|(_, (when, _))| *when).map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            self.reassigned.remove(&oldest);
+        }
     }
 
     pub(super) fn reassigned_turn(&self, data: &Value) -> Option<u64> {
-        self.reassigned.get(&key(data)).copied()
+        self.reassigned.get(&key(data)).map(|(_, turn)| *turn)
     }
 
     /// The turn of a running or reassigned execution.

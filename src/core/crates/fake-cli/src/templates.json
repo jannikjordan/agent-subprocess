@@ -37,7 +37,7 @@
     "mcp_servers": [],
     "model": "claude-haiku-5-5",
     "permissionMode": {"$var": "permission_mode"},
-    "slash_commands": [],
+    "slash_commands": ["compact", "rename"],
     "apiKeySource": "none",
     "claude_code_version": "2.1.340",
     "uuid": "00000000-0000-4000-8000-000000000001"

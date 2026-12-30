@@ -3,6 +3,8 @@ use super::{
     hooks_ignored, json, observations, write_scenario,
 };
 
+#[path = "claude_session/compaction.rs"]
+mod compaction;
 #[path = "claude_session/i2b.rs"]
 mod i2b;
 #[path = "claude_session/policies.rs"]

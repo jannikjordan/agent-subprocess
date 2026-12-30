@@ -583,7 +583,7 @@ internal static class Frames
 
     public static readonly Table StatusRow = new Table(new Dictionary<string, Field>
     {
-        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
+        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "context_usage", "compact", "context_window", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
         ["available"] = new(new("is_bool")),
         ["code"] = new(new("is_optional_str")),
         ["message"] = new(new("is_optional_str")),
@@ -618,7 +618,7 @@ internal static class Frames
         }, Closed: true), Unique: true),
         ["features"] = new(new("is_list"), Inner: new Items(new Table(new Dictionary<string, Field>
         {
-            ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image"), Unique: true),
+            ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "context_usage", "compact", "context_window", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image"), Unique: true),
             ["available"] = new(new("is_bool"), Unique: true),
             ["code"] = new(new("is_optional_str"), Unique: true),
             ["message"] = new(new("is_optional_str"), Unique: true),
@@ -660,7 +660,7 @@ internal static class Frames
         ["session_ref"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         ["provider"] = new(new("one_of", "codex", "claude")),
         ["sequence"] = new(new("whole", 1m, null)),
-        ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished", "agent_update", "agents_finished")),
+        ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished", "agent_update", "agents_finished", "context", "compaction")),
         ["turn_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}"))),
         ["data"] = new(new("is_object")),
     }, Head:
@@ -669,8 +669,8 @@ internal static class Frames
         ["type"] = new(new("one_of", "session_event")),
     }, Rules:
     [
-        new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update", "agents_finished")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
-        new Rule("if", new Rule("member", "kind", new Rule("in", "session", "command_result")), new Rule("member", "turn_id", new Rule("is", "null")), new Rule("all")),
+        new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update", "agents_finished", "compaction")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
+        new Rule("if", new Rule("member", "kind", new Rule("in", "session", "command_result", "context")), new Rule("member", "turn_id", new Rule("is", "null")), new Rule("all")),
     ]);
 
     public static readonly Variants SessionData = new(
@@ -970,6 +970,17 @@ internal static class Frames
         {
             ["complete"] = new(new("is_bool")),
         }),
+        ["context"] = new Table(new Dictionary<string, Field>
+        {
+            ["used_tokens"] = new(new("optional", new Check("whole", 0m, 9223372036854775807m))),
+            ["window_tokens"] = new(new("optional", new Check("whole", 0m, 9223372036854775807m))),
+        }),
+        ["compaction"] = new Table(new Dictionary<string, Field>
+        {
+            ["status"] = new(new("one_of", "started", "completed", "failed", "interrupted")),
+            ["trigger"] = new(new("optional", new Check("one_of", "requested", "automatic"))),
+            ["message"] = new(new("is_optional_str")),
+        }),
     });
 
     public static readonly Table CommandsDone = new Table(new Dictionary<string, Field>
@@ -1069,6 +1080,14 @@ internal static class Frames
         new Dictionary<string, Field>
         {
             ["type"] = new(new("one_of", "set_title")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
+        }),
+        ["compact"] = new Table(new Dictionary<string, Field>
+        {
+        }, Closed: true, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "compact")),
             ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
         ["close"] = new Table(new Dictionary<string, Field>

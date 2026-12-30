@@ -79,6 +79,14 @@
       }
     },
     {
+      "title": "compact",
+      "description": "Compacts the session's context between turns, as its own turn with the command's ID. Takes no argument: any other member is rejected. Rejected with turn_active while a turn runs, and with unsupported_operation where the CLI offers no compaction. Requires chat_compact in hello.features.",
+      "type": "object",
+      "required": ["type", "command_id"],
+      "additionalProperties": false,
+      "properties": {"type": {"const": "compact"}, "command_id": {"$ref": "common.schema.json#/$defs/wire_id"}}
+    },
+    {
       "title": "close",
       "description": "Closes the session: the core drains and writes finished last.",
       "type": "object",

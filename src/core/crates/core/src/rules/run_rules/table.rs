@@ -8,6 +8,8 @@ pub(crate) const EVENT_WINDOW_BYTES: usize = 34603008;
 pub(crate) const RECEIPT_BYTES: usize = 2048;
 pub(crate) const RECEIPT_FRAMES: usize = 16385;
 pub(crate) const TITLE_PERMITS: usize = 256;
+pub(crate) const COMPACTION_MESSAGE_BYTES: usize = 4096;
+pub(crate) const COMPACTION_PLACES: usize = 32;
 pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = "Image processing could not be fully cleaned up.";
 pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
@@ -53,6 +55,9 @@ pub(crate) const CHAT_WORKSPACE_TRUST: &str = "Workspace trust settings must be 
 pub(crate) const CHAT_MODE_IDENTIFIER: &str = "The approval mode must be an identifier.";
 pub(crate) const CHAT_NATIVE_ID: &str = "The native session ID must be a lowercase canonical UUID.";
 pub(crate) const CHAT_TITLE: &str = "The session title must be nonempty text.";
+pub(crate) const CHAT_CONTEXT_WINDOW: &str = "The context window must be a positive whole number of tokens.";
+pub(crate) const CHAT_CONTEXT_WINDOW_SMALL: &str = "Claude needs a context window of at least 100,000 tokens.";
+pub(crate) const CHAT_CONTEXT_WINDOW_REFUSED: &str = "Codex refused the context window. Choose another value or leave context_window unset.";
 pub(crate) const CHAT_RETENTION: &str = "Select persistent or ephemeral session retention.";
 pub(crate) const CHAT_RESUME_RETENTION: &str = "Resume and titles require a persistent interactive session.";
 pub(crate) const CHAT_CONSENT: &str = "Set workspace_trusted=True to acknowledge the workspace for a user_cli session.";
@@ -147,7 +152,7 @@ pub(crate) const MAX_IMAGE_BASE64_BYTES: usize = 1572864;
 pub(crate) const AUTH_PLANS: &[&str] = &["free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown"];
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
 pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = &["workspace", "claude-in-chrome", "computer-use", "widgets"];
-pub(crate) const DISCOVERY_FEATURES: &[&str] = &["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents"];
+pub(crate) const DISCOVERY_FEATURES: &[&str] = &["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "context_usage", "compact", "context_window", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents"];
 pub(crate) const AUTH_FEATURES: &[&str] = &["auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out"];
 pub(crate) const AUTH_LOGOUT_MESSAGES: &[&str] = &["Codex logout failed because the App Server host owns the configured authentication.", "The Codex App Server rejected the logout request (JSON-RPC error -32600).", "Codex logout failed to delete auth from the keyring.", "Codex logout failed to delete auth from encrypted storage.", "Codex logout failed to load auth from the keyring.", "Codex logout failed to load auth from encrypted storage.", "Codex logout failed to parse stored authentication.", "Codex logout was denied access to the authentication store.", "The Codex App Server could not complete logout (JSON-RPC error -32603)."];
 pub(crate) const ERROR_CODES: &[&str] = &["cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit"];
@@ -157,7 +162,7 @@ pub(crate) const AUTH_SOURCES: &[&str] = &["subscription", "api_key"];
 pub(crate) const AUTH_STATUSES: &[&str] = &["signed_in", "signed_out", "subscription_required", "unknown"];
 pub(crate) const USAGE_STATUSES: &[&str] = &["not_requested", "available", "unavailable"];
 pub(crate) const APP_TOOLS_NATIVE: &[&str] = &["Read", "Grep", "Glob"];
-pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[("turn_usage", "chat"), ("usage_headroom", "run"), ("image_input", "run"), ("model_catalog", "run"), ("app_tools_multi_server", "selected"), ("app_tools_system_prompt", "selected"), ("sub_agents", "selected")];
+pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[("turn_usage", "chat"), ("context_usage", "chat"), ("compact", "chat"), ("context_window", "chat"), ("usage_headroom", "run"), ("image_input", "run"), ("model_catalog", "run"), ("app_tools_multi_server", "selected"), ("app_tools_system_prompt", "selected"), ("sub_agents", "selected")];
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
@@ -167,10 +172,11 @@ pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3]
 pub(crate) const MAX_ENV_NAMES: usize = 64;
 pub(crate) const CHAT_REQUIRED: &[&str] = &["permissions"];
 pub(crate) const CHAT_USER_REQUIRED: &[&str] = &["workspace_trusted", "approval_mode"];
+pub(crate) const CLAUDE_CONTEXT_WINDOW_MINIMUM: i64 = 100000;
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("prompt", "{\"$present\": true}"), ("model", "null"), ("effort", "null"), ("permissions", "\"prompt_only\""), ("deadline_seconds", "120"), ("session", "\"ephemeral\""), ("resume_session_id", "null"), ("output_schema", "null"), ("reports", "null"), ("answer_deltas", "false"), ("approval_policy", "null"), ("approval_timeout_seconds", "null"), ("workspace_trusted", "false"), ("native_tools", "{\"$tuple\": []}"), ("artifact_dir", "null"), ("tags", "null"), ("max_turns", "null"), ("app_tools", "null"), ("system_prompt", "null"), ("max_used_percent", "null"), ("on_unavailable", "\"refuse\""), ("model_literal", "false")];
-pub(crate) const CHAT_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("model", "null"), ("effort", "null"), ("permissions", "\"user_cli\""), ("session", "\"persistent\""), ("resume_session_id", "null"), ("workspace_trusted", "false"), ("approval_mode", "\"ask\""), ("acknowledge_unrestricted", "false"), ("title", "null"), ("startup_timeout_seconds", "null"), ("turn_deadline_seconds", "null"), ("approval_timeout_seconds", "null"), ("idle_close_seconds", "null"), ("env_passthrough", "null"), ("trust_workspace", "null"), ("approval_policy", "null"), ("native_tools", "{\"$tuple\": []}"), ("app_tools", "null"), ("system_prompt", "null"), ("model_literal", "false"), ("sub_agents", "null")];
+pub(crate) const CHAT_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("model", "null"), ("effort", "null"), ("permissions", "\"user_cli\""), ("session", "\"persistent\""), ("resume_session_id", "null"), ("workspace_trusted", "false"), ("approval_mode", "\"ask\""), ("acknowledge_unrestricted", "false"), ("title", "null"), ("startup_timeout_seconds", "null"), ("turn_deadline_seconds", "null"), ("approval_timeout_seconds", "null"), ("idle_close_seconds", "null"), ("env_passthrough", "null"), ("trust_workspace", "null"), ("approval_policy", "null"), ("native_tools", "{\"$tuple\": []}"), ("app_tools", "null"), ("system_prompt", "null"), ("model_literal", "false"), ("sub_agents", "null"), ("context_window", "null")];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
@@ -213,7 +219,7 @@ pub(super) const NATIVE_ARTIFACT_DIR: &str = "Provide a nonempty artifact_dir on
 pub(super) const NATIVE_INVALID_REMEDY: &str = "Pass a list of distinct registered tool names.";
 pub(super) const NATIVE_ARTIFACT_REMEDY: &str = "Supply a destination with image_generation or omit artifact_dir.";
 pub(crate) const NATIVE_WORKER: &str = "The core does not support native_tools. Upgrade the SDK and bundled core together.";
-pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security."), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.")];
+pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.", false), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.", true)];
 #[cfg(test)]
 pub(crate) const AUTH_ERROR_CODES: &[&str] = &["auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"];
 #[cfg(test)]

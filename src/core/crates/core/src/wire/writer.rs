@@ -7,7 +7,7 @@ use super::output::write_frames;
 use super::protocol::{MAX_CORE_FRAME, WRITER_QUEUE};
 use super::queue::{EventCredit, Pending, Queue, SessionCapacity, droppable};
 use crate::providers::EventKind;
-use crate::rules::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, TITLE_PERMITS};
+use crate::rules::run_rules::{COMPACTION_PLACES, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, TITLE_PERMITS};
 use crate::system::process::{StopHandle, StopReason};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
@@ -49,6 +49,7 @@ pub struct Writer {
     cli_slots: Arc<Semaphore>,
     approval_slots: Arc<Semaphore>,
     agent_slots: Arc<Semaphore>,
+    compaction_slots: Arc<Semaphore>,
     tree_slots: Arc<Semaphore>,
     close_slot: Arc<Semaphore>,
     pub(super) title_slots: Arc<Semaphore>,
@@ -63,6 +64,7 @@ impl Writer {
             cli_slots: Arc::new(Semaphore::new(CLI_TURN_PLACES)),
             approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             agent_slots: Arc::new(Semaphore::new(sub_agents::EXECUTION_PLACES)),
+            compaction_slots: Arc::new(Semaphore::new(COMPACTION_PLACES)),
             tree_slots: Arc::new(Semaphore::new(sub_agents::TREE_PLACES)),
             close_slot: Arc::new(Semaphore::new(1)),
             title_slots: Arc::new(Semaphore::new(TITLE_PERMITS)),
@@ -301,6 +303,12 @@ impl Writer {
         Arc::clone(&self.turn_slots).try_acquire_owned().ok()
     }
 
+    /// The places for the start and the end of one compaction.
+    pub(crate) fn compaction_places(&self) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let place = || Arc::clone(&self.compaction_slots).try_acquire_owned().ok();
+        Some((place()?, place()?))
+    }
+
     /// The places for the ends of turns the CLI started by itself.
     pub(crate) fn cli_places(&self) -> Arc<Semaphore> {
         Arc::clone(&self.cli_slots)
@@ -350,6 +358,10 @@ impl Writer {
                 SessionCapacity::Event => queue.session_events += 1,
                 SessionCapacity::Report => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Report))
+                }),
+                // A new identity also ends what the old session still has to report.
+                SessionCapacity::Context | SessionCapacity::Identity => queue.frames.retain(|pending| {
+                    !matches!(pending, Pending::Session(_, SessionCapacity::Context))
                 }),
                 SessionCapacity::TitleUpdate => {
                     let reserved = queue.frames.iter().position(|pending| {

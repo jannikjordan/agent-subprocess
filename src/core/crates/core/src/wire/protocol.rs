@@ -54,6 +54,8 @@ pub const FEATURES: &[&str] = &[
     "agent_approvals",
     "provider_turns",
     crate::rules::sub_agents::FEATURE,
+    crate::providers::context::FEATURE,
+    crate::providers::compaction::FEATURE,
     crate::providers::claude_session::app_tools::MULTI_SERVER,
     crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
     crate::rules::evidence::OUTPUT_SCHEMA,

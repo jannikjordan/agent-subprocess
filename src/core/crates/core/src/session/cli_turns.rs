@@ -16,7 +16,7 @@ impl<'a> Session<'a> {
         self.turns().filter_map(|turn| turn.deadline).min()
     }
 
-    fn turn_mut(&mut self, id: u64) -> Option<&mut Turn> {
+    pub(super) fn turn_mut(&mut self, id: u64) -> Option<&mut Turn> {
         self.turn
             .iter_mut()
             .chain(&mut self.cli)
@@ -134,7 +134,8 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn end_cli_turn(&mut self, turn: Turn, outcome: &str, error: Option<&Failure>) {
+    fn end_cli_turn(&mut self, mut turn: Turn, outcome: &str, error: Option<&Failure>) {
+        self.end_compaction(&mut turn, outcome == "interrupted");
         let shown = turn.terminal.is_some();
         if let Some(terminal) = turn.terminal {
             let data = json!({

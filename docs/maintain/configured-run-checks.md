@@ -118,4 +118,4 @@ When the core refuses, `Client.run()` and `Session.wait()` return a `RunResult` 
 `status == "failed"` and `error.code == "unsupported_setting"`.
 
 Interactive sessions follow the same refusal rules. They are qualified separately per
-provider and OS. [Session approval policies](../reference/approval-policies.md#optional-approval-policies)
+provider and OS. [Session approval policies](../reference/auto-approve-scope.md#optional-approval-policies)

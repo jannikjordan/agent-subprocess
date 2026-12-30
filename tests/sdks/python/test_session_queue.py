@@ -7,6 +7,7 @@ from _repository import REPOSITORY
 
 from agent_subprocess._session_queue import SessionQueue, CreditedSessionQueue
 from agent_subprocess._codec.errors import WireError
+from agent_subprocess._protocol_tables import MAX_COMPACTION_PLACES
 
 
 def _event(kind, turn_id="t1", **data):
@@ -52,6 +53,109 @@ class SessionQueueTest(unittest.TestCase):
                 while (event := queue.pop()) is not None:
                     delivered += event["kind"] == "session"
                 self.assertEqual(delivered, accepted)
+
+    @staticmethod
+    def queues():
+        yield SessionQueue("s1", "claude", frames=2, reserve_bytes=2)
+        yield CreditedSessionQueue("s1", "claude", frames=2, window_bytes=8)
+
+    @staticmethod
+    def compaction(sequence, turn_id, status="started"):
+        return {**_event("compaction", turn_id, status=status), "sequence": sequence}
+
+    @staticmethod
+    def drain(queue):
+        queue.finish()
+        delivered = []
+        while (event := queue.pop()) is not None:
+            delivered.append(event)
+        return delivered
+
+    def full(self, queue):
+        """Two protected frames and, uncredited, a full reserve."""
+        frames = [{**_event("turn_finished", f"t{number}"), "sequence": number} for number in (1, 2)]
+        for frame in frames:
+            self.assertTrue(queue.offer(frame, 4))
+        return frames
+
+    def test_overlapping_compactions_do_not_stop_a_drain_of_a_full_queue(self):
+        overlapping = [self.compaction(3, "t3"), self.compaction(4, "t4"),
+                       self.compaction(5, "t3", "completed"), self.compaction(6, "t4", "interrupted")]
+        for drain in ("begin_close", "commands_done"):
+            for queue in self.queues():
+                if drain == "commands_done" and not isinstance(queue, CreditedSessionQueue):
+                    continue
+                with self.subTest(type(queue).__name__, drain=drain):
+                    frames = self.full(queue)
+                    queue.begin_close("c1") if drain == "begin_close" else queue.commands_done()
+                    for frame in overlapping:
+                        self.assertTrue(queue.offer(frame, 4))
+                    self.assertEqual(self.drain(queue), frames + overlapping)
+
+    def test_the_lane_of_a_drain_holds_as_many_frames_as_the_core_has_places(self):
+        for queue in self.queues():
+            with self.subTest(type(queue).__name__):
+                queue.begin_close("c1")
+                for number in range(MAX_COMPACTION_PLACES):
+                    self.assertTrue(queue.offer(self.compaction(number, "t1"), 4))
+                with self.assertRaises(WireError) as error:
+                    queue.offer(self.compaction(MAX_COMPACTION_PLACES, "t1"), 4)
+                self.assertEqual(error.exception.code, "consumer_stalled")
+
+    def test_the_window_holds_for_the_end_of_a_compaction_before_a_drain(self):
+        queue = CreditedSessionQueue("s1", "claude", frames=2, window_bytes=8)
+        queue.offer(self.compaction(1, "t1"), 4)
+        queue.offer({**_event("turn_finished", "t0"), "sequence": 2}, 4)
+        with self.assertRaises(WireError) as error:
+            queue.offer(self.compaction(3, "t1", "completed"), 4)
+        self.assertEqual(error.exception.code, "core_error")
+
+    def test_a_context_reading_is_dropped_by_a_full_draining_queue(self):
+        reading = {**_event("context", None), "sequence": 3}
+        for queue in self.queues():
+            with self.subTest(type(queue).__name__):
+                frames = self.full(queue)
+                if isinstance(queue, CreditedSessionQueue):
+                    queue.commands_done()
+                    self.assertTrue(queue.offer(reading, 4))
+                else:
+                    self.assertTrue(queue.offer(frames[0], 1, awaiting_result=True))
+                    self.assertTrue(queue.offer(frames[0], 1, awaiting_result=True))
+                    self.assertTrue(queue.offer(reading, 4, awaiting_result=True))
+                self.assertNotIn(reading, self.drain(queue))
+
+    def test_a_queued_context_reading_makes_way_for_a_protected_frame_in_a_drain(self):
+        queue = CreditedSessionQueue("s1", "claude", frames=2, window_bytes=8)
+        queue.offer({**_event("context", None), "sequence": 1}, 4)
+        frames = [{**_event("turn_finished", f"t{number}"), "sequence": number} for number in (2, 3)]
+        queue.offer(frames[0], 4)
+        queue.commands_done()
+        self.assertTrue(queue.offer(frames[1], 4))
+        self.assertEqual(self.drain(queue)[:2], frames)
+
+    def test_a_waiting_context_reading_makes_way_for_every_required_frame_in_a_drain(self):
+        reading, finished, snapshot = (
+            {**_event(kind, turn), "sequence": number} for number, (kind, turn) in
+            enumerate((("context", None), ("turn_finished", "t0"), ("answer_snapshot", "t1")), 1))
+        # Full by frames, then by bytes.
+        for frames, window_bytes, size in ((2, 100, 1), (4, 8, 4)):
+            credited = CreditedSessionQueue("s1", "claude", frames=frames, window_bytes=window_bytes)
+            with self.subTest("credited", frames=frames):
+                credited.offer(reading, size)
+                credited.offer(finished, size)
+                credited.commands_done()
+                self.assertTrue(credited.offer(snapshot, size))
+                self.assertEqual(self.drain(credited)[:2], [finished, snapshot])
+        for reserve_bytes, sizes in ((100, (1, 1)), (2, (2,))):
+            queue = SessionQueue("s1", "claude", frames=2, reserve_bytes=reserve_bytes)
+            with self.subTest("uncredited", reserve_bytes=reserve_bytes):
+                queue.offer(reading, 1)
+                queue.offer(finished, 1)
+                queue.begin_close("c1")
+                for size in sizes:
+                    queue.offer(finished, size)
+                self.assertTrue(queue.offer(snapshot, 1))
+                self.assertIn(snapshot, self.drain(queue))
 
     def test_runner_supplies_the_default_reserve_limits(self):
         runner = json.loads((REPOSITORY / "tests/conformance/runner.json").read_text("utf-8"))

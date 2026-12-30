@@ -1341,3 +1341,86 @@ async fn a_reset_in_an_app_tools_session_ends_it_as_any_session_change() {
     let (result, events) = chat(&fake, &[("session", send("/clear"))]).await;
     assert_eq!(result["session"]["status"], "failed", "{events:?}");
 }
+
+fn context_reply(id: &Value) -> Value {
+    json!({"send":{"type":"control_response","response":{"subtype":"success","request_id":id,
+        "response":{"totalTokens":41, "maxTokens":1000}}}})
+}
+
+/// The guard lets the reply to the connection's own request pass, and only that.
+#[tokio::test]
+async fn app_tools_session_accepts_only_the_replies_it_asked_for() {
+    let asked = || json!({"expect":{"type":"control_request", "request":{"subtype":"get_context_usage"}},
+        "capture":{"context":"/request_id"}, "defer":[poll()]});
+    for (foreign, status) in [(false, "closed"), (true, "failed")] {
+        let fake = playing(|fake| {
+            let id = if foreign { json!("context-9") } else { json!({"$var":"context"}) };
+            let record = |fields: Value| {
+                let mut frame = json!({"type":"system", "session_id":ID});
+                frame.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                json!({"send":frame})
+            };
+            vec![
+                prompt("first"),
+                init(fake, &[]),
+                record(json!({"subtype":"status", "status":"compacting"})),
+                record(json!({"subtype":"status", "status":null, "compact_result":"success"})),
+                record(json!({"subtype":"compact_boundary", "uuid":"u1", "compact_metadata":{"trigger":"auto"}})),
+                session_result(),
+                asked(),
+                context_reply(&id),
+                // The same reply again is a late one and changes nothing.
+                context_reply(&id),
+                json!({"touch":"replied"}),
+            ]
+        });
+        // A foreign reply ends the session by itself.
+        let mut steps = vec![("awaiting_attestation", send("first"))];
+        if !foreign {
+            steps.push(("\"context\"", json!({"type":"close"})));
+        }
+        let (finished, events) = chat_with(&fake, json!({"context_events":true}), &steps).await;
+        assert_eq!(finished["session"]["status"], status, "{finished} {events:?}");
+        let kinds: Vec<&Value> = events.iter().map(|event| &event["kind"]).collect();
+        if foreign {
+            assert!(!kinds.contains(&&json!("context")), "{events:?}");
+            continue;
+        }
+        let compactions: Vec<&Value> = events.iter().filter(|event| event["kind"] == "compaction")
+            .map(|event| &event["data"]["status"]).collect();
+        assert_eq!(compactions, ["started", "completed"], "{events:?}");
+        let context = events.iter().find(|event| event["kind"] == "context").expect("reading");
+        assert_eq!(context["data"], json!({"used_tokens":41, "window_tokens":1000}));
+    }
+}
+
+/// A context reply passes the guard's mode and replay checks before it is taken.
+#[tokio::test]
+async fn app_tools_session_checks_a_context_reply_before_it_takes_it() {
+    let asked = || json!({"expect":{"type":"control_request", "request":{"subtype":"get_context_usage"}},
+        "capture":{"context":"/request_id"}, "defer":[poll()]});
+    for (other_mode, status) in [(false, "closed"), (true, "failed")] {
+        let fake = playing(|fake| {
+            let id = json!({"$var":"context"});
+            let mut first = context_reply(&id);
+            if other_mode {
+                first["send"]["response"]["response"]["permissionMode"] = json!("bypassPermissions");
+            } else {
+                // A replay must neither report nor take the open request.
+                first["send"]["isReplay"] = json!(true);
+                first["send"]["response"]["response"]["totalTokens"] = json!(99);
+            }
+            vec![prompt("first"), init(fake, &[]), session_result(), asked(), first, context_reply(&id)]
+        });
+        let mut steps = vec![("awaiting_attestation", send("first"))];
+        if !other_mode {
+            steps.push(("\"context\"", json!({"type":"close"})));
+        }
+        let (finished, events) = chat_with(&fake, json!({"context_events":true}), &steps).await;
+        assert_eq!(finished["session"]["status"], status, "{finished} {events:?}");
+        let read: Vec<&Value> = events.iter().filter(|event| event["kind"] == "context")
+            .map(|event| &event["data"]["used_tokens"]).collect();
+        let expected: &[u64] = if other_mode { &[] } else { &[41] };
+        assert_eq!(json!(read), json!(expected), "{events:?}");
+    }
+}

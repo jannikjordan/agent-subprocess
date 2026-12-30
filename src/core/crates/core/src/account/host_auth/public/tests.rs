@@ -112,3 +112,25 @@ fn every_sentence_fits_the_shared_message_limit() {
         }
     }
 }
+
+#[test]
+fn timeout_hint_requires_the_progress_named_in_the_shared_table() {
+    for &(provider, method, expected, requires_progress) in table::AUTH_TIMEOUT_HINTS {
+        let provider = Provider::parse(provider).unwrap();
+        let method = match method {
+            "device" => Method::Device,
+            "gui" => Method::Gui,
+            other => panic!("unknown timeout route {other}"),
+        };
+        for gui_started in [false, true] {
+            let route = Route {
+                provider,
+                action: Action::SignIn,
+                method: Some(method),
+                gui_started,
+            };
+            let wanted = (!requires_progress || gui_started).then_some(expected);
+            assert_eq!(hint(&route, &Status::Unknown, "timeout"), wanted);
+        }
+    }
+}

@@ -33,6 +33,9 @@ def render(data: dict, model) -> str:
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
+    compaction = model.load("session-event")["$defs"]["compaction"]["properties"]
+    lines.append(f"pub(crate) const COMPACTION_MESSAGE_BYTES: usize = {compaction['message']['x-limit-bytes']};")
+    lines.append(f"pub(crate) const COMPACTION_PLACES: usize = {model.load('common')['x-limits']['compaction_places']};")
     lines.append(f"pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = {rust_str(model.load('common')['x-image-cleanup-message'])};")
     lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in model.load(schema)[table].items()]
     images = model.load("run")["properties"]["images"]
@@ -54,6 +57,7 @@ def render(data: dict, model) -> str:
     lines.append(f"pub(crate) const MAX_ENV_NAMES: usize = {chat['properties']['env_passthrough']['maxItems']};")
     required = [key for key in chat["required"] if key not in ("type", "session_ref", "provider", "cwd")]
     lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(keys)};" for name, keys in (("CHAT_REQUIRED", required), ("CHAT_USER_REQUIRED", chat["else"]["required"]))]
+    lines.append(f"pub(crate) const CLAUDE_CONTEXT_WINDOW_MINIMUM: i64 = {chat['properties']['context_window']['x-claude-minimum']};")
     lines.append('#[cfg(target_os = "macos")]')
     lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(model.macos_installer_routes())};")
     for constant, selection in (("CHECK_SETTINGS", "selection"), ("CHAT_SETTINGS", "chat_selection")):

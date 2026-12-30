@@ -7,7 +7,7 @@ use super::{
 use crate::install::compat::{
     banner_release, configured_minimum, ephemeral_version_failure, is_provider_banner, release_triplet,
 };
-use crate::providers::Provider;
+use crate::providers::{Provider, context};
 use crate::rules::evidence::{self, RunOptIn};
 use crate::rules::{run_rules, turn_limit, usage_headroom};
 use crate::run::image_input;
@@ -150,7 +150,7 @@ fn known_route(key: &str) -> bool {
     parts.next().is_some_and(|part| run_rules::permissions().any(|name| name == part))
         && known(parts.next(), &RETENTIONS)
         && parts.next().is_none_or(|option| {
-            [turn_limit::FEATURE, usage_headroom::FEATURE, image_input::FEATURE].contains(&option)
+            [turn_limit::FEATURE, usage_headroom::FEATURE, image_input::FEATURE, context::WINDOW].contains(&option)
                 || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == option)
                 || RunOptIn::ALL.iter().any(|opt_in| opt_in.name() == option)
         })

@@ -13,10 +13,13 @@ mod clear;
 mod clear_tests;
 pub(crate) mod codec;
 mod command;
+mod compact_proof;
+mod compaction_records;
 pub(crate) mod configured;
 #[cfg(test)]
 mod configured_tests;
 mod connection;
+mod context_usage;
 mod control;
 mod drive;
 mod events;
@@ -69,6 +72,7 @@ use super::{
 };
 use codec::Approval;
 use command::{OPT_IN_MODES, check_mode, configured_overlay, launch, sub_agent_launch};
+pub(crate) use command::add_window;
 use connection::{connection_closed, read_failure, result_failure};
 #[cfg(test)]
 use drive::checked;
@@ -99,11 +103,13 @@ pub(crate) async fn prepare(
     {
         return Err(invalid_title());
     }
-    let requirements = if policy.is_some() {
+    let mut requirements = if policy.is_some() {
         configured_requirements()
     } else {
         requirements_for(request.ephemeral, request.title.is_some())
     };
+    // A CLI whose help lacks the flag is refused before the start.
+    add_window(&mut requirements, request.context_window);
     let required = [&requirements];
     let discovery = find_installation(
         policy.is_some(),
@@ -177,6 +183,10 @@ struct Settings {
     child_requests: ChildRequests,
     /// The SDK accepts turns the CLI starts by itself.
     provider_turns: bool,
+    /// The SDK accepts context and compaction events.
+    context_events: bool,
+    /// The window every process of the session is started with.
+    context_window: Option<u64>,
     sub_agents: crate::rules::sub_agents::SubAgents,
     cwd: String,
     selection: ModelSelection,
@@ -221,6 +231,11 @@ struct Turn {
     refused: bool,
     /// Text of an answer reached the app.
     answered: bool,
+    /// The app's text starts with "/", so Claude may take it as a command.
+    slash: bool,
+    compaction: crate::providers::compaction::Compaction,
+    /// Set on the turn of `compact()`.
+    requested: Option<compaction_records::Requested>,
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -243,6 +258,10 @@ struct Connection<'a> {
     title: Option<String>,
     rename: Option<Rename>,
     rename_builtin: bool,
+    compact_proof: compact_proof::CompactProof,
+    /// What the driver was last told about `compact`.
+    compact_reported: Option<bool>,
+    records: compaction_records::Records,
     pending_commands: Option<(Option<String>, bool)>,
     prompt_ids: PromptIds,
     // At most one terminal result per admitted command.
@@ -255,6 +274,7 @@ struct Connection<'a> {
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,
     output: events::Events,
+    context: context_usage::ContextUsage,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
     verification: Option<StoreCheck>,
@@ -273,6 +293,8 @@ async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
         configured: None,
         child_requests: ChildRequests::Detached,
         provider_turns: false,
+        context_events: false,
+        context_window: None,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {
@@ -329,6 +351,8 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         configured: None,
         child_requests: ChildRequests::AsBefore,
         provider_turns: false,
+        context_events: false,
+        context_window: None,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {
