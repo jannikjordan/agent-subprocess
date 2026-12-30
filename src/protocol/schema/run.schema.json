@@ -326,7 +326,6 @@
         {"$ref": "#/$defs/app_tools_config"},
         {
           "description": "Ordered array of distinct [name, server] pairs. Requires app_tools_multi_server.",
-          "x-opt-in": "app_tools_multi_server",
           "type": "object", "additionalProperties": false, "required": ["servers"],
           "properties": {
             "servers": {

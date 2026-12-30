@@ -64,8 +64,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     return fields
 
 
-def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[bytes, frozenset[str]]:
-    """Encode a run and record the opt-ins carried by those exact bytes."""
+def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
+    """Encode a run."""
     schema = request.output_schema
     prompt = request.prompt
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
@@ -101,16 +101,10 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
     if schema is not None:
         snapshot = _snapshot_exact_object(schema, MAX_SCHEMA_BYTES)
         line = _outbound_line(line[:-2] + b',"output_schema":' + snapshot.compact() + b"}")
-        opt_ins["output_schema"] = None
     if request.reports is not None:
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
-        opt_ins["reports"] = None
-    features = frozenset(opt_ins) - {"policy_decision"}  # required of every core
-    for parent, members, feature in _protocol_tables.RUN_NESTED_OPT_INS:
-        if all(member in opt_ins.get(parent, {}) for member in members):
-            features |= {feature}
-    return line, features
+    return line
 
 
 def _report_spec(spec: object) -> bytes:

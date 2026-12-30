@@ -670,6 +670,9 @@ async fn app_tools_session_interrupt_before_init_keeps_the_turn_closed() {
             if opened {
                 script.extend([
                     init(fake, &[]),
+                    // Claude ignored the first stop, so it is sent again.
+                    interrupted(),
+                    response(json!({})),
                     used("toolu_1"),
                     call("c1", "toolu_1", "ping"),
                     refused("c1"),

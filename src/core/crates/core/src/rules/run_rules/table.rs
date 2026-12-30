@@ -150,6 +150,7 @@ pub(crate) const MODEL_OPERATION: &str = "run";
 pub(crate) const MAX_IMAGE_BYTES: usize = 1048576;
 pub(crate) const MAX_IMAGE_COUNT: usize = 4;
 pub(crate) const MAX_IMAGE_BASE64_BYTES: usize = 1572864;
+pub(crate) const MAX_PROMPT_BYTES: usize = 1048576;
 pub(crate) const AUTH_PLANS: &[&str] = &["free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown"];
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
 pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = &["workspace", "claude-in-chrome", "computer-use", "widgets"];

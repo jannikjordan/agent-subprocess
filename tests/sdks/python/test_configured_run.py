@@ -81,8 +81,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
         decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)).encode())
         with self.assertRaises(WireError):
             decoder.accept(json.dumps(control('claude', 1, 'command_result', command_id='c', outcome='accepted', error=None)).encode())
-        frame, bits = prepare_run(RUN, self.request(), None)
-        self.assertIn('workspace_trusted', bits)
+        frame = prepare_run(RUN, self.request(), None)
         self.assertIs(json.loads(frame)['workspace_trusted'], True)
 
     def test_discovery_uses_run_evidence_without_chat_bits(self):

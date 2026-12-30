@@ -194,6 +194,8 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - Before dispatch, an interrupt rejects a pending send without turn boundaries.
   - An idle interrupt is accepted. With running sub-agents it [stops them](approvals.md#sub-agent-requests) first.
   - The core reads the acknowledgement even while the SDK reads no events.
+  - Claude ignores an interrupt that arrives before a later turn's `system/init`. Every `init` of a stopped turn that is still open gets it again.
+  - The turn ends once the newest one is acknowledged. A turn still waiting for its `init` stays open, at most 10 s. The 30 s below count from the first.
   - If the interrupt acknowledgement takes more than 30 s, the session drains with a provider failure.
 - `set_mode` is accepted only between turns (`turn_active` otherwise) and reopens the
   provider on the same native session in the new mode; the new mode is reported once

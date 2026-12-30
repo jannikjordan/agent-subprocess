@@ -15,6 +15,9 @@ use std::path::PathBuf;
 #[cfg(test)]
 const FIXTURE_BUDGET: Duration = Duration::from_secs(120);
 
+/// The longest line read from a CLI in a configured run.
+const NATIVE_RECORD_LIMIT: usize = 1024 * 1024;
+
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
 #[cfg(test)]
 pub(crate) struct Fixture {
@@ -551,10 +554,10 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
                     loop {
                         let mut record = Vec::new();
                         (&mut output)
-                            .take((TEXT_LIMIT + 1) as u64)
+                            .take((NATIVE_RECORD_LIMIT + 1) as u64)
                             .read_until(b'\n', &mut record)
                             .await?;
-                        if record.len() > TEXT_LIMIT {
+                        if record.len() > NATIVE_RECORD_LIMIT {
                             return Err(Failure::protocol(
                                 "The CLI exceeded the 1 MiB native record limit.",
                             )
@@ -733,7 +736,7 @@ pub(crate) async fn run(
             return Err(Failure::unsupported(crate::rules::evidence::CONFIGURED_UNAVAILABLE));
         }
         if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
-        if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
+        if request.prompt.len() > MAX_PROMPT_BYTES || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
             return Err(Failure::invalid_request("Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
         }
         crate::run::operation::check_executable(request.executable.as_deref())?;

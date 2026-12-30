@@ -5,6 +5,8 @@ use super::{
 
 #[path = "claude_session/compaction.rs"]
 mod compaction;
+#[path = "claude_session/early_stop.rs"]
+mod early_stop;
 #[path = "claude_session/i2b.rs"]
 mod i2b;
 #[path = "claude_session/policies.rs"]
