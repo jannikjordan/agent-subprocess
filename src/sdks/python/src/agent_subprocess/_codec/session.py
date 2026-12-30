@@ -38,9 +38,9 @@ def encode_open_session(
 ) -> bytes:
     """Encode a session request the core allowed; only its types are converted."""
     if not _ID(session_ref):
-        raise _bad_request("The session reference must be 1 to 128 safe characters.")
+        raise _bad_request(tables.INPUT_MESSAGES["session_ref"])
     if not _IDENTIFIER(request.approval_mode):  # the frame's own constraint
-        raise _bad_request("The approval mode must be an identifier.")
+        raise _bad_request(tables.INPUT_MESSAGES["approval_mode"])
     frame: dict[str, Any] = {
         "type": "open_session",
         "session_ref": session_ref,
@@ -85,7 +85,7 @@ def encode_open_session(
         frame["sub_agents"] = _limits(request.sub_agents)
     frame.update(tables.CHAT_SESSION_FIELDS.get(request.session, {}))
     if not _is_bool(request.acknowledge_unrestricted):  # the frame's own constraint
-        raise _bad_request("The full-access acknowledgement must be true or false.")
+        raise _bad_request(tables.INPUT_MESSAGES["acknowledgement"])
     if request.acknowledge_unrestricted:  # absent is false; the core judges the mode
         frame["acknowledge_unrestricted"] = request.acknowledge_unrestricted
     return _encode(frame)
@@ -112,9 +112,9 @@ def encode_command(kind: str, command_id: str | None = None, /, **data: Any) -> 
             raise _bad_request("Cancel does not take a command ID.")
         return _CANCEL_FRAME
     if not _ID(command_id):
-        raise _bad_request("The command ID must be 1 to 128 safe characters.")
+        raise _bad_request(tables.INPUT_MESSAGES["command_id"])
     if not isinstance(kind, str) or kind not in frames.SESSION_COMMANDS:
-        raise _bad_request("Unknown session command.")
+        raise _bad_request(tables.INPUT_MESSAGES["session_command"])
     frame = {"type": kind, "command_id": command_id}
     for name, field in frames.SESSION_COMMANDS[kind].items():
         if name in data and field.check(data[name]):

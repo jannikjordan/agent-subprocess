@@ -16,8 +16,10 @@ use tokio::time::Instant;
 
 pub(crate) mod guard;
 mod check;
+mod details;
 mod probe;
 pub use check::*;
+pub(crate) use details::SignInDetails;
 pub use probe::*;
 
 pub(crate) const AUTH_SOURCE: &str = "auth_source";
@@ -173,6 +175,9 @@ const CLAUDE_STATUS: Shape = Shape::Object(&[
     ("apiProvider", Shape::Leaf),
     ("subscriptionType", Shape::Leaf),
     ("configDirectory", Shape::Leaf),
+    // Optional facts: unreadable or repeated, only that value is lost.
+    ("loginExpiresAt", Shape::Tolerant(&Shape::Leaf)),
+    ("email", Shape::Tolerant(&Shape::Leaf)),
 ]);
 
 const CLAUDE_LIMIT: Shape = Shape::Object(&[

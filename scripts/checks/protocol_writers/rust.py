@@ -21,6 +21,17 @@ def rust_version(minimum) -> str:
     return "None" if minimum is None else f"Some({list(minimum)})"
 
 
+def render_exact_limits(model) -> str:
+    """The bounds of an exact JSON payload. The conformance tests compile the parser on its own,
+    so these live beside it and not in the rule table."""
+    limits = model.load("common")["x-limits"]
+    lines = ["//! Generated from src/protocol/schema/common.schema.json.",
+             "//! Do not edit. Regenerate with `python scripts/checks/gen_protocol_tables.py write`.", ""]
+    lines += [f"pub(crate) const MAX_{name.upper()}: usize = {value};"
+              for name, value in limits.items() if name.startswith("exact_")]
+    return "\n".join(lines) + "\n"
+
+
 def render(data: dict, model) -> str:
     """The core's run-mode table module for `data`, deterministic and formatted."""
     run = data["RUN_MODE"]
@@ -37,7 +48,7 @@ def render(data: dict, model) -> str:
     lines.append(f"pub(crate) const COMPACTION_MESSAGE_BYTES: usize = {compaction['message']['x-limit-bytes']};")
     lines.append(f"pub(crate) const COMPACTION_PLACES: usize = {model.load('common')['x-limits']['compaction_places']};")
     lines.append(f"pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = {rust_str(model.load('common')['x-image-cleanup-message'])};")
-    lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in model.load(schema)[table].items()]
+    lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout"), ("TRUST_MESSAGE", "workspace-trust", "x-trust-messages")) for name, message in model.load(schema)[table].items()]
     lines.append(f"pub(crate) const MODEL_OPERATION: &str = {rust_str(feature_tables.model_operation(model.load))};")
     images = model.load("run")["properties"]["images"]
     for name, key in (("MAX_IMAGE_BYTES", "x-decoded-bytes"), ("MAX_IMAGE_COUNT", "maxItems"),

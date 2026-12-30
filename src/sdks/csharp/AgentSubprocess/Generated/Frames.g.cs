@@ -194,6 +194,8 @@ internal static class Frames
             ["status"] = new(new("one_of", "signed_out", "signed_in_eligible", "signed_in_ineligible", "unknown"), Unique: true),
             ["plan"] = new(new("optional", new Check("one_of", "free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown")), Unique: true),
             ["cancellation"] = new(new("optional", new Check("one_of", "accepted", "missing_attempt", "missing_acknowledgment")), Unique: true),
+            ["sign_in_ends_at"] = new(new("is_nonempty_str"), Required: false, Unique: true),
+            ["account_email"] = new(new("text", 1m, 254m, null), Required: false, Unique: true),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
                 ["code"] = new(new("one_of", "auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"), Unique: true),
@@ -201,6 +203,9 @@ internal static class Frames
             }, Closed: true), Unique: true),
         }, Closed: true, Rules:
         [
+            new Rule("if", new Rule("member", "action", new Rule("not", new Rule("in", "status"))), new Rule("all", new Rule("member", "sign_in_ends_at", new Rule("is", "null")), new Rule("member", "account_email", new Rule("is", "null"))), new Rule("all")),
+            new Rule("if", new Rule("member", "outcome", new Rule("not", new Rule("in", "succeeded"))), new Rule("all", new Rule("member", "sign_in_ends_at", new Rule("is", "null")), new Rule("member", "account_email", new Rule("is", "null"))), new Rule("all")),
+            new Rule("if", new Rule("member", "status", new Rule("not", new Rule("in", "signed_in_eligible"))), new Rule("all", new Rule("member", "sign_in_ends_at", new Rule("is", "null")), new Rule("member", "account_email", new Rule("is", "null"))), new Rule("all")),
             new Rule("if", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("all", new Rule("member", "error", new Rule("is", "null")), new Rule("member", "cancellation", new Rule("is", "null"))), new Rule("member", "error", new Rule("is", "object"))),
             new Rule("if", new Rule("all", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("member", "action", new Rule("in", "sign_in"))), new Rule("member", "status", new Rule("in", "signed_in_eligible")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("member", "action", new Rule("in", "sign_out"))), new Rule("member", "status", new Rule("in", "signed_out")), new Rule("all")),
