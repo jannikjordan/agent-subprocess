@@ -43,6 +43,21 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Read by the stdin reader.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
+}
+
+impl Request {
+    /// The action the result of a refused request echoes.
+    pub(crate) fn refused(&self, id: &protocol::RunIdentity, failure: &Failure) -> Value {
+        json!({
+            "operation_id": id.run_id, "provider": id.provider.name(), "action": self.action,
+            "outcome": "error", "error": failure.to_json(),
+        })
+    }
 }
 
 pub(crate) async fn run(

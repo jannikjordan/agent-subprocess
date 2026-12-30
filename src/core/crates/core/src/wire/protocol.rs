@@ -13,7 +13,7 @@ pub use super::events::failed_result;
 pub(crate) use super::fields::{
     ModelSelection, deadline, executable, is_wire_id, string_if_present,
 };
-pub(crate) use super::frames::{REMOVED_ATTESTATION, model_choice};
+pub(crate) use super::frames::{REMOVED_ATTESTATION, local_status_answer, model_choice};
 pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity, SignInCode};
 #[cfg(test)]
 pub(crate) use super::frames::StatusFrame;
@@ -62,6 +62,7 @@ pub const FEATURES: &[&str] = &[
     crate::rules::evidence::REPORTS,
     crate::rules::evidence::ANSWER_DELTAS,
     "workspace_trust",
+    "local_only",
     "approval_policy",
     "native_tools",
     "image_generation",

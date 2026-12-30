@@ -1,7 +1,14 @@
 //! What "local only" allows, and how a refusal reads. Messages name the
 //! function and the rule, never anything of the request.
 
+mod allowlist;
+mod functions;
+#[cfg(test)]
+mod tests;
+
 use crate::base::failure::Failure;
+pub(crate) use allowlist::{Operation, Profile, Route, check};
+pub(crate) use functions::rows;
 
 /// A function that "local only" does not offer, and the rule that says so.
 pub(crate) fn refused(function: &str, rule: &str) -> Failure {

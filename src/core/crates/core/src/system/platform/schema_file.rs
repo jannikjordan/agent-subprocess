@@ -21,6 +21,19 @@ use std::path::{Component, Path, PathBuf};
 
 pub(crate) mod profile_directory;
 
+/// Open the start of a walk that follows no link.
+#[cfg(unix)]
+pub(crate) fn open_search_root(path: &Path) -> io::Result<File> {
+    os::open_root(path)
+}
+
+/// Open one component below a held directory, without following a link.
+#[cfg(unix)]
+pub(crate) fn open_entry(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+    let kind = if directory { Kind::Directory } else { Kind::File };
+    os::open_child(parent, name, kind)
+}
+
 /// What a private file holds. The messages name neither its content nor its path.
 pub(crate) struct Purpose {
     directory_prefix: &'static str,

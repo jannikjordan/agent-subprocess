@@ -33,6 +33,7 @@ use execute::execute;
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use inventory::provider_info_for;
 pub(crate) use inventory::inventory;
+pub(crate) use inventory::failed_inventory;
 pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 pub use outcome::RunOutcome;

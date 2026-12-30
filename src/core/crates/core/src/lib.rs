@@ -47,6 +47,8 @@ mod child_test;
 #[path = "../tests/conformance/consistency.rs"]
 mod consistency;
 
+#[path = "lib/admission.rs"]
+mod admission;
 #[cfg(test)]
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
@@ -54,7 +56,7 @@ mod run_schema_tests;
 #[path = "base/hooks/run_test.rs"]
 mod run_test_hooks;
 
-use system::policy::LocalOnly;
+use system::policy::{Asked, LocalOnly};
 use system::process::{Stop, StopHandle, StopReason, stop_channel};
 use wire::protocol::{Inbound, InventoryFrame, RunIdentity, Writer};
 use std::io;
@@ -185,35 +187,64 @@ async fn run_inventory(
         && let Some(platform) = system::platform::current()
     {
         let features = serde_json::json!(wire::protocol::FEATURES);
-        rules::status::delivery::attach(&mut entries, &features, requested.as_deref(), platform);
+        let local = Ok(local_only);
+        rules::status::delivery::attach_under(
+            &mut entries,
+            &features,
+            requested.as_deref(),
+            platform,
+            &local,
+        );
     }
     writer.finish_inventory(entries);
 }
 
-/// Answer a leading `check` or `feature_status` frame and give the request that
-/// follows, or the exit code of a process that only asked.
-async fn first_request(writer: &Writer, frames: &mut mpsc::Receiver<Inbound>) -> Result<Inbound, i32> {
-    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+/// Answer a leading question and give the request that follows with its
+/// "local only" wishes, or the exit code of a process that only asked.
+async fn first_request(
+    writer: &Writer,
+    frames: &mut mpsc::Receiver<Inbound>,
+) -> Result<(Inbound, Asked), i32> {
+    let (first, asked) = next_request(frames).await;
     match first {
         Inbound::Status(status) => {
-            // One question, then only the end of input. The answer is written first.
-            writer.answer(status.answer());
-            let ended = matches!(frames.recv().await, None | Some(Inbound::Eof));
-            writer.close();
-            Err(if ended { 0 } else { INVALID_FRAME_EXIT })
+            answer_and_end(writer, frames, status.answer_under(&LocalOnly::decide(asked))).await
+        }
+        Inbound::LocalOnlyStatus(id) => {
+            answer_and_end(writer, frames, wire::protocol::local_status_answer(&id, asked)).await
         }
         Inbound::Check(check) => {
             writer.answer(check.answer());
             // Then nothing, or the run or chat that was asked about.
-            let next = frames.recv().await.unwrap_or(Inbound::Eof);
+            let next = next_request(frames).await;
             // Anything else ends the core, after the answer it already gave.
-            if matches!(next, Inbound::Invalid) {
+            if matches!(next.0, Inbound::Invalid) {
                 writer.close();
             }
             Ok(next)
         }
-        other => Ok(other),
+        other => Ok((other, asked)),
     }
+}
+
+/// The next frame and the wishes the reader sent ahead of it.
+async fn next_request(frames: &mut mpsc::Receiver<Inbound>) -> (Inbound, Asked) {
+    match frames.recv().await.unwrap_or(Inbound::Eof) {
+        Inbound::LocalOnly(asked) => (frames.recv().await.unwrap_or(Inbound::Eof), asked),
+        other => (other, Asked::default()),
+    }
+}
+
+/// One question, then only the end of input. The answer is written first.
+async fn answer_and_end<T>(
+    writer: &Writer,
+    frames: &mut mpsc::Receiver<Inbound>,
+    answer: serde_json::Value,
+) -> Result<T, i32> {
+    writer.answer(answer);
+    let ended = matches!(frames.recv().await, None | Some(Inbound::Eof));
+    writer.close();
+    Err(if ended { 0 } else { INVALID_FRAME_EXIT })
 }
 
 async fn dispatch(
@@ -224,12 +255,16 @@ async fn dispatch(
     stop_handle: StopHandle,
     stop: Stop,
 ) -> i32 {
-    let first = match first_request(writer, &mut frames).await {
+    let (first, asked) = match first_request(writer, &mut frames).await {
         Ok(first) => first,
         Err(code) => return code,
     };
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
+    // Before anything is started: the one decision of this process.
+    let Some(local_only) = admission::admit(&first, asked, writer) else {
+        return 0;
+    };
     let first = match first {
         Inbound::OpenSession(id, mut request) => {
             if request
@@ -243,7 +278,6 @@ async fn dispatch(
         }
         other => other,
     };
-    let local_only = LocalOnly::decide();
     if let Inbound::Run(request) = &first {
         *identity
             .lock()

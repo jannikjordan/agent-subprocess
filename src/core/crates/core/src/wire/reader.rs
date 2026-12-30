@@ -1,9 +1,10 @@
 //! The stdin reader thread and its bounded lines.
 
-use super::frames::{Inbound, SignInCode, parse_frame, parse_operation_frame};
+use super::frames::{Inbound, SignInCode, parse_frame, parse_operation_frame, wishes};
 use super::protocol::MAX_SDK_FRAME;
 use super::writer::Writer;
 use crate::base::failure::Failure;
+use crate::system::policy::Asked;
 use crate::system::process::{StopHandle, StopReason};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read};
@@ -87,25 +88,42 @@ fn auth_frame(line: &[u8], reads_codes: bool, stop: &StopHandle) -> Inbound {
     Inbound::Invalid
 }
 
+/// A request frame that may start an operation, with its "local only" wishes.
+fn opening_frame(input: &mut impl BufRead) -> (Inbound, Asked) {
+    match read_line(input) {
+        Ok(Some(line)) => match wishes(&line) {
+            Ok(asked) => (parse_frame(&line, true), asked),
+            Err(()) => (Inbound::Invalid, Asked::default()),
+        },
+        Ok(None) => (Inbound::Eof, Asked::default()),
+        Err(()) => (Inbound::Invalid, Asked::default()),
+    }
+}
+
+/// Send the wishes ahead of their request. A request without wishes passes
+/// alone, as it always did. End of input once nobody reads the frames.
+fn announce(sender: &mpsc::Sender<Inbound>, frame: Inbound, asked: Asked) -> Inbound {
+    if asked != Asked::default() && sender.blocking_send(Inbound::LocalOnly(asked)).is_err() {
+        return Inbound::Eof;
+    }
+    frame
+}
+
 /// The first request, and before it the `check` that may precede it: after
 /// one only the end of input or the run it asked about is in order. End of
 /// input once nobody reads the frames.
-fn first_request(
-    input: &mut impl BufRead,
-    sender: &mpsc::Sender<Inbound>,
-    stop: &StopHandle,
-) -> Inbound {
-    let frame = next_frame(input, false, None, true, stop);
+fn first_request(input: &mut impl BufRead, sender: &mpsc::Sender<Inbound>) -> Inbound {
+    let (frame, asked) = opening_frame(input);
     let Inbound::Check(check) = &frame else {
-        return frame;
+        return announce(sender, frame, asked);
     };
-    let asked = check.asked();
+    let question = check.asked();
     if sender.blocking_send(frame).is_err() {
         return Inbound::Eof;
     }
-    let next = next_frame(input, false, None, true, stop);
-    if asked.allows(&next) {
-        next
+    let (next, asked) = opening_frame(input);
+    if question.allows(&next) {
+        announce(sender, next, asked)
     } else {
         Inbound::Invalid
     }
@@ -149,7 +167,7 @@ pub(crate) fn read_frames(
     let mut auth = None;
     let mut trust = false;
     let mut overflow = false;
-    let mut pending = Some(first_request(input, &sender, &stop));
+    let mut pending = Some(first_request(input, &sender));
     loop {
         let mut frame = pending.take().unwrap_or_else(|| next_frame(input, session, auth, first, &stop));
         if first {

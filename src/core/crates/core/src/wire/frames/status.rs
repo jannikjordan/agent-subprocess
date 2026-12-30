@@ -1,16 +1,23 @@
 //! The `feature_status` request and its `status` answer.
 
 use super::Inbound;
+use crate::base::failure::Failure;
 use crate::providers::{Shape, parse_object};
 use crate::rules::run_rules::{self, table};
 use crate::rules::status::facts::Facts;
 use crate::rules::evidence::RunOptIn;
+use crate::rules::status::local::close;
 use crate::rules::status::{LegacyQuery, Query, RunQuery, answer, profiles};
 use crate::system::platform::{self, Platform};
+use crate::system::policy::LocalOnly;
 use crate::wire::fields::is_wire_id;
 use serde_json::{Map, Value, json};
 
-const MEMBERS: [&str; 6] = ["type", "id", "query", "facts", "core_features", "requested_operation"];
+const MEMBERS: [&str; 8] = [
+    "type", "id", "query", "facts", "core_features", "requested_operation",
+    // Read by the stdin reader.
+    "local_only", "require_local_only",
+];
 const LEGACY_QUERY: [&str; 5] = ["operation", "permissions", "session", "resume", "selected"];
 const RUN_QUERY: [&str; 7] = [
     "operation", "permissions", "session", "resume", "selected", "approval_mode", "native_tools",
@@ -30,8 +37,16 @@ impl StatusFrame {
     /// The `status` frame that answers this one: the tuple, or the refusal of
     /// native tools no request can name.
     pub(crate) fn answer(&self) -> Value {
+        self.answer_under(&Ok(LocalOnly::Off))
+    }
+
+    /// As [`Self::answer`], for a question admitted under `local`.
+    pub(crate) fn answer_under(&self, local: &Result<LocalOnly, Failure>) -> Value {
         let (refusal, features) = match answer(&self.query, &self.facts, self.platform) {
-            Ok(features) => (None, features),
+            Ok(mut features) => {
+                close(&mut features, &self.query, self.facts.provider, local);
+                (None, features)
+            }
             Err(refusal) => (Some(refusal.to_json()), Vec::new()),
         };
         json!({
