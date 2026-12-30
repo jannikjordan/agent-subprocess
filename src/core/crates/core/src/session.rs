@@ -20,6 +20,7 @@ pub(crate) mod transport;
 mod tree_events;
 mod trees;
 mod turns;
+mod write_attempt;
 
 use commands::write_command_result;
 use dispatch::WritingApproval;
@@ -28,6 +29,7 @@ use driver::{Interrupt, Session, Turn};
 pub(crate) use events::{Control, ProviderEvent, ProviderEvents};
 use gate::{ProviderState, WriterClaim, cancels_one};
 use lifecycle::run_open;
+use write_attempt::attempt_reply;
 use one_turn::Mode;
 pub(crate) use request::OpenSession;
 use prepare::{Prepared, prepare};
