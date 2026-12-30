@@ -9,6 +9,7 @@ from ._transport import locate
 from ._client import Client, Session
 from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
+from ._local_only import LocalOnlyFunction, LocalOnlyStatus
 from ._update import CliUpdateCheck, CliUpdateResult
 from ._models import (
     AuthStatus,
@@ -77,6 +78,8 @@ __all__ = [
     "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthCodeChallenge", "AuthDeviceChallenge", "AuthEvent",
     "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
     "AuthGuiStarted", "AuthState", "AuthTerminalStarted",
+    "LocalOnlyFunction",
+    "LocalOnlyStatus",
     "InstalledCli",
     "InstallerAvailability",
     "InstallResult",
