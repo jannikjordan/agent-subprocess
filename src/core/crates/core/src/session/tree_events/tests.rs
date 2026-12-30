@@ -218,5 +218,7 @@ fn a_forced_end_that_replaces_the_limit_of_a_turn_says_it() {
         assert_eq!(finished["data"]["error"]["code"], "provider_error");
         let notices = said.iter().filter(|frame| frame["data"]["reason"] == "agent_limit");
         assert_eq!(notices.count(), 1, "{said:?}");
+        let tree = said.iter().find(|frame| frame["kind"] == "agents_finished").unwrap();
+        assert_eq!(tree["data"], json!({"complete":true}), "every task has its end");
     });
 }
