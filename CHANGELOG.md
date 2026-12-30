@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.23.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects.
+
+### Added
+
+- **Account status:** shows when a Claude plan sign-in ends and, on request, the account address. [Guide](docs/guides/sign-in.md)
+
 ## 0.22.1
 
 <!-- Generated from changes/ -->
