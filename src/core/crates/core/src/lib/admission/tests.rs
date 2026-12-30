@@ -9,7 +9,7 @@ const REQUESTS: [&str; 7] = [
     r#"{"type":"open_session","session_ref":"s","provider":"claude","cwd":"/w"}"#,
     r#"{"type":"auth","auth_id":"a","provider":"claude","action":"status","deadline_seconds":1.0}"#,
     r#"{"type":"auth","auth_id":"a","provider":"claude","action":"sign_in","method":"browser","deadline_seconds":1.0}"#,
-    r#"{"type":"workspace_trust","operation_id":"o","provider":"claude","folder":"/w","action":"preview","deadline_seconds":1.0,"maintenance_window":false}"#,
+    r#"{"type":"workspace_trust","operation_id":"o","provider":"claude","folder":"/w","action":"inspect","deadline_seconds":1.0,"maintenance_window":false}"#,
     r#"{"type":"install_cli","operation_id":"o","provider":"claude","deadline_seconds":1.0}"#,
     r#"{"type":"cli_update","operation_id":"o","provider":"claude","action":"check","deadline_seconds":1.0}"#,
 ];
