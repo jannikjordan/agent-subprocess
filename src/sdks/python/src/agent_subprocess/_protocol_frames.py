@@ -291,6 +291,8 @@ AUTH_FINISHED = _ClosedMembers({
                 _optional(_one_of('accepted', 'missing_attempt', 'missing_acknowledgment')),
                 unique=True,
             ),
+            'sign_in_ends_at': Field(_is_nonempty_str, required=False, unique=True),
+            'account_email': Field(_text(1, 254), required=False, unique=True),
             'error': Field(
                 _is_optional_object,
                 inner=_ClosedMembers({

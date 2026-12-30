@@ -32,7 +32,14 @@
     },
     "executable": {
       "$ref": "common.schema.json#/$defs/executable"
+    },
+    "include_identity": {
+      "description": "Ask a status for the account address (feature account_identity). Valid with action status only; the SDK omits false.",
+      "type": "boolean"
     }
+  },
+  "dependentSchemas": {
+    "include_identity": {"properties": {"action": {"const": "status"}}}
   },
   "if": {
     "properties": {
@@ -317,6 +324,18 @@
               "type": "null"
             }
           ]
+        },
+        "sign_in_ends_at": {
+          "description": "When the plan sign-in ends, UTC in RFC 3339 form, as the status call reported it; it can lie in the past. Only a succeeded status of a Claude plan account carries it, when the CLI reports one.",
+          "type": "string",
+          "format": "date-time",
+          "x-check": "is_nonempty_str"
+        },
+        "account_email": {
+          "description": "Address of the account. Only a succeeded status of a verified plan account that asked with include_identity carries it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254
         },
         "error": {
           "anyOf": [

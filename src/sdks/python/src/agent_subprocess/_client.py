@@ -376,14 +376,16 @@ class Client:
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
 
-    def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float) -> AuthSession:
+    def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float,
+              include_identity: bool = False) -> AuthSession:
         if not isinstance(provider, str) or provider not in _protocol_tables.PROVIDERS:
             raise ValueError("provider must be codex or claude.")
         try:
             _deadline(seconds)
         except WireError as error:
             raise ValueError(error.message) from None
-        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider))
+        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider),
+                           include_identity)
 
     @asynccontextmanager
     async def start_sign_in(
@@ -402,16 +404,25 @@ class Client:
         finally:
             await session.cancel()
 
-    async def _auth_once(self, provider: Provider, action: AuthAction, seconds: float) -> AuthResult:
-        session = self._auth(provider, action, None, seconds)
+    async def _auth_once(self, provider: Provider, action: AuthAction, seconds: float,
+                         include_identity: bool = False) -> AuthResult:
+        session = self._auth(provider, action, None, seconds, include_identity)
         try:
             return await session.wait()
         finally:
             await session.cancel()
 
-    async def auth_status(self, provider: Provider, *, deadline_seconds: float = 15) -> AuthResult:
-        """Read account and subscription eligibility without refreshing credentials."""
-        return await self._auth_once(provider, "status", deadline_seconds)
+    async def auth_status(
+        self, provider: Provider, *, include_identity: bool = False, deadline_seconds: float = 15,
+    ) -> AuthResult:
+        """Read account and subscription eligibility without refreshing credentials.
+
+        `include_identity=True` also asks for `account_email` of a verified plan account.
+        The address is personal data: it is in no `repr`, but your code must keep it safe.
+        """
+        if not isinstance(include_identity, bool):
+            raise TypeError("include_identity must be a bool.")
+        return await self._auth_once(provider, "status", deadline_seconds, include_identity)
 
     async def sign_out(self, provider: Provider, *, deadline_seconds: float = 30) -> AuthResult:
         """Sign out through the installed CLI and verify the resulting snapshot."""

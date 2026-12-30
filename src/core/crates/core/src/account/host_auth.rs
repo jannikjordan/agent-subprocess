@@ -82,6 +82,7 @@ pub struct Request {
     seconds: f64,
     executable: Option<Vec<String>>,
     method: Option<Method>,
+    include_identity: bool,
 }
 
 impl Request {
@@ -99,6 +100,7 @@ impl Request {
             "method",
             "deadline_seconds",
             "executable",
+            "include_identity",
         ];
         if !frame.keys().all(|key| keys.contains(&key.as_str())) {
             return None;
@@ -115,7 +117,13 @@ impl Request {
             (Action::SignIn, None) | (_, Some(_)) => return None,
             (_, None) => None,
         };
+        let include_identity = match (id.action, frame.get("include_identity")) {
+            (_, None) => false,
+            (Action::Status, Some(value)) => value.as_bool()?,
+            (_, Some(_)) => return None,
+        };
         Some(Self {
+            include_identity,
             seconds: protocol::deadline(&frame).ok()?,
             executable: protocol::executable(frame.get("executable")).ok()?,
             method,
@@ -157,6 +165,16 @@ impl Event<'_> {
         result["status"] = json!(snapshot.status.name());
         result["plan"] = json!(snapshot.plan);
         result["cancellation"] = json!(cancellation);
+        // Only a status that succeeded tells more than the plan.
+        if self.identity.action == Action::Status && error.is_none() {
+            let details = snapshot.details;
+            if let Some(ends_at) = details.ends_at {
+                result["sign_in_ends_at"] = json!(ends_at);
+            }
+            if let Some(email) = details.email {
+                result["account_email"] = json!(email);
+            }
+        }
         let route = public::Route {
             provider: self.identity.provider,
             action: self.identity.action,
@@ -229,6 +247,7 @@ struct Snapshot {
     status: Status,
     auth_source: Option<crate::account::auth::AuthSource>,
     plan: Option<&'static str>,
+    details: crate::account::auth::SignInDetails,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -568,6 +587,34 @@ pub(crate) async fn inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_status_takes_include_identity() {
+        for (action, value, expected) in [
+            ("status", None, Some(false)),
+            ("status", Some(json!(false)), Some(false)),
+            ("status", Some(json!(true)), Some(true)),
+            ("status", Some(json!("true")), None),
+            ("status", Some(json!(null)), None),
+            ("sign_out", Some(json!(true)), None),
+            ("sign_in", Some(json!(false)), None),
+        ] {
+            let mut frame = json!({
+                "type": "auth", "auth_id": "a", "provider": "claude", "action": action,
+                "deadline_seconds": 10,
+            });
+            if action == "sign_in" {
+                frame["method"] = json!("gui");
+            }
+            if let Some(value) = value {
+                frame["include_identity"] = value;
+            }
+            let frame = frame.as_object().unwrap().clone();
+            let id = Identity::parse(frame.clone()).unwrap();
+            let parsed = Request::parse(&id, frame).map(|request| request.include_identity);
+            assert_eq!(parsed, expected, "{action}");
+        }
+    }
 
     #[test]
     fn gui_auth_cleanup_protocol_and_cancel_win_in_order() {

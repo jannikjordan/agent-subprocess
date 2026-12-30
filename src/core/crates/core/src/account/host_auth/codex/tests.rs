@@ -56,6 +56,7 @@ async fn browser_rpc_accepts_qualified_callback_and_verifies_account() {
                 &Exchange {
                     action: Action::SignIn,
                     method: Some(Method::Browser),
+                    include_identity: false,
                     deadline: Instant::now() + Duration::from_secs(3),
                     stop: &stop,
                     emit: &|event| {
@@ -190,6 +191,7 @@ async fn saturated_writer_cancels_the_provider_without_publishing_a_challenge() 
                 &Exchange {
                     action: Action::SignIn,
                     method: Some(Method::Device),
+                    include_identity: false,
                     deadline,
                     stop: &stop,
                     emit: &|event| {
