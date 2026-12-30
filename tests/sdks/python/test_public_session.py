@@ -369,6 +369,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 await self.round_trip(provider)
 
     async def round_trip(self, provider):
+        self.withhold_credit()
         script = Script(provider, features=("interactive", "interactive_permission_modes"))
         script.steps.extend([_READ, _READ])  # Wait for send before reporting readiness.
         script.state()
