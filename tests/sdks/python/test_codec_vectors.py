@@ -54,7 +54,7 @@ def _with_credit(decoder, raw):
         return decoder.accept(raw)
     if frame.get("kind") == "command_result":
         decoder.command_sent(frame["data"]["command_id"], False)
-    elif frame.get("type") == "finished" and decoder.barrier is None:
+    elif frame.get("type") == "finished" and "session" in frame and decoder.barrier is None:
         session, error = frame["session"], frame["session"]["error"]
         decoder.accept(json.dumps({
             "type": "commands_done", "session_ref": session["session_ref"], "provider": session["provider"],
