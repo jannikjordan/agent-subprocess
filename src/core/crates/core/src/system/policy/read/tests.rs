@@ -1,0 +1,174 @@
+use super::*;
+use crate::system::platform::TemporaryDirectory;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+
+const PATH: &[&str] = &["etc", "agent-subprocess", "policy.toml"];
+
+/// A temporary root that this user owns, standing in for `/` and root.
+struct Root {
+    /// Removes the tree when the test ends.
+    _directory: TemporaryDirectory,
+    base: PathBuf,
+}
+
+impl Root {
+    fn new() -> Self {
+        let directory = TemporaryDirectory::new().unwrap();
+        // The alias `/var` of macOS is a link, which the walk refuses.
+        let base = fs::canonicalize(directory.path()).unwrap();
+        let root = Self { _directory: directory, base };
+        root.chmod("", 0o755);
+        root
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.base.join(relative)
+    }
+
+    fn folder(&self, relative: &str) {
+        let mut built = PathBuf::new();
+        for part in relative.split('/') {
+            built.push(part);
+            let path = self.base.join(&built);
+            if !path.exists() {
+                fs::create_dir(&path).unwrap();
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn write(&self, text: &str) {
+        self.folder("etc/agent-subprocess");
+        let path = self.path("etc/agent-subprocess/policy.toml");
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fn chmod(&self, relative: &str, mode: u32) {
+        fs::set_permissions(self.path(relative), fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn read_as(&self, owner: u32) -> Result<Option<bool>, io::ErrorKind> {
+        let root = open_search_root(&self.base).unwrap();
+        read_at(root, PATH, owner).map_err(|error| error.kind())
+    }
+
+    fn read(&self) -> Result<Option<bool>, io::ErrorKind> {
+        // SAFETY: getuid takes no arguments.
+        self.read_as(unsafe { libc::getuid() })
+    }
+}
+
+#[test]
+fn the_file_turns_the_mode_on_or_off() {
+    for (text, expected) in [("local_only = true\n", true), ("# note\nlocal_only = false\n", false)] {
+        let root = Root::new();
+        root.write(text);
+        assert_eq!(root.read(), Ok(Some(expected)), "{text}");
+    }
+}
+
+#[test]
+fn absent_only_below_verified_folders() {
+    for folders in ["", "etc", "etc/agent-subprocess"] {
+        let root = Root::new();
+        if !folders.is_empty() {
+            root.folder(folders);
+        }
+        assert_eq!(root.read(), Ok(None), "{folders}");
+    }
+    // The same missing file in a folder others may write is not "no policy".
+    let root = Root::new();
+    root.folder("etc/agent-subprocess");
+    root.chmod("etc/agent-subprocess", 0o775);
+    assert!(root.read().is_err());
+}
+
+#[test]
+fn a_damaged_file_is_refused() {
+    let long = format!("local_only = true\n#{}", "x".repeat(5000));
+    for text in [
+        "",
+        "local_only = \"true\"\n",
+        "local_only = 1\n",
+        "local_only = true\nother = false\n",
+        "local_only = true\nlocal_only = false\n",
+        "[table]\nlocal_only = true\n",
+        long.as_str(),
+    ] {
+        let root = Root::new();
+        root.write(text);
+        assert!(root.read().is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn a_foreign_owner_or_write_of_others_is_refused() {
+    for relative in ["", "etc", "etc/agent-subprocess", "etc/agent-subprocess/policy.toml"] {
+        for mode in [0o775, 0o757] {
+            let root = Root::new();
+            root.write("local_only = false\n");
+            root.chmod(relative, mode);
+            assert!(root.read().is_err(), "{relative} {mode:o}");
+        }
+    }
+    let root = Root::new();
+    root.write("local_only = false\n");
+    // SAFETY: getuid takes no arguments.
+    assert!(root.read_as(unsafe { libc::getuid() }.wrapping_add(1)).is_err());
+}
+
+#[test]
+fn an_unreadable_file_or_folder_is_refused() {
+    // SAFETY: getuid takes no arguments. Root reads regardless of the mode.
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    for relative in ["etc/agent-subprocess/policy.toml", "etc/agent-subprocess"] {
+        let root = Root::new();
+        root.write("local_only = false\n");
+        root.chmod(relative, 0o000);
+        assert!(root.read().is_err(), "{relative}");
+        root.chmod(relative, 0o755);
+    }
+}
+
+#[test]
+fn a_link_or_a_non_file_is_refused() {
+    let root = Root::new();
+    root.write("local_only = false\n");
+    let file = root.path("etc/agent-subprocess/policy.toml");
+    let target = root.path("etc/target.toml");
+    fs::rename(&file, &target).unwrap();
+    symlink(&target, &file).unwrap();
+    assert!(root.read().is_err(), "linked file");
+    fs::remove_file(&target).unwrap();
+    assert!(root.read().is_err(), "dangling link");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(root.read().is_err(), "a folder in its place");
+
+    let root = Root::new();
+    root.folder("real/agent-subprocess");
+    symlink(root.path("real"), root.path("etc")).unwrap();
+    assert!(root.read().is_err(), "linked folder");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_that_grants_anything_is_refused() {
+    for relative in ["etc/agent-subprocess", "etc/agent-subprocess/policy.toml"] {
+        let root = Root::new();
+        root.write("local_only = false\n");
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow write"])
+            .arg(root.path(relative))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.read().is_err(), "{relative}");
+    }
+}
+

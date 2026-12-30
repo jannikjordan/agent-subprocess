@@ -15,6 +15,9 @@ The core's check of a run can raise `RunSettingError` before a run starts. See [
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `cli_missing` | No usable provider CLI or the override is missing | [Install](installers.md) or check the executable path |
+| `local_only_refused` | [Local calls only](local-only.md) does not offer this function | Read the reason; turn the option off where you may |
+| `local_only_required` | `require_local_only` without a host policy that turns the mode on | Set the [policy file](local-only.md#turn-it-on) |
+| `policy_invalid` | The policy file cannot be read or trusted | Fix its owner, mode or content |
 | `invalid_request` | Invalid request value, selector, retention pair or reply | Check [request fields](requests.md) and offered decisions |
 | `unsupported_setting` | CLI option, profile, host or setting refused | Check [feature eligibility](feature-checks.md) |
 | `permission_denied` | Host denied access, project Codex configuration, or unexpected tool exposure or use | Check the workspace and profile permissions |

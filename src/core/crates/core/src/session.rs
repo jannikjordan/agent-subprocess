@@ -248,6 +248,11 @@ pub(crate) async fn run(
     run_open(id, request, writer, frames, close, stop, start, mode).await;
 }
 
+/// The result of a chat that is refused before it starts.
+pub(crate) fn refuse(writer: &Writer, id: &RunIdentity, failure: Failure) {
+    write_session_result(writer, id, Err(failure.into()), Value::Null, None);
+}
+
 fn write_session_result(
     writer: &Writer,
     id: &RunIdentity,

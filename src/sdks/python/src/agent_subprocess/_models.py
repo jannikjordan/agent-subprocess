@@ -429,6 +429,8 @@ class _Origin:
     core_version: str
     features: tuple[str, ...]
     system: str
+    wishes: tuple[str, ...] = ()  # the client's "local only" members
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)

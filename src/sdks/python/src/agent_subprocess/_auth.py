@@ -317,7 +317,8 @@ class AuthSession:
     """Manage a pending sign-in and consume its single progress stream."""
 
     def __init__(self, core: "CoreLocation", provider: Provider, action: AuthAction,
-                 method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None):
+                 method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None,
+                 wishes: tuple[str, ...] = ()):
         from ._transport.core_transport import CoreTransport
 
         self._deadline = asyncio.get_running_loop().time() + seconds
@@ -325,7 +326,7 @@ class AuthSession:
         self._accept_challenges = True
         self._transport = CoreTransport(
             core, AuthOperation(uuid4().hex, provider, action, method, seconds, executable),
-            self._receive, on_settled=self._finished,
+            self._receive, on_settled=self._finished, wishes=wishes,
         )
         self._consumer = False
         # One per written code, in the order the core answers them.

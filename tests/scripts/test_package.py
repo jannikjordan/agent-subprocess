@@ -399,7 +399,7 @@ class PackageTest(unittest.TestCase):
 
     def test_python_declares_wire_features_only(self):
         features = json.loads(package.CORE_FEATURES.read_text("utf-8"))
-        production = set(features["release"]) - set(features["debug_only"])
+        production = set(features["release"] + features["optional"]) - set(features["debug_only"])
         self.assertLessEqual(DECLARED_FEATURES, production)
 
     def test_feature_skip_accounting_respects_case_evidence_conditions(self):

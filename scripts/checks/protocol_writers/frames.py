@@ -197,7 +197,7 @@ def dispatch(load) -> dict:
     finished_tables = {next(name for name in branch["required"] if name != "type"): f"{branch['x-table']}_FINISHED"
                        for branch in load("finished")["oneOf"]}
     return {"hello": "HELLO", "event": "EVENT", "finished": finished_tables, "auth_event": "AUTH_EVENT", "status": "STATUS",
-            "checked": "CHECKED", "session_event": "SESSION_EVENT", "commands_done": dict(BARRIERS)}
+            "checked": "CHECKED", "local_only": "LOCAL_ONLY", "session_event": "SESSION_EVENT", "commands_done": dict(BARRIERS)}
 
 
 def describe(load, stems: list[str]) -> dict:
@@ -214,6 +214,7 @@ def describe(load, stems: list[str]) -> dict:
         "STATUS_KEY_VALUES": key_values(walker),
         "STATUS": status(walker),
         "CHECKED": walker.table("checked", "", closed=True),
+        "LOCAL_ONLY": walker.table("local-only", "", closed=True),
         "SESSION_EVENT": walker.table("session-event", ""),
         "SESSION_DATA": session_data(walker),
         **commands_done(walker),

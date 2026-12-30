@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/local-only-status.schema.json",
+  "title": "local_only_status",
+  "description": "SDK to core, at most once per process and only when hello lists local_only. Asks whether local calls only is on under the client's two wishes. The core reads the host's policy, answers with a local_only frame and starts no CLI.",
+  "type": "object",
+  "required": ["type", "id"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "local_only_status"},
+    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "local_only": {"type": "boolean"},
+    "require_local_only": {"type": "boolean"}
+  }
+}

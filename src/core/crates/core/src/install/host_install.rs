@@ -24,6 +24,11 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Read by the stdin reader.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
     /// Sent by an SDK that reads the Windows source URLs.
     #[serde(default)]
     windows_install: bool,

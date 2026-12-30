@@ -6,8 +6,10 @@ use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::HelpCache;
 use crate::providers::{Provider, claude_session};
 use crate::rules::evidence;
+use crate::rules::local_only::{Operation, check};
 use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
+use crate::system::policy::LocalOnly;
 use crate::system::process::{CHILD_ENVIRONMENT, Stop, StopReason};
 use crate::wire::protocol::InventoryFrame;
 use serde_json::{Value, json};
@@ -121,16 +123,9 @@ pub(crate) async fn provider_info_for(
     provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
 }
 
-async fn provider_info_with_models(
-    provider: Provider,
-    executable: Option<&[String]>,
-    include_usage: bool,
-    include_models: bool,
-    operation: Option<&str>,
-    stop: &Stop,
-    deadline: Instant,
-) -> ProviderInfo {
-    let mut info = ProviderInfo {
+/// An entry with nothing probed yet.
+fn blank_info(provider: Provider, include_usage: bool) -> ProviderInfo {
+    ProviderInfo {
         provider,
         executable: None,
         version: None,
@@ -153,7 +148,19 @@ async fn provider_info_with_models(
             "not_requested"
         },
         error: None,
-    };
+    }
+}
+
+async fn provider_info_with_models(
+    provider: Provider,
+    executable: Option<&[String]>,
+    include_usage: bool,
+    include_models: bool,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    let mut info = blank_info(provider, include_usage);
     if matches!(
         operation,
         Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
@@ -261,37 +268,59 @@ async fn app_tools_facts(
 }
 
 /// Probe both providers concurrently and return their entries.
-pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
+pub(crate) async fn inventory(
+    request: InventoryFrame,
+    stop: &Stop,
+    start: Instant,
+    local_only: LocalOnly,
+) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
+    let claude_operation = if request.operation_facts_v1 {
+        Some("auth_with_gui")
+    } else {
+        request.operation.as_deref()
+    };
+    let entry = |provider, executable, operation| {
+        admitted_entry(local_only, provider, executable, &request, operation, stop, deadline)
+    };
     let (codex, claude) = tokio::join!(
-        provider_info_with_models(
-            Provider::Codex,
-            request.codex.as_deref(),
-            request.include_usage,
-            request.include_models,
-            request.operation.as_deref(),
-            stop,
-            deadline
-        ),
-        provider_info_with_models(
-            Provider::Claude,
-            request.claude.as_deref(),
-            request.include_usage,
-            request.include_models,
-            if request.operation_facts_v1 {
-                Some("auth_with_gui")
-            } else {
-                request.operation.as_deref()
-            },
-            stop,
-            deadline
-        ),
+        entry(Provider::Codex, request.codex.as_deref(), request.operation.as_deref()),
+        entry(Provider::Claude, request.claude.as_deref(), claude_operation),
     );
     let mut entries = vec![codex, claude];
     for entry in &mut entries {
         entry.model_names = request.model_names;
     }
     entries
+}
+
+/// One provider's entry. A provider the mode does not offer is reported as
+/// refused without being started.
+async fn admitted_entry(
+    local_only: LocalOnly,
+    provider: Provider,
+    executable: Option<&[String]>,
+    request: &InventoryFrame,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    let extra_arguments = executable.is_some_and(|words| words.len() > 1);
+    if let Err(failure) = check(local_only, provider, Operation::Probe { extra_arguments }) {
+        let mut info = blank_info(provider, request.include_usage);
+        info.error = Some(failure);
+        return info;
+    }
+    provider_info_with_models(
+        provider,
+        executable,
+        request.include_usage,
+        request.include_models,
+        operation,
+        stop,
+        deadline,
+    )
+    .await
 }
 
 /// The probes ran before `failure`, so their success no longer holds. Every
@@ -381,6 +410,11 @@ pub fn finish_inventory(
 
 /// The inventory answer to an invalid `list_providers` frame.
 pub fn invalid_inventory() -> Vec<Value> {
+    failed_inventory(&Failure::unreadable_frame())
+}
+
+/// An entry per provider that carries only `failure`: nothing was probed.
+pub(crate) fn failed_inventory(failure: &Failure) -> Vec<Value> {
     Provider::ALL
         .iter()
         .map(|provider| {
@@ -393,7 +427,7 @@ pub fn invalid_inventory() -> Vec<Value> {
                 "plan": null,
                 "limits": [],
                 "usage_status": "not_requested",
-                "error": Failure::unreadable_frame().to_json(),
+                "error": failure.to_json(),
             })
         })
         .collect()

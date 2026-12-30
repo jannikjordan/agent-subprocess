@@ -10,6 +10,7 @@ from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
 from .._install import InstallOperation
+from .._codec.check import LOCAL_ONLY_FEATURE, OLD_CORE_WITHOUT_LOCAL_ONLY
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
 from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
@@ -96,6 +97,10 @@ class Handshake:
 
     def _on_hello(self, hello: Hello) -> None:
         assert self._process is not None
+        if self._wishes and LOCAL_ONLY_FEATURE not in hello.features:
+            # Before `hello_at`: a failed handshake counts only while no hello does.
+            self._fail_handshake(RunError("local_only_refused", OLD_CORE_WITHOUT_LOCAL_ONLY))
+            return
         self._facts.hello_at = self._now()
         if not self._evaluate().greeted or self._greeted or self._settled.done():
             return
@@ -144,6 +149,8 @@ class Handshake:
                 return
             self._request = selected
             self._opening_hello = hello
+        if self._wishes and not self._opt_in(self._wishes, "local only"):
+            return
         self._unsent = False  # before the write: one that raises may have delivered the request
         self._process.requested = True  # type: ignore[union-attr]
         self._send_request(budget)
@@ -151,13 +158,16 @@ class Handshake:
             self.cancel()  # a cancel that came while the handshake finished
 
     def _opt_in(self, names: tuple[str, ...], request: str) -> bool:
-        """Add the members the core's hello allows to the waiting request frame."""
-        assert isinstance(self._request, RequestFrame)
+        """Add members the core's hello allows to the waiting request frame."""
+        assert self._request is not None
         extension = "".join(f',"{name}":true' for name in names).encode() + b"}\n"
         if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
             self._frame_error(WireError("invalid_request", f"The {request} request is too large."))
             return False
-        self._request.data[-2:] = extension
+        if isinstance(self._request, bytes):
+            self._request = self._request[:-2] + extension
+        else:
+            self._request.data[-2:] = extension
         return True
 
     def _log_hello(self, hello: Hello) -> None:
