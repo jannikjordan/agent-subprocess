@@ -302,8 +302,7 @@ pub(crate) async fn run(
     };
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
-            .persistent(request.persistent, request.resume_session_id.as_deref())
-            .one_session(local_only != LocalOnly::Off)
+            .persistent(request.persistent, request.resume_session_id.as_deref()).one_session(local_only != LocalOnly::Off)
             .collect_usage(request.run_usage)
             .expect_max_turns(request.max_turns),
         answer_bytes: 0,
