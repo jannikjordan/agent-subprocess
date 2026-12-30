@@ -655,6 +655,40 @@ internal static class Frames
         new Rule("member", "id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))),
     ]);
 
+    public static readonly Table LocalOnly = new Table(new Dictionary<string, Field>
+    {
+        ["type"] = new(new("is_str"), Unique: true),
+        ["id"] = new(new("is_str"), Unique: true),
+        ["on"] = new(new("is_bool"), Unique: true),
+        ["source"] = new(new("optional", new Check("one_of", "policy", "client")), Unique: true),
+        ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
+        {
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "local_only_required", "local_only_refused", "policy_invalid", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
+            ["tool"] = new(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}"), Required: false),
+            ["reason"] = new(new("is_nonempty_str"), Required: false),
+            ["remedy"] = new(new("is_nonempty_str"), Required: false),
+            ["resets_at"] = new(new("is_nonempty_str"), Required: false),
+            ["message"] = new(new("is_nonempty_str")),
+        }, Rules:
+        [
+            new Rule("if", new Rule("requires", "tool"), new Rule("member", "code", new Rule("in", "invalid_request", "unsupported_setting", "permission_denied", "image_generation_failed", "quota_exceeded")), new Rule("if", new Rule("member", "code", new Rule("in", "limit_unsupported")), new Rule("all", new Rule("requires", "remedy"), new Rule("not", new Rule("requires", "reason"))), new Rule("all", new Rule("not", new Rule("requires", "remedy")), new Rule("if", new Rule("requires", "reason"), new Rule("one", new Rule("all", new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("all", new Rule("member", "code", new Rule("in", "provider_error")), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout")))), new Rule("all"))))),
+            new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
+            new Rule("if", new Rule("requires", "resets_at"), new Rule("requires", "tool"), new Rule("all")),
+            new Rule("if", new Rule("requires", "reason"), new Rule("requires", "tool", "remedy"), new Rule("all")),
+            new Rule("if", new Rule("requires", "resets_at"), new Rule("all", new Rule("member", "code", new Rule("in", "quota_exceeded")), new Rule("member", "tool", new Rule("in", "image_generation"))), new Rule("all")),
+        ]), Unique: true),
+        ["functions"] = new(new("is_list"), Inner: new Items(new Table(new Dictionary<string, Field>
+        {
+            ["name"] = new(new("is_str"), Unique: true),
+            ["state"] = new(new("one_of", "closed_by_switch", "closed_no_call", "not_checked"), Unique: true),
+            ["reason"] = new(new("is_str"), Unique: true),
+        }, Closed: true)), Unique: true),
+    }, Closed: true, Rules:
+    [
+        new Rule("member", "type", new Rule("in", "local_only")),
+        new Rule("member", "id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))),
+    ]);
+
     public static readonly Table SessionEvent = new Table(new Dictionary<string, Field>
     {
         ["session_ref"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
@@ -1157,6 +1191,7 @@ internal static class Frames
         ["auth_event"] = AuthEvent,
         ["status"] = Status,
         ["checked"] = Checked,
+        ["local_only"] = LocalOnly,
         ["session_event"] = SessionEvent,
     };
 
