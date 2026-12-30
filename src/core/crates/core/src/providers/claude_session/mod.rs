@@ -27,6 +27,7 @@ mod file_scope;
 pub(crate) mod guarded;
 mod handoff;
 pub(crate) mod images;
+pub(crate) mod proof;
 mod prompt;
 mod provider_turns;
 mod cli_lane;
