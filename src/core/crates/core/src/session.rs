@@ -7,11 +7,14 @@ mod cli_turns;
 mod commands;
 mod compaction;
 mod dispatch;
+mod drive;
 mod driver;
 mod events;
 mod gate;
+mod lifecycle;
 pub(crate) mod one_turn;
 mod prepare;
+mod provider_events;
 mod request;
 #[cfg(debug_assertions)]
 mod scripted;
@@ -19,6 +22,7 @@ pub(crate) mod transport;
 mod tree_events;
 mod trees;
 mod turns;
+mod write_attempt;
 
 use commands::write_command_result;
 use dispatch::WritingApproval;
@@ -26,6 +30,8 @@ pub(crate) use dispatch::{ApprovalWrite, Replacement};
 use driver::{Interrupt, Session, Turn};
 pub(crate) use events::{Control, ProviderEvent, ProviderEvents};
 use gate::{ProviderState, WriterClaim, cancels_one};
+use lifecycle::run_open;
+use write_attempt::attempt_reply;
 use one_turn::Mode;
 pub(crate) use request::OpenSession;
 use prepare::{Prepared, prepare};
@@ -242,148 +248,6 @@ pub(crate) async fn run(
     run_open(id, request, writer, frames, close, stop, start, mode).await;
 }
 
-// Keep typed tests on the same adapter preparation, driver and cleanup path as stdio.
-#[allow(clippy::too_many_arguments)]
-async fn run_open(
-    id: RunIdentity,
-    request: Result<OpenSession>,
-    writer: &Writer,
-    mut frames: mpsc::Receiver<Inbound>,
-    mut close: watch::Receiver<Option<String>>,
-    stop: &Stop,
-    start: Instant,
-    mut mode: Mode<'_>,
-) {
-    let prepared = prepare(
-        &id, request, writer, &mut frames, &mut close, stop, start, &mut mode,
-    )
-    .await;
-    let (outcome, native_id, auth_source) = match prepared {
-        Ok(Some(prepared)) => {
-            let Prepared {
-                adapter,
-                request,
-                startup,
-                claim,
-                modes,
-            } = prepared;
-            let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
-            let gate = Arc::new(Mutex::new(ProviderState {
-                policy: request.approval_policy.clone(),
-                provider: Some(id.provider),
-                ledger: authority::Ledger::for_session(id.provider, &request),
-                ..ProviderState::default()
-            }));
-            let mut transport = adapter.start(
-                &request,
-                ProviderEvents {
-                    collect_usage: mode.one_turn().is_some_and(one_turn::State::collect_usage),
-                    #[cfg(test)]
-                    test_hold: transport::TEST_APPROVAL_HOLD.try_with(Clone::clone).ok(),
-                    claim: Arc::clone(&claim),
-                    events: events_tx,
-                    gate: gate.clone(),
-                    approvals: Arc::new(Semaphore::new(protocol::WRITER_QUEUE + 1)),
-                    cli_places: writer.cli_places(),
-                    stop: stop.clone(),
-                    close: close.clone(),
-                },
-                startup,
-            );
-            transport.permission_modes = modes;
-            #[cfg(debug_assertions)]
-            if transport.trace_cleanup {
-                writer.observe_session_cleanup(false);
-            }
-            let ((arm, deadlines), (elapsed, mut alarms)) = (watch::channel(None), mpsc::channel(1));
-            let timer = tokio::spawn(run_timer(deadlines, elapsed));
-            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup, mode.reborrow());
-            let outcome = session
-                .drive(
-                    &mut frames,
-                    &mut close,
-                    &mut events,
-                    &arm,
-                    &mut alarms,
-                    stop,
-                )
-                .await;
-            let now = Instant::now();
-            let mut drain_deadline = now + CLOSE_GRACE;
-            if let Some(run) = session.mode.one_turn_mut() {
-                if outcome.is_ok() && !stop.is_set() {
-                    drain_deadline = run.codex_drain_deadline(now).unwrap_or(drain_deadline);
-                }
-                run.set_close_verdict_deadline(drain_deadline);
-            }
-            let outcome = session
-                .drain(
-                    outcome,
-                    &mut frames,
-                    &close,
-                    &mut events,
-                    stop,
-                    drain_deadline,
-                )
-                .await;
-            for task in transport.tasks.into_iter().chain([timer]) {
-                task.abort();
-                let _ = task.await;
-            }
-            let outcome = outcome.and(session.finish_provider(&mut events));
-            let pending_error = outcome
-                .as_ref()
-                .err()
-                .cloned()
-                .unwrap_or_else(provider_exit);
-            session.reject_send(&pending_error);
-            let turn_outcome = if outcome
-                .as_ref()
-                .is_err_and(|failure| failure.code != "cancelled")
-            {
-                "failed"
-            } else {
-                "interrupted"
-            };
-            session.end_turns(turn_outcome, &pending_error);
-            let outcome = if let Some(cleanup) = transport.cleanup {
-                let cleaned = cleanup.await;
-                #[cfg(debug_assertions)]
-                if transport.trace_cleanup {
-                    writer.observe_session_cleanup(true);
-                }
-                outcome.and(cleaned)
-            } else {
-                outcome
-            };
-            let cleanup_deadline = session
-                .gate
-                .lock()
-                .unwrap()
-                .graceful_close_deadline
-                .unwrap_or_else(Instant::now);
-            let cleanup = crate::system::process::settle_operation(cleanup_deadline).await;
-            let outcome = outcome.and(cleanup).and(claim.release());
-            let outcome = if stop.reason() == Some(StopReason::Invalid) {
-                Err(invalid())
-            } else {
-                outcome
-            };
-            #[cfg(debug_assertions)]
-            let outcome = outcome.and(transport.admission_dir.as_deref().map_or(Ok(()), |dir| {
-                scripted::record_admitted(dir, &session.commands)
-            }));
-            let auth_source = session.gate.lock().unwrap().account.source();
-            (outcome, session.native_id, auth_source)
-        }
-        Ok(None) => (Ok(()), Value::Null, None),
-        Err(error) => (Err(error), Value::Null, None),
-    };
-    if mode.complete(outcome.as_ref().err()) {
-        return;
-    }
-    write_session_result(writer, &id, outcome, native_id, auth_source);
-}
 fn write_session_result(
     writer: &Writer,
     id: &RunIdentity,
