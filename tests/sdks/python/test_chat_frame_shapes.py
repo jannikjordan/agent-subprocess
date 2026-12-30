@@ -27,7 +27,9 @@ def frame(executable=None, **settings) -> dict:
     fields = {"provider": "codex", "cwd": WORK, "workspace_trusted": True, **settings}
     operation = SessionOperation("s1", SessionRequest(**fields), executable)
     operation.check_frame()  # reads the settings once, as before every chat
-    return json.loads(operation.frame())
+    sent = json.loads(operation.frame())
+    assert sent.pop("event_window")  # every chat asks for one; the sizes are the runner's
+    return sent
 
 
 class ChatFrameShapeTest(unittest.TestCase):
