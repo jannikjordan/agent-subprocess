@@ -112,4 +112,5 @@ fn install_refusal(id: &RunIdentity, failure: &Failure) -> Value {
 }
 
 #[cfg(test)]
+#[path = "admission/tests.rs"]
 mod tests;
