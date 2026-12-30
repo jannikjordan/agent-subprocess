@@ -124,6 +124,46 @@ if frame.keys() & {"text", "usage"}: pass
             self.assertEqual(sdk_rules.brace_lines(text, words), {1, 2, 3, 4})
         self.assertEqual(sdk_rules.brace_lines('type Provider = "codex" | "claude";\nconst P = "codex";\nsend("codex");', words), set())
 
+    def test_planted_limits(self):
+        python = """_MOST = 64 * 1024
+if len(value) > _MOST: pass
+if not 0 < count <= 4: pass
+if len(value) > MAX_PROMPT_BYTES or index > 1: pass
+"""
+        self.assertEqual(sdk_rules.python_limits(python), {2, 3})
+        for text in ("if (value.Length > 4) {}", "if (value.length >= 1_048_576) {}", "if (64 < count) {}"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_limits(text), {1})
+        self.assertEqual(sdk_rules.brace_limits("Func<int> f = x => 4; if (count > 0 && a << 8 != 0) {}"), set())
+
+    def test_planted_texts(self):
+        python = """raise ValueError("Attach at most four images.")
+raise _bad_request(f"The {name} is too long.")
+return RunError("core_error", "The core stopped early.")
+raise ValueError(tables.INPUT_MESSAGES["image_count"])
+log("Not an error text.")
+"""
+        self.assertEqual(sdk_rules.python_texts(python), {1, 2, 3})
+        for text in ('throw new ArgumentException("Attach at most four images.");',
+                     'throw new Error(`Attach at most ${count} images.`);'):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_texts(text), {1})
+        self.assertEqual(sdk_rules.brace_texts('throw new ArgumentNullException(nameof(value));'), set())
+
+    def test_planted_lines_are_found_in_every_language(self):
+        files = {"python/a.py": 'if len(v) > 9: raise ValueError("Too many values.")\n',
+                 "csharp/A.cs": 'if (v.Length > 9) throw new ArgumentException("Too many values.");\n',
+                 "typescript/a.ts": 'if (v.length > 9) throw new Error("Too many values.");\n'}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in files.items():
+                path = root / "src/sdks" / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+            for kind in ("limits", "texts"):
+                with self.subTest(kind):
+                    self.assertEqual(len(sdk_rules.check(root, {}, kind)), len(files))
+
     def test_generated_and_stale(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

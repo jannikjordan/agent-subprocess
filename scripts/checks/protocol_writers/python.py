@@ -37,6 +37,7 @@ def sdk_lines(load) -> list[str]:
                       ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
         lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
+    lines += input_message_lines(load)
     lines += run_request_lines(load)
     lines += opt_in_lines(load)
     lines += chat_request_lines(load)
@@ -44,6 +45,19 @@ def sdk_lines(load) -> list[str]:
     lines += policy_reply_lines(load)
     lines += status_query_lines(load)
     return lines
+
+
+def input_message_lines(load) -> list[str]:
+    """The refusals of input values that an SDK raises before it starts a core, each with one home,
+    and the size from which a check frame carries a text as its length."""
+    run, chat = load("run")["x-run-check"], load("open-session")["x-chat-check"]
+    messages = load("common")["x-sdk-input-messages"] | {
+        name: run[name] for name in ("provider", "provider_launch", "permission_profile")}
+    messages["approval_mode"] = chat["mode_identifier"]
+    long_text = next(shape for shape in load("check")["$defs"]["marker"]["oneOf"]
+                     if "$long" in shape.get("properties", {}))
+    return ["INPUT_MESSAGES = {", *(f"    {name!r}: {text!r}," for name, text in messages.items()), "}",
+            f"CHECK_LONG_BYTES = {long_text['properties']['$long']['minimum'] - 1}"]
 
 
 def run_request_lines(load) -> list[str]:

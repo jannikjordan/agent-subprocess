@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from ._image_input import ImageInput, snapshot_images
-from ._protocol_tables import MAX_PROMPT_BYTES, STATUS_OF_CODE
+from ._protocol_tables import INPUT_MESSAGES, MAX_PROMPT_BYTES, STATUS_OF_CODE
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
@@ -56,7 +56,7 @@ class Prompt:
     def __post_init__(self) -> None:
         images = snapshot_images(self.images)
         if images and not (isinstance(self.content, str) and _text_for_images(self.content)):
-            raise ValueError("Supply nonempty text without NUL characters with images.")
+            raise ValueError(INPUT_MESSAGES["image_text"])
         object.__setattr__(self, "images", images)
 
     __setstate__ = _restore_slots
@@ -75,7 +75,7 @@ class Prompt:
         with path.open("rb") as source:
             content = source.read(MAX_PROMPT_BYTES + 1)
         if len(content) > MAX_PROMPT_BYTES:
-            raise ValueError("The prompt exceeds the 1 MiB limit.")
+            raise ValueError(INPUT_MESSAGES["prompt_file_size"])
         return cls(content.decode("utf-8"), images=images)
 
 

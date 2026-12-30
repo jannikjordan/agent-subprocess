@@ -55,7 +55,7 @@ def _argv(executable: object) -> list[str]:
     )
     argv = [_path_text(item, "executable") for item in items]
     if not argv or not argv[0]:
-        raise _bad_request("The executable override needs a nonempty path.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["executable_path"])
     return argv
 
 
@@ -68,8 +68,8 @@ def _optional_text(value: object, what: str) -> str | None:
 def _provider(value: object, *, launch: bool = False) -> Provider:
     if not isinstance(value, str) or value not in _PROVIDERS:
         if launch:
-            raise WireError("unsupported_setting", "Choose the codex or claude provider.")
-        raise _bad_request("The provider must be codex or claude.")
+            raise WireError("unsupported_setting", _protocol_tables.INPUT_MESSAGES["provider_launch"])
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["provider"])
     return value  # type: ignore[return-value]
 
 
@@ -94,5 +94,5 @@ def _encode(frame: dict[str, Any]) -> bytes:
 
 def _outbound_line(data: bytes) -> bytes:
     if len(data) + 1 > MAX_OUTBOUND_FRAME_BYTES:
-        raise _bad_request("The request exceeds the 8 MiB frame limit.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["frame_limit"])
     return data + b"\n"

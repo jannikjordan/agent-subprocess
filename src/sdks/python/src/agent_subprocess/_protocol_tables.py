@@ -175,6 +175,41 @@ MAX_IMAGE_BYTES = 1048576
 MAX_IMAGE_COUNT = 4
 MAX_IMAGE_BASE64_BYTES = 1572864
 APP_TOOLS_PERMISSION = 'app_tools'
+INPUT_MESSAGES = {
+    'image_bytes': 'An image must contain between 1 byte and 1 MiB.',
+    'image_count': 'Attach at most four images.',
+    'image_total': 'The encoded images exceed the 1.5 MiB limit.',
+    'image_object': 'Images must be bounded ImageInput objects.',
+    'image_text': 'Supply nonempty text without NUL characters with images.',
+    'prompt_file_size': 'The prompt exceeds the 1 MiB limit.',
+    'prompt_rejected': 'The prompt or image attachments are invalid.',
+    'executables': 'Use a trusted codex or claude command with an absolute executable path.',
+    'executable_path': 'The executable override needs a nonempty path.',
+    'inventory_operation': 'operation must be run, interactive or auth.',
+    'question_operation': 'operation must be run or interactive.',
+    'native_tools_operation': 'native_tools requires operation="run" or operation="interactive".',
+    'run_features': 'selected must be a tuple of registered run feature names.',
+    'features': 'selected must be a tuple of registered feature names.',
+    'session_resume': 'Invalid session or resume selector.',
+    'permissions_selector': 'Invalid permissions selector.',
+    'approval_mode_selector': 'Invalid approval_mode selector.',
+    'auth_provider': 'provider must be codex or claude.',
+    'auth_method': 'method must be browser, code, device, gui or terminal.',
+    'run_id': 'The run ID must be 1 to 128 safe characters.',
+    'session_ref': 'The session reference must be 1 to 128 safe characters.',
+    'acknowledgement': 'The full-access acknowledgement must be true or false.',
+    'command_id': 'The command ID must be 1 to 128 safe characters.',
+    'session_command': 'Unknown session command.',
+    'frame_limit': 'The request exceeds the 8 MiB frame limit.',
+    'request_too_large': 'The {request} request is too large.',
+    'command_too_large': 'The session command is too large.',
+    'payload': 'The request payload must be a strict JSON object within its limits.',
+    'provider': 'The provider must be codex or claude.',
+    'provider_launch': 'Choose the codex or claude provider.',
+    'permission_profile': 'Unknown permission profile.',
+    'approval_mode': 'The approval mode must be an identifier.',
+}
+CHECK_LONG_BYTES = 65536
 RUN_SESSION_DEFAULT = 'ephemeral'
 RUN_SESSION_FIELDS = {'ephemeral': {}, 'persistent': {'session': 'persistent'}}
 RUN_SESSION_ERROR = 'Choose an ephemeral or persistent session.'

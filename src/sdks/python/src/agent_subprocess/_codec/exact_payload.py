@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from .._protocol_tables import INPUT_MESSAGES
 from .errors import _bad_request
 from .json_syntax import (
     _DECODER,
@@ -190,4 +191,4 @@ def _snapshot_exact_object(source: object, byte_limit: int) -> _ExactPayload:
     except Exception:
         # Iterating a custom mapping can execute caller code and raise.
         pass
-    raise _bad_request("The request payload must be a strict JSON object within its limits.")
+    raise _bad_request(INPUT_MESSAGES["payload"])

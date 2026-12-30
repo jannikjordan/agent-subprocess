@@ -71,10 +71,10 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
         raise _bad_request("Supply a Prompt with text for the provider.")
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
-        raise _bad_request("The run ID must be 1 to 128 safe characters.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["run_id"])
     if not isinstance(request.permissions, str):
         code = "invalid_request" if schema is not None else "unsupported_setting"
-        raise WireError(code, "Unknown permission profile.")
+        raise WireError(code, _protocol_tables.INPUT_MESSAGES["permission_profile"])
     opt_ins = run_opt_ins(request)
     if prompt.images:
         opt_ins["images"] = [{"data": base64.b64encode(image.data).decode("ascii")} for image in prompt.images]

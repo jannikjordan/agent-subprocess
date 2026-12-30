@@ -1,9 +1,13 @@
 """Keep the SDKs wrappers: no hand-written code of an SDK may branch on a provider,
-permission, mode, sign-in method or CLI feature. The decision belongs in src/core/.
+permission, mode, sign-in method or CLI feature, hold a limit of its own or word an
+error of its own. Decisions belong in src/core/, limits and texts in src/protocol/.
 
 sdk_rules.json, beside this script, lists the lines that do so today as a count
-per file. The counts may only shrink, down to an empty list. Generated files and
-test code are not read. A line counts when its condition or comparison names one of
+per file, under "decisions", "limits" and "texts". The counts may only shrink. A limit
+or a text stays listed only for a type of the language, the reading of a file the app
+names, the decoding of the core's frames or a missing or outdated core. A limit is a
+number above one that an ordering compares with; a text is a sentence handed to an
+error. Generated files and test code are not read. A line counts when its condition or comparison names one of
 the protocol's own values or asks for a feature; in Python, asking a generated table
 whether it holds a value of the SDK's own is no decision. C# and TypeScript are read
 line by line, not parsed. The check guides reviewers and people who cooperate.
@@ -22,7 +26,13 @@ import gen_protocol_tables as generator  # noqa: E402
 
 ROOT = code_size.ROOT
 SOURCES = ("src/sdks/**/*.py", "src/sdks/**/*.cs", "src/sdks/**/*.ts")
-RULE = "SDKs are wrappers: the decision belongs in src/core/."
+RULES = {
+    "decisions": "SDKs are wrappers: the decision belongs in src/core/.",
+    "limits": "SDKs are wrappers: a limit comes from src/protocol/ through the generator.",
+    "texts": "SDKs are wrappers: an error text comes from src/protocol/ or from the core.",
+}
+# Calls that build an error outside a raise statement.
+ERRORS = frozenset({"_bad_request", "_bad_frame", "RunError", "RunSettingError", "SessionFailure", "WireError"})
 # Names an SDK can only use to decide by what a CLI can do or how a sign-in runs.
 # The names the SDKs give a frame of the core and its parts.
 FRAMES = frozenset({"frame", "raw", "data", "result", "row", "entry", "error", "record"})
@@ -242,8 +252,83 @@ def brace_lines(text: str, words: frozenset) -> set[int]:
             if not line.lstrip().startswith(("//", "*", "/*")) and not re.search(r"\b(?:hello|negotiated|REQUIRED_FEATURES)\b", line) and subject.search(kind.sub("", line)) and branch.search(line)}
 
 
-def found(root: Path, words: frozenset) -> dict[str, list[int]]:
-    """The deciding lines of every hand-written SDK file that has any."""
+def number(node: ast.AST, known: dict[str, float]) -> float | None:
+    """The value of an expression made of numbers and the module's own numeric constants."""
+    if isinstance(node, ast.Constant):
+        return node.value if type(node.value) in (int, float) else None
+    if isinstance(node, ast.Name):
+        return known.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Add, ast.Sub)):
+        left, right = number(node.left, known), number(node.right, known)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        return left + right if isinstance(node.op, ast.Add) else left - right
+    return None
+
+
+def python_limits(text: str) -> set[int]:
+    """The lines that order a value against a number of the SDK's own."""
+    tree = ast.parse(text)
+    known: dict[str, float] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if (value := number(node.value, known)) is not None:
+                known[node.targets[0].id] = value
+    ordering = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+    return {node.lineno for node in ast.walk(tree)
+            if isinstance(node, ast.Compare) and any(isinstance(op, ordering) for op in node.ops)
+            and any(abs(number(part, known) or 0) > 1 for part in (node.left, *node.comparators))}
+
+
+def sentence(node: ast.AST) -> bool:
+    """Whether `node` is written text of more than one word, plain or formatted."""
+    parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+    return any(isinstance(part, ast.Constant) and isinstance(part.value, str) and " " in part.value.strip()
+               for part in parts)
+
+
+def python_texts(text: str) -> set[int]:
+    """The lines that hand a sentence of the SDK's own to an error."""
+    tree = ast.parse(text)
+    raised = {id(node.exc) for node in ast.walk(tree) if isinstance(node, ast.Raise) and node.exc}
+    lines = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        if id(node) in raised or name in ERRORS:
+            values = [*node.args, *(keyword.value for keyword in node.keywords)]
+            lines.update(value.lineno for value in values if sentence(value))
+    return lines
+
+
+def brace_limits(text: str) -> set[int]:
+    """The same for C# and TypeScript, read line by line."""
+    bound = re.compile(r"(?<![<>=-])[<>]=?\s*-?(?:0x[0-9a-fA-F]+|\d[\d_]*)|\b(?:0x[0-9a-fA-F]+|\d[\d_]*)\s*[<>]=?(?![<>=])")
+    return {number_ for number_, line in code_lines(text)
+            if any(int(re.search(r"0x[0-9a-fA-F]+|\d[\d_]*", found_).group().replace("_", ""), 0) > 1
+                   for found_ in bound.findall(line))}
+
+
+def brace_texts(text: str) -> set[int]:
+    """The lines of C# and TypeScript that hand a sentence to an error."""
+    error = re.compile(r"""(?:\bthrow\b|\bnew \w*(?:Exception|Error)\b|\bRefus\w*\().*["'`][^"'`]*\w [^"'`]*["'`]""")
+    return {number_ for number_, line in code_lines(text) if error.search(line)}
+
+
+def code_lines(text: str):
+    """The numbered lines of a C# or TypeScript file that are no comment."""
+    for number_, line in enumerate(text.splitlines(), 1):
+        if not line.lstrip().startswith(("//", "*", "/*")):
+            yield number_, line
+
+
+def found(root: Path, words: frozenset, kind: str = "decisions") -> dict[str, list[int]]:
+    """The lines of one kind in every hand-written SDK file that has any."""
+    python, brace = {"decisions": (lambda text: python_lines(text, words), lambda text: brace_lines(text, words)),
+                     "limits": (python_limits, brace_limits), "texts": (python_texts, brace_texts)}[kind]
     result = {}
     for path in sorted(file for pattern in SOURCES for file in root.glob(pattern)):
         relative = path.relative_to(root).as_posix()
@@ -251,23 +336,23 @@ def found(root: Path, words: frozenset) -> dict[str, list[int]]:
             continue
         text = path.read_text("utf-8-sig")
         if not code_size.generated(text):
-            measure = python_lines if path.suffix == ".py" else brace_lines
-            if lines := measure(text, words):
+            measure = python if path.suffix == ".py" else brace
+            if lines := measure(text):
                 result[relative] = sorted(lines)
     return result
 
 
-def check(root: Path, listed: dict[str, int]) -> list[str]:
-    """Explain every file whose count differs from its exception."""
-    measured = found(root, vocabulary())
+def check(root: Path, listed: dict[str, int], kind: str = "decisions") -> list[str]:
+    """Explain every file whose count of one kind differs from its exception."""
+    measured = found(root, vocabulary(), kind)
     problems = []
     for name in sorted({*measured, *listed}):
         lines, allowed = measured.get(name, []), listed.get(name, 0)
         where = ", ".join(map(str, lines))
         if len(lines) > allowed:
-            problems.extend(f"{name}:{line}: {RULE}" for line in lines)
+            problems.extend(f"{name}:{line}: {RULES[kind]}" for line in lines)
         elif len(lines) < allowed:
-            problems.append(f"{name}: {len(lines)} deciding lines, {allowed} listed, lower the entry")
+            problems.append(f"{name}: {len(lines)} lines of {kind}, {allowed} listed, lower the entry")
     return problems
 
 
@@ -276,10 +361,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = code_size.package.ArgumentParser(prog="sdk_rules.py")
     parser.summary = __doc__
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("check", help="fail when a file decides more or less than its listed exception")
+    commands.add_parser("check", help="fail when a file differs from its listed exceptions")
     parser.parse_args(argv)
     listed = json.loads(Path(__file__).with_name("sdk_rules.json").read_text("utf-8"))
-    problems = check(ROOT, listed)
+    problems = [problem for kind in RULES for problem in check(ROOT, listed.get(kind, {}), kind)]
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0
