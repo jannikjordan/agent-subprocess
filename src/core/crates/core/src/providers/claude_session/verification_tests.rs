@@ -250,6 +250,18 @@ async fn prompt_exchange<const OVERLAPPED: bool>(case: PromptCase) {
                 }}),
             )
             .await;
+            // Sent before `init`, so the stop is repeated once it arrives.
+            assert_eq!(
+                read_frame(&mut lines).await,
+                codec::control("interrupt-1-again-1", "interrupt")
+            );
+            write_frame(
+                &mut stdout,
+                json!({"type":"control_response","response":{
+                    "request_id":"interrupt-1-again-1","subtype":"success"
+                }}),
+            )
+            .await;
             write_frame(
                 &mut stdout,
                 json!({"type":"result","subtype":"error_during_execution",
@@ -537,7 +549,7 @@ async fn configured_stdout_eof_before_close_uses_the_delayed_exit_verdict() {
         let (_control, mut controls) = mpsc::channel(1);
         let (_signal, stop) = process::stop_channel();
         let result = process::with_one_turn_child(
-            (spec, crate::system::process::StartGate::outside_local_only()),
+            (spec, crate::system::process::StartGate::off()),
             &stop,
             Instant::now() + CONTROL_TIMEOUT,
             |input, output| async {

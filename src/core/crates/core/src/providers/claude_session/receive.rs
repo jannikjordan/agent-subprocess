@@ -89,6 +89,7 @@ impl<'a> Connection<'a> {
                     .unwrap_or_else(|| control_deadline(hook_label!("claude-attestation")));
                 self.turns.init();
                 self.observe_init(&frame, deadline)?;
+                self.repeat_lost_interrupt()?;
                 self.publish_inventory(&frame).await?;
             }
             Some("control_response") if self.unassigned_settled(&frame).await? => {}
@@ -107,6 +108,7 @@ impl<'a> Connection<'a> {
                     }
                     turn.interrupt_ack = true;
                 }
+                self.release_unassigned().await?;
             }
             Some("result") if frame.kind() == Kind::Repeat => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
@@ -248,7 +250,7 @@ impl<'a> Connection<'a> {
     pub(super) async fn finish_turn(&mut self) -> Result<()> {
         if let Some(turn) = self.turn.as_mut().filter(|turn| {
             turn.outcome.is_some()
-                && (turn.interrupt.is_none() || turn.interrupt_ack)
+                && turn.stop_answered()
                 && (turn.outcome != Some("completed") || self.verification.is_none())
         }) {
             let outcome = turn.outcome.unwrap();

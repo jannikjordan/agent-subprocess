@@ -7,8 +7,21 @@ mod functions;
 mod tests;
 
 use crate::base::failure::Failure;
+use crate::system::policy::LocalOnly;
 pub(crate) use allowlist::{Operation, Profile, Route, check};
 pub(crate) use functions::rows;
+
+/// The plans whose accounts the mode admits, by their fixed names.
+const PLANS: [&str; 2] = ["pro", "max"];
+
+/// Only personal subscriptions run: an organization's settings can arrive
+/// during startup.
+pub(crate) fn check_plan(local_only: LocalOnly, plan: &str) -> std::result::Result<(), Failure> {
+    if local_only == LocalOnly::Off || PLANS.contains(&plan) {
+        return Ok(());
+    }
+    Err(refused("Claude", "only a Pro or Max subscription is offered"))
+}
 
 /// A function that "local only" does not offer, and the rule that says so.
 pub(crate) fn refused(function: &str, rule: &str) -> Failure {

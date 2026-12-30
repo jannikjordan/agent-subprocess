@@ -112,7 +112,7 @@ SUPPORTED = {
         *CASE,
         operation=one_of("run", "list_providers"),
         request=keys(
-            "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id", "output_schema_json",
+            "provider", "deadline_seconds", "include_usage", "session", "resume_session_id", "output_schema_json",
             "reports", "answer_deltas", "native_tools", "on_unavailable",
             max_used_percent=keys("session", "weekly"), images=keys("data"),
             prompt=keys("text", repeat=keys("text", "count")),
@@ -521,17 +521,6 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         return _requests.RunOperation(run_id, request, executable or str(self.root / "missing-codex"), tags_fit=None)
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class OptInRunOperation(_requests.RunOperation):
-    """A run that carries the case's opt-in fields, synthetic features included."""
-
-    fields: frozenset[str] = frozenset()
-
-    def prepare(self, seconds, host_cwd=None):
-        frame, _ = _requests.RunOperation.prepare(self, seconds, host_cwd)
-        return frame, self.fields
-
-
 class _TransportCase(_CoreCase):
     """Every transport case through `_core_transport.CoreTransport` and fake-core."""
 
@@ -649,8 +638,6 @@ class _TransportCase(_CoreCase):
             deadline_seconds=request.get("deadline_seconds", RUN_DEADLINE),
             **opt_in_fields(request),
         )
-        if "opt_in" in request:
-            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]), tags_fit=None)
         return _requests.RunOperation(run_id, run, overrides[provider], tags_fit=None)
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
@@ -2429,8 +2416,8 @@ class CoreTransportTest(_CoreCase):
         prepare = _requests.RequestFrame.__init__
         transport = None
 
-        def slow_preparation(frame, data, opt_ins=frozenset()):
-            prepare(frame, data, opt_ins)
+        def slow_preparation(frame, data):
+            prepare(frame, data)
             time.sleep(max(0.0, transport._started + 1.1 - transport._loop.time()))
 
         with patch.object(_requests.RequestFrame, "__init__", slow_preparation):

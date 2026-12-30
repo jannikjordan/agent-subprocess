@@ -28,7 +28,7 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
         None => None,
         Some(value) => Some(value.as_bool()?),
     };
-    optional_member(entry, "plan")?;
+    let plan = optional_member(entry, "plan")?;
     for (name, states) in [
         ("auth_status", table::AUTH_STATUSES),
         ("auth_source", table::AUTH_SOURCES),
@@ -73,6 +73,7 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
     Some(Facts {
         provider,
         executable: executable.is_some(),
+        plan,
         error_message: error.map(|error| error.1),
         features: entry.get("features").map_or(Some(Vec::new()), texts)?,
         core_features: Vec::new(),

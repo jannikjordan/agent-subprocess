@@ -8,10 +8,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Literal
 
-from ._codec.check import LOCAL_ONLY_FEATURE, OLD_CORE_WITHOUT_LOCAL_ONLY, LocalOnlyAnswer, LocalOnlyFrames
+from ._codec.check import LOCAL_ONLY_FEATURE, LocalOnlyAnswer, LocalOnlyFrames
 from ._codec.outbound import _encode
 from ._codec.results import Hello
 from ._models import RunError, RunSettingError
+from ._protocol_tables import INPUT_MESSAGES
 from ._run_check import ask_core
 from ._transport import core_transport, locate
 
@@ -37,7 +38,7 @@ class LocalOnlyStatus:
 def wishes(local_only: object, require_local_only: object) -> tuple[str, ...]:
     """The request members of the client's options."""
     if type(local_only) is not bool or type(require_local_only) is not bool:
-        raise ValueError("local_only and require_local_only must be booleans.")
+        raise ValueError(INPUT_MESSAGES["local_only_options"])
     named = (("local_only", local_only), ("require_local_only", require_local_only))
     return tuple(name for name, chosen in named if chosen)
 
@@ -48,7 +49,7 @@ def read_status(core: "locate.CoreLocation", members: tuple[str, ...]) -> LocalO
 
     def question(hello: Hello):
         if LOCAL_ONLY_FEATURE not in hello.features:
-            return RunError("local_only_refused", OLD_CORE_WITHOUT_LOCAL_ONLY)
+            return RunError("local_only_refused", INPUT_MESSAGES["old_core_local_only"])
         frame = {"type": "local_only_status", "id": request_id, **dict.fromkeys(members, True)}
         return _encode(frame), LocalOnlyFrames(request_id)
 

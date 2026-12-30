@@ -87,7 +87,7 @@ async fn exchange<T>(
     // The session runner still closes and confirms the process tree before
     // a fresh helper can read back the write.
     let (operation, settled) =
-        process::with_observed_child((spec, StartGate::outside_local_only()), &helper_stop, deadline, |stdin, stdout| async {
+        process::with_observed_child((spec, StartGate::never_in_local_only(launch.local_only, "A trust change")), &helper_stop, deadline, |stdin, stdout| async {
             let reader = rpc::Reader::new(BufReader::new(stdout));
             let writer = rpc::Writer::new(stdin);
             let mut unexpected = false;
@@ -517,6 +517,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_trust_helper_starts_nothing_in_the_mode() {
+        use crate::system::policy::{LocalOnly, Source};
+        crate::system::process::start_test_spawner();
+        for (local_only, ran) in [(LocalOnly::On(Source::Client), false), (LocalOnly::Off, true)] {
+            let temp = TemporaryDirectory::new_unicode().unwrap();
+            let profile = temp.path().join("profile");
+            platform::create_private_directory(&profile).unwrap();
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let paths = Paths::new(&workspace, temp.path(), profile, "config.toml").unwrap();
+            let (argv, mark) = crate::system::process::marker_program(temp.path());
+            let launch = Launch {
+                argv,
+                env: Vec::new(),
+                neutral: TemporaryDirectory::new_unicode().unwrap(),
+                banner: Vec::new(),
+                local_only,
+            };
+            let deadline = Instant::now() + std::time::Duration::from_secs(8);
+            let (result, _) = exchange(&launch, &paths, deadline, async |_| Ok(())).await;
+            assert!(result.is_err());
+            assert_eq!(mark.exists(), ran, "{local_only:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn trust_helper_failure_before_spawn_keeps_mutation_not_started_and_helper_stopped() {
         let temp = TemporaryDirectory::new_unicode().unwrap();
         let profile = temp.path().join("profile");
@@ -530,6 +556,7 @@ mod tests {
             neutral: TemporaryDirectory::new_unicode().unwrap(),
             env: Vec::new(),
             banner: b"codex-cli 0.178.0".to_vec(),
+            local_only: crate::system::policy::LocalOnly::Off,
         };
         let request = serde_json::from_value(json!({
             "type": "workspace_trust", "operation_id": "pre-spawn", "provider": "codex",
@@ -620,6 +647,7 @@ mod tests {
                     neutral: TemporaryDirectory::new_unicode().unwrap(),
                     env: env.clone(),
                     banner: Vec::new(),
+                    local_only: crate::system::policy::LocalOnly::Off,
                 };
                 let tx = Transaction {
                     request,

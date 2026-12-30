@@ -39,7 +39,7 @@ impl Adapter for Claude {
                 self.executable.clone(),
                 PathBuf::from(&settings.cwd),
                 self.launch_environment(&settings.environment).0,
-                id.clone(),
+                (id.clone(), self.local_only),
             );
             (Some(probe), Some(cleanup))
         });
@@ -228,7 +228,7 @@ impl Claude {
         let (spec, pinned) = self.spec(settings, &selection);
         let initialized = AtomicBool::new(false);
         if settings.configured.is_some() {
-            process::with_one_turn_child((spec, StartGate::outside_local_only()), stop, startup, |stdin, stdout| {
+            process::with_one_turn_child((spec, StartGate::never_in_local_only(self.local_only, "A Claude chat")), stop, startup, |stdin, stdout| {
                 Connection::new(settings, events, &self.store, pinned, stdin, stdout).exchange(
                     controls,
                     startup,
@@ -239,7 +239,7 @@ impl Claude {
             return Ok(Next::Close);
         }
         process::with_session_child_diagnostics(
-            (spec, StartGate::outside_local_only()),
+            (spec, StartGate::never_in_local_only(self.local_only, "A Claude chat")),
             stop,
             startup,
             |stdin, stdout| {

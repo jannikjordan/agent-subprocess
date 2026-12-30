@@ -36,7 +36,7 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
         key = ("auth", None, None, None, None)
     elif operation is None:
         if named:
-            raise ValueError('native_tools requires operation="run" or operation="interactive".')
+            raise ValueError(tables.INPUT_MESSAGES["native_tools_operation"])
         _check_legacy(permissions, session, resume, selected)
         query = {"operation": None, "permissions": permissions, "session": session, "resume": resume,
                  "selected": list(selected)}
@@ -83,24 +83,24 @@ def _check_legacy(permissions: object, session: object, resume: object, selected
         raise ValueError(tables.RUN_VALIDATION_MESSAGES["retention_pair"])
     names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
     if type(selected) is not tuple or any(type(name) is not str or name not in names for name in selected):
-        raise ValueError("selected must be a tuple of registered run feature names.")
+        raise ValueError(tables.INPUT_MESSAGES["run_features"])
 
 
 def _check_operation(operation: object, permissions: object, session: object, resume: object,
                      selected: object, approval_mode: object) -> None:
     """Refuse an argument no question about a run or a chat can carry."""
     if operation not in tables.QUERY_OPERATIONS:
-        raise ValueError("operation must be run or interactive.")
+        raise ValueError(tables.INPUT_MESSAGES["question_operation"])
     allowed = tables.QUERY_RETENTION_PAIRS[operation]
     if type(resume) is not bool or (session, resume) not in allowed:
-        raise ValueError("Invalid session or resume selector.")
+        raise ValueError(tables.INPUT_MESSAGES["session_resume"])
     if permissions not in tables.PERMISSIONS:
-        raise ValueError("Invalid permissions selector.")
+        raise ValueError(tables.INPUT_MESSAGES["permissions_selector"])
     if approval_mode not in tables.APPROVAL_MODES:
-        raise ValueError("Invalid approval_mode selector.")
+        raise ValueError(tables.INPUT_MESSAGES["approval_mode_selector"])
     if type(selected) is not tuple or any(
             type(name) is not str or name not in tables.DISCOVERY_FEATURES for name in selected):
-        raise ValueError("selected must be a tuple of registered feature names.")
+        raise ValueError(tables.INPUT_MESSAGES["features"])
 
 
 def _written(native_tools: object) -> object:

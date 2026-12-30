@@ -32,7 +32,7 @@ pub(crate) async fn check_account(
     auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
     let checked = match provider {
-        Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage, auth_source).await,
+        Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage, local_only, auth_source).await,
         Provider::Claude => {
             check_claude(argv, cwd, stop, deadline, include_usage, local_only, auth_source).await
         }
@@ -76,6 +76,7 @@ async fn check_codex(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    local_only: LocalOnly,
     auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
     let mut account = CodexAccountRead {
@@ -90,7 +91,7 @@ async fn check_codex(
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
     let code = run_control_probe(
-        (&probe, StartGate::outside_local_only()),
+        (&probe, StartGate::never_in_local_only(local_only, "Codex account status")),
         cwd,
         &mut account,
         hook_label!("account"),
@@ -175,6 +176,22 @@ pub(super) async fn claude_account_with(
     local_only: LocalOnly,
     cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
+    claude_status(argv, cwd, stop, deadline, bound_store, local_only, cleanup)
+        .await
+        .map(|(account, _)| account)
+}
+
+/// The verified account with the status it was read from. The members stay
+/// inside the core: only `SignInDetails` takes values out of them.
+pub(crate) async fn claude_status(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    bound_store: Option<&crate::system::claims::Store>,
+    local_only: LocalOnly,
+    cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
+) -> Result<(ClaudeAccount, Map<String, Value>)> {
     let start = admit_start(local_only, "Claude account status", cwd, stop, deadline).await?;
     let usage_guard = cleanup.is_some();
     // The record handler and the cleanup observer run in sequence, but both
@@ -232,7 +249,7 @@ pub(super) async fn claude_account_with(
     let data = if usage_guard {
         let (data, account) = decode_guarded_claude_status(&status, exit_code)?;
         if !matches!(account, ClaudeAccount::Eligible(_)) {
-            return Ok(account);
+            return Ok((account, data));
         }
         data
     } else {
@@ -259,7 +276,8 @@ pub(super) async fn claude_account_with(
         )
         .await??;
     }
-    decode_claude_account(&data, exit_code, bound_store.is_some()).map_err(Into::into)
+    let account = decode_claude_account(&data, exit_code, bound_store.is_some())?;
+    Ok((account, data))
 }
 
 fn decode_guarded_claude_status(

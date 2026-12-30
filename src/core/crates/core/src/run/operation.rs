@@ -61,7 +61,7 @@ use {
     outcome::{FailureOrder, generation_unavailable, settle_provider, usable_run_answer},
 };
 
-const MAX_PROMPT_BYTES: usize = 1_048_576;
+use crate::rules::run_rules::MAX_PROMPT_BYTES;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
 
 pub(crate) fn check_answer_bytes(
@@ -3714,7 +3714,7 @@ mod report_tests {
                 interactive: false,
                 records: crate::system::process::RecordMode::Json,
                 label: "run",
-            }, crate::system::process::StartGate::outside_local_only()),
+            }, crate::system::process::StartGate::off()),
             &mut |record: &[u8]| seen.read(&mut decoder, record),
             &stop,
             Instant::now() + Duration::from_secs(10),
@@ -4478,7 +4478,7 @@ mod report_tests {
                     interactive: false,
                     records: crate::system::process::RecordMode::Json,
                     label: "run",
-                }, crate::system::process::StartGate::outside_local_only()),
+                }, crate::system::process::StartGate::off()),
                 &mut |_| Ok(Reply::Nothing),
                 &stop,
                 Instant::now() + Duration::from_secs(10),

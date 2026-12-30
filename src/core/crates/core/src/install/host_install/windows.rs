@@ -1,5 +1,6 @@
 //! The Windows recipes: Claude's install.cmd and OpenAI's PowerShell command.
 
+use crate::system::policy::LocalOnly;
 use super::verify::{
     self, Context, Destination, destination_failure, fixture, prerequisite, system_tool,
 };
@@ -147,13 +148,12 @@ fn account() -> Result<Account, Failure> {
 
 pub(super) async fn prerequisites(
     provider: Provider,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<Account, Failure> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let account = verify::bounded("installer-home", stop, deadline, account).await?;
     if super::recipe(provider).script.is_some() {
-        verify::require_host_curl(&system_tool(""), &account.home, stop, deadline).await?;
+        verify::require_host_curl(&system_tool(""), &account.home, (stop, deadline, local_only)).await?;
     }
     Ok(account)
 }

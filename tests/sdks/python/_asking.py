@@ -15,8 +15,8 @@ from agent_subprocess._run_check import check_now, raise_refusal, refusal_result
 
 
 def encode_run(run_id: str, request: RunRequest, executable: object = None) -> bytes:
-    """The run frame of a request, without the features it records."""
-    return prepare_run(run_id, request, executable)[0]
+    """The run frame of a request."""
+    return prepare_run(run_id, request, executable)
 
 
 def own_rows(*systems: str) -> tuple[str]:

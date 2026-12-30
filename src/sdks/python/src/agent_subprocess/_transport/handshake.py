@@ -10,10 +10,10 @@ from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
 from .._install import InstallOperation
-from .._codec.check import LOCAL_ONLY_FEATURE, OLD_CORE_WITHOUT_LOCAL_ONLY
+from .._codec.check import LOCAL_ONLY_FEATURE
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
-from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
+from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, INPUT_MESSAGES
 from .._trust import TrustOperation
 from .decision import decide
 
@@ -99,7 +99,7 @@ class Handshake:
         assert self._process is not None
         if self._wishes and LOCAL_ONLY_FEATURE not in hello.features:
             # Before `hello_at`: a failed handshake counts only while no hello does.
-            self._fail_handshake(RunError("local_only_refused", OLD_CORE_WITHOUT_LOCAL_ONLY))
+            self._fail_handshake(RunError("local_only_refused", INPUT_MESSAGES["old_core_local_only"]))
             return
         self._facts.hello_at = self._now()
         if not self._evaluate().greeted or self._greeted or self._settled.done():
@@ -136,7 +136,7 @@ class Handshake:
             window = {"frames": EVENT_WINDOW_FRAMES, "bytes": EVENT_WINDOW_BYTES}
             self._request.data[-2:] = b',"event_window":' + json.dumps(window, separators=(",", ":")).encode() + b'}\n'
             if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:
-                self.session_failed(WireError("invalid_request", "The run request is too large."))
+                self.session_failed(WireError("invalid_request", INPUT_MESSAGES["request_too_large"].format(request="run")))
                 return
         if isinstance(self._operation, SessionOperation):
             if self._stdin_closed():
@@ -145,7 +145,7 @@ class Handshake:
             assert isinstance(self._request, bytes)
             selected = self._request[:-2] + b',"agent_approvals":true,"provider_turns":true,"context_events":true}\n'
             if len(selected) > MAX_OUTBOUND_FRAME_BYTES:
-                self.session_failed(WireError("invalid_request", "The session request is too large."))
+                self.session_failed(WireError("invalid_request", INPUT_MESSAGES["request_too_large"].format(request="session")))
                 return
             self._request = selected
             self._opening_hello = hello
@@ -162,7 +162,7 @@ class Handshake:
         assert self._request is not None
         extension = "".join(f',"{name}":true' for name in names).encode() + b"}\n"
         if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-            self._frame_error(WireError("invalid_request", f"The {request} request is too large."))
+            self._frame_error(WireError("invalid_request", INPUT_MESSAGES["request_too_large"].format(request=request)))
             return False
         if isinstance(self._request, bytes):
             self._request = self._request[:-2] + extension

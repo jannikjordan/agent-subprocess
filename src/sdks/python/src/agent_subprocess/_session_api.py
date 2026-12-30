@@ -75,7 +75,7 @@ class _ReceiptDispatcher:
         """Await admission outside the reader, then register before scheduling I/O."""
         pending: asyncio.Future[_Outcome] = asyncio.get_running_loop().create_future()
         if len(frame) > CONTROL_RESERVE_BYTES:
-            pending.set_result(SessionFailure("invalid_request", "The session command is too large."))
+            pending.set_result(SessionFailure("invalid_request", tables.INPUT_MESSAGES["command_too_large"]))
             return pending
         while True:
             failure = self._failure or (_CLOSING if self._closing and not closing else None)
@@ -263,7 +263,7 @@ class AssistantSession:
         self._check_open()
         if type(acknowledge_unrestricted) is not bool:  # the frame's own constraint
             raise SessionError(SessionFailure(
-                "invalid_request", "The full-access acknowledgement must be true or false."))
+                "invalid_request", tables.INPUT_MESSAGES["acknowledgement"]))
         return await self._command(
             "set_mode", approval_mode=mode, acknowledge_unrestricted=acknowledge_unrestricted)
 

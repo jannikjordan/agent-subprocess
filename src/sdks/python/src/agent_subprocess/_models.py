@@ -7,9 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from ._image_input import ImageInput, snapshot_images
-from ._protocol_tables import STATUS_OF_CODE
-
-MAX_PROMPT_BYTES = 1_048_576
+from ._protocol_tables import INPUT_MESSAGES, MAX_PROMPT_BYTES, STATUS_OF_CODE
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
@@ -23,6 +21,11 @@ EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
+
+
+def _text_for_images(content: str) -> bool:
+    """Whether images can be sent with this text."""
+    return bool(content.strip()) and "\0" not in content
 
 
 def _status_of(code: str) -> RunStatus:
@@ -52,8 +55,8 @@ class Prompt:
 
     def __post_init__(self) -> None:
         images = snapshot_images(self.images)
-        if images and (not isinstance(self.content, str) or not self.content.strip() or "\0" in self.content):
-            raise ValueError("Supply nonempty text without NUL characters with images.")
+        if images and not (isinstance(self.content, str) and _text_for_images(self.content)):
+            raise ValueError(INPUT_MESSAGES["image_text"])
         object.__setattr__(self, "images", images)
 
     __setstate__ = _restore_slots
@@ -72,7 +75,7 @@ class Prompt:
         with path.open("rb") as source:
             content = source.read(MAX_PROMPT_BYTES + 1)
         if len(content) > MAX_PROMPT_BYTES:
-            raise ValueError("The prompt exceeds the 1 MiB limit.")
+            raise ValueError(INPUT_MESSAGES["prompt_file_size"])
         return cls(content.decode("utf-8"), images=images)
 
 
@@ -258,9 +261,7 @@ class RunRequest(_ModelSelection, _RunInput):
         removed = [definition.name for definition in fields(self)].index("max_used_percent")
         if len(state) > removed and type(state[removed]) is bool:
             if state[removed]:
-                raise RunSettingError(
-                    "unsupported_setting", "App tools no longer run under an attested supervisor. Build the request again.",
-                )
+                raise RunSettingError("unsupported_setting", INPUT_MESSAGES["attested_removed"])
             state = [*state[:removed], *state[removed + 1:]]
         _restore_slots(self, state)
 

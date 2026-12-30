@@ -1,30 +1,55 @@
 //! Closes the features "local only" does not offer, by the same table that
 //! refuses the start.
 
+use super::facts::Facts;
 use super::{Query, Status};
 use crate::base::failure::Failure;
-use crate::providers::Provider;
-use crate::rules::local_only::{Operation, Profile, Route, check};
+use crate::rules::local_only::{Operation, Profile, Route, check, check_plan};
 use crate::rules::run_rules::table;
 use crate::system::policy::LocalOnly;
 
+/// Marks a row that stays open in the mode: the start still checks what a
+/// question does not tell, such as extra arguments.
+const CHECKED_AT_START: &str = "local_only";
+
 /// Close each row whose request would be refused, a row that is closed for
 /// another reason too: admission is asked first, so its reason is the first. A
-/// policy that cannot be read closes every row with its failure.
+/// row whose run the account's plan would refuse closes too. A policy that
+/// cannot be read closes every row with its failure.
 pub(crate) fn close(
     rows: &mut [Status],
     query: &Query,
-    provider: Provider,
+    facts: &Facts,
     local: &Result<LocalOnly, Failure>,
 ) {
     for row in rows.iter_mut() {
         let verdict = match local {
-            Ok(local) => check(*local, provider, operation(query, row.name)),
+            Ok(local) => verdict(*local, facts, query, row),
             Err(failure) => Err(failure.clone()),
         };
-        if let Err(failure) = verdict {
-            *row = Status::closed(row.name, failure.code, failure.message);
+        match verdict {
+            Err(failure) => *row = Status::closed(row.name, failure.code, failure.message),
+            Ok(()) if row.available && local.as_ref().is_ok_and(|local| local.is_on()) => {
+                row.deferred_checks.push(CHECKED_AT_START.to_owned());
+            }
+            Ok(()) => {}
         }
+    }
+}
+
+fn verdict(
+    local: LocalOnly,
+    facts: &Facts,
+    query: &Query,
+    row: &Status,
+) -> Result<(), Failure> {
+    let asked = operation(query, row.name);
+    let run = matches!(asked, Operation::Run(_));
+    check(local, facts.provider, asked)?;
+    // The plan is read before a run only, and only where the row is open yet.
+    match &facts.plan {
+        Some(plan) if run && row.available => check_plan(local, plan),
+        _ => Ok(()),
     }
 }
 
@@ -79,5 +104,42 @@ fn route(
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
         tool_inventory: false,
         extra_arguments: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::policy::Source;
+    use serde_json::json;
+
+    #[test]
+    fn a_run_row_and_the_admission_agree_about_the_plan() {
+        let on = LocalOnly::On(Source::Client);
+        let query = Query::Legacy(
+            super::super::LegacyQuery::new("prompt_only".to_owned(), None, false, Vec::new())
+                .unwrap(),
+        );
+        for plan in ["pro", "max", "team", "enterprise", "free"] {
+            let entry = json!({"provider":"claude", "plan":plan});
+            let facts = Facts::read(&entry, &json!([]), None).unwrap();
+            let mut rows = [Status::open("text")];
+            close(&mut rows, &query, &facts, &Ok(on));
+            let admitted = check_plan(on, plan);
+            assert_eq!(rows[0].available, admitted.is_ok(), "{plan}");
+            assert_eq!(rows[0].message, admitted.err().map(|failure| failure.message), "{plan}");
+            let mut rows = [Status::open("text")];
+            close(&mut rows, &query, &facts, &Ok(LocalOnly::Off));
+            assert!(rows[0].available && rows[0].deferred_checks.is_empty(), "{plan}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_stays_open_in_the_mode_says_that_the_start_checks_again() {
+        let facts = Facts::read(&json!({"provider":"claude"}), &json!([]), None).unwrap();
+        let mut rows = [Status::open("auth_status")];
+        close(&mut rows, &Query::Auth, &facts, &Ok(LocalOnly::On(Source::Client)));
+        assert!(rows[0].available);
+        assert_eq!(rows[0].deferred_checks, [CHECKED_AT_START]);
     }
 }

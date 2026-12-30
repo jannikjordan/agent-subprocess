@@ -1,6 +1,7 @@
 //! The state of a one-shot turn and the checks of what Claude reports.
 
 use super::*;
+use tokio::sync::oneshot;
 
 pub(super) struct Turn<'a> {
     pub(super) request: &'a RunFrame,
@@ -18,6 +19,8 @@ pub(super) struct Turn<'a> {
 #[derive(Default)]
 pub(super) struct Control {
     next_id: u64,
+    /// Answers once the outstanding request is written completely.
+    pub(super) written: Option<oneshot::Receiver<()>>,
     pub(super) outstanding: Option<(String, &'static str, Instant)>,
 }
 
@@ -27,7 +30,13 @@ impl Control {
         let id = format!("app-tools-{}", self.next_id);
         let frame = codec::control(&id, subtype);
         self.outstanding = Some((id, subtype, deadline));
+        self.written = None;
         frame
+    }
+
+    /// Whether Claude has the whole outstanding request.
+    pub(super) fn delivered(&mut self) -> bool {
+        self.written.take().is_some_and(|mut written| written.try_recv().is_ok())
     }
 
     pub(super) fn overdue(&self) -> bool {
@@ -115,6 +124,19 @@ pub(super) fn carries_turn(kind: &str, frame: &Value) -> bool {
             .as_str()
             .is_some_and(|subtype| subtype == "init" || subtype.starts_with("task_")),
         _ => kind.starts_with("control_"),
+    }
+}
+
+/// Whether a record after the result shows that Claude still works. Answers to
+/// the core's requests and the other traffic of the app servers do not.
+pub(super) fn continues(frame: &Value) -> bool {
+    match frame["type"].as_str() {
+        Some("control_response") => false,
+        Some("control_request") => {
+            frame["request"]["subtype"] != "mcp_message"
+                || frame["request"]["message"]["method"] == "tools/call"
+        }
+        _ => crate::providers::claude_session::codec::is_activity(frame),
     }
 }
 

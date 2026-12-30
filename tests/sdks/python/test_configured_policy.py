@@ -51,13 +51,13 @@ class ConfiguredPolicyTest(unittest.TestCase):
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 request = dataclasses.replace(self.request(provider), approval_policy=choice)
-                _, bits = prepare_run('configured', request, None)
+                self.assertEqual(json.loads(prepare_run('configured', request, None))['approval_policy'], choice)
                 for features in ([], ['run_user_cli'], ['run_user_cli', 'interactive_event_credit']):
-                    decoder = InboundFrames('configured', provider, bits)
+                    decoder = InboundFrames('configured', provider)
                     with self.subTest(provider=provider, choice=choice, features=features), self.assertRaises(WireError) as caught:
                         decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=features)).encode())
                     self.assertEqual(caught.exception.code, 'core_error')
-                decoder = InboundFrames('configured', provider, bits)
+                decoder = InboundFrames('configured', provider)
                 decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0',
                     features=CURRENT)).encode())
 
@@ -221,7 +221,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                 with self.subTest(provider=provider, choice=choice):
                     session = self.session(provider, choice)
                     transport = session._transport
-                    decoder = InboundFrames(RUN, provider, frozenset({'workspace_trusted'}))
+                    decoder = InboundFrames(RUN, provider)
                     decoder.use_control_lane()
                     decoder.accept(json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.18.0',
                                                'features': list(CURRENT)}).encode())

@@ -238,10 +238,43 @@ unsafe extern "system" fn protect_core_from_ctrl_c(event: u32) -> i32 {
     i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
 }
 
-pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
+/// The caller's console for a command that takes it over, with Ctrl+C left to
+/// that command.
+fn caller_console() -> Result<Console> {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-    let terminal = mode == StdioMode::Terminal;
+    let console = Console::open(true).map_err(|_| {
+        Failure::unsupported("The caller has no Windows console.")
+    })?;
+    // SAFETY: handlers are process-local. Clearing the inheritable ignore
+    // bit lets Claude receive Ctrl+C while the core keeps owning cleanup.
+    unsafe {
+        check(SetConsoleCtrlHandler(Some(protect_core_from_ctrl_c), 1))?;
+        check(SetConsoleCtrlHandler(None, 0))?;
+    }
+    Ok(console)
+}
+
+/// One NUL handle per stream: with a shared one, `set /p` in a cmd.exe
+/// script reads nothing from a redirected file.
+fn null_devices() -> io::Result<[Owned; 3]> {
+    let open = |access| standard_device("NUL", access, true);
+    Ok([open(GENERIC_READ)?, open(GENERIC_WRITE)?, open(GENERIC_WRITE)?])
+}
+
+/// The console provider stays suspended until the core accepts ownership.
+fn creation_flags(mode: StdioMode) -> u32 {
+    match mode {
+        StdioMode::Terminal => CREATE_SUSPENDED,
+        // A windowless console can still be attached. GUI sign-in uses
+        // NUL handles and must start without a console at all.
+        StdioMode::GuiAuth => DETACHED_PROCESS | CREATE_SUSPENDED,
+        StdioMode::Null => CREATE_NO_WINDOW | CREATE_SUSPENDED,
+        StdioMode::Pipes => CREATE_NO_WINDOW,
+    }
+}
+
+pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     let program = spec
         .argv
         .first()
@@ -251,27 +284,11 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     let pipes = (mode == StdioMode::Pipes)
         .then(|| Ok::<_, io::Error>((pipe(true)?, pipe(false)?, pipe(false)?)))
         .transpose()?;
-    let console = if terminal {
-        let console = Console::open(true).map_err(|_| {
-            Failure::unsupported("The caller has no Windows console.")
-        })?;
-        // SAFETY: handlers are process-local. Clearing the inheritable ignore
-        // bit lets Claude receive Ctrl+C while the core keeps owning cleanup.
-        unsafe {
-            check(SetConsoleCtrlHandler(Some(protect_core_from_ctrl_c), 1))?;
-            check(SetConsoleCtrlHandler(None, 0))?;
-        }
-        Some(console)
-    } else {
-        None
-    };
-    // One NUL handle per stream: with a shared one, `set /p` in a cmd.exe
-    // script reads nothing from a redirected file.
+    let console = (mode == StdioMode::Terminal)
+        .then(caller_console)
+        .transpose()?;
     let null = matches!(mode, StdioMode::Null | StdioMode::GuiAuth)
-        .then(|| {
-            let open = |access| standard_device("NUL", access, true);
-            Ok::<_, io::Error>([open(GENERIC_READ)?, open(GENERIC_WRITE)?, open(GENERIC_WRITE)?])
-        })
+        .then(null_devices)
         .transpose()?;
     let (handles, count) = if let Some(console) = &console {
         ([console.input.0, console.output.0, console.output.0], 2)
@@ -294,15 +311,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
         startup.StartupInfo.hStdOutput,
         startup.StartupInfo.hStdError,
     ] = handles;
-    // The console provider stays suspended until the core accepts ownership.
-    let creation = match mode {
-        StdioMode::Terminal => CREATE_SUSPENDED,
-        // A windowless console can still be attached. GUI sign-in uses
-        // NUL handles and must start without a console at all.
-        StdioMode::GuiAuth => DETACHED_PROCESS | CREATE_SUSPENDED,
-        StdioMode::Null => CREATE_NO_WINDOW | CREATE_SUSPENDED,
-        StdioMode::Pipes => CREATE_NO_WINDOW,
-    };
+    let creation = creation_flags(mode);
     startup.lpAttributeList = attributes.list();
     let application = wide(program);
     let mut line = command_line(&spec.argv);

@@ -1,3 +1,4 @@
+use crate::system::policy::LocalOnly;
 use super::*;
 use crate::{
     install::discovery,
@@ -22,6 +23,7 @@ struct Launch {
     env: Vec<(OsString, OsString)>,
     neutral: TemporaryDirectory,
     banner: Vec<u8>,
+    local_only: LocalOnly,
 }
 
 impl Launch {
@@ -50,7 +52,7 @@ pub(super) async fn run(
     request: &Request,
     provider: Provider,
     platform: Platform,
-    stop: &Stop,
+    (stop, local_only): (&Stop, LocalOnly),
     start: Instant,
     progress: &mut Progress,
 ) -> Result<Value> {
@@ -119,6 +121,7 @@ pub(super) async fn run(
         env,
         neutral,
         banner: Vec::new(),
+        local_only,
     };
     let tx = Transaction {
         request,
@@ -375,7 +378,7 @@ async fn windows_claude_apply_requires_executable_before_filesystem_setup() {
             &request,
             Provider::Claude,
             Platform::Win32,
-            &stop,
+            (&stop, crate::system::policy::LocalOnly::Off),
             Instant::now(),
             &mut progress,
         )

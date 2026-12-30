@@ -14,6 +14,7 @@ from unittest.mock import patch
 from _repository import CURRENT
 from _binaries import fake_core
 from _session_cases import small_window
+from test_core_startup import Clock
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
     AppToolsConfig,
@@ -226,10 +227,25 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 aborting.set()
             return original(transport)
 
-        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", 2.0), patch.object(
+        write_frame = _core_transport.CoreTransport.write_frame
+        limit = 4 * _BUDGET
+        loop = asyncio.get_running_loop()
+        clock = Clock(loop)
+        patched_time = patch.object(loop, "time", clock.time)
+        patched_time.start()
+        self.addCleanup(patched_time.stop)
+
+        def pass_the_limit_behind_the_open_frame(transport, frame):
+            """Move the loop's clock over the handshake limit after the write, so no core start counts."""
+            write_frame(transport, frame)
+            if len(frame) > 1 << 20:  # the open frame, not the small check before it
+                clock.advance_to(transport._started + limit)
+
+        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", limit), patch.object(
             _core_transport.CoreTransport, "_give_up_stdin", observe_abort,
-        ):
-            async with asyncio.timeout(_BUDGET):
+        ), patch.object(_core_transport.CoreTransport, "write_frame", pass_the_limit_behind_the_open_frame):
+            # The clock jumps by the limit, and this bound is on the same clock.
+            async with asyncio.timeout(limit + _BUDGET):
                 # The fake does not read until the SDK aborts a buffered write.
                 opening = asyncio.create_task(self.open(script, title="x" * (4 << 20)))
                 aborted = asyncio.create_task(aborting.wait())
@@ -911,23 +927,34 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((notices[0].reason, notices[0].count), ("events_discarded", 1))
                     self.assertEqual(events[-1].kind, "finished")
 
-    async def test_watchdog_ends_a_terminal_reader_wait(self):
+    def stalling_reader(self):
+        """Fill a window of one frame and bound the stall by a second. Returns
+        the event set once the reader waits for the consumer."""
         small_window(self, 1)
         self.enterContext(patch.object(
             _session_api, "CoreTransport", partial(_core_transport.CoreTransport, watchdog_seconds=1.0),
         ))
-        waiting = self.observe_reader_wait()
+        return self.observe_reader_wait()
+
+    def stalled_script(self):
+        """Two answers for a consumer that reads neither; `saw-eof` tells that
+        the SDK closed stdin."""
+        script = Script()
+        script.steps.append(_READ)
+        script.event("answer_snapshot", "t1", text="first")
+        script.commands_done()
+        script.event("answer_snapshot", "t1", text="second")
+        script.finish()
+        eof = script.steps.pop()
+        script.steps.extend([eof, {"touch": "saw-eof"}])
+        return script
+
+    async def test_watchdog_ends_a_terminal_reader_wait(self):
+        waiting = self.stalling_reader()
         for hung, code in ((False, "consumer_stalled"), (True, "core_error")):
             with self.subTest(hung_core=hung):
                 waiting.clear()
-                script = Script()
-                script.steps.append(_READ)
-                script.event("answer_snapshot", "t1", text="first")
-                script.commands_done()
-                script.event("answer_snapshot", "t1", text="second")
-                script.finish()
-                eof = script.steps.pop()
-                script.steps.extend([eof, {"touch": "saw-eof"}])
+                script = self.stalled_script()
                 if hung:
                     script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
                 async with asyncio.timeout(_BUDGET):
@@ -940,6 +967,32 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(events[-1].result.error.code, code)
                     finally:
                         (self.case / "release").touch()
+
+    async def test_a_stall_bound_timer_that_runs_early_is_armed_again(self):
+        waiting = self.stalling_reader()
+        loop = asyncio.get_running_loop()
+        call_at, woke_early = loop.call_at, []
+
+        def early(when, callback, *args, **kwargs):
+            """Run the reader's first wake-up at once, long before its time."""
+            if woke_early or getattr(callback, "__func__", None) is not _flow.SessionFlow.flow_changed:
+                return call_at(when, callback, *args, **kwargs)
+
+            def wake():
+                woke_early.append(loop.time() < when)
+                callback(*args)
+
+            handle = call_at(loop.time(), wake, **kwargs)
+            return SimpleNamespace(when=lambda: when, cancel=handle.cancel)
+
+        with patch.object(loop, "call_at", early):
+            async with asyncio.timeout(_BUDGET):
+                session = await self.open(self.stalled_script())
+                await waiting.wait()
+                self.assertTrue(await wait_for_path(self.case / "saw-eof", _BUDGET / 3))
+                events = await self.events(session)
+        self.assertEqual(woke_early, [True])  # it did run before the deadline
+        self.assertEqual(events[-1].result.error.code, "consumer_stalled")
 
     async def test_terminal_policy_approval_backlog_preserves_lossless_output(self):
         small_window(self, 1)

@@ -1,5 +1,6 @@
 //! The validator runs in a separate contained invocation of the core.
 
+use crate::system::policy::LocalOnly;
 use crate::system::process::StartGate;
 use super::{Image, MAX_ENCODED, digit, parse};
 use crate::base::failure::{Failure, Result};
@@ -93,6 +94,7 @@ pub(crate) async fn validate(
     images: &[Image],
     templates: bool,
     cwd: &Path,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::run::operation::RunCleanup<'_>,
@@ -123,7 +125,7 @@ pub(crate) async fn validate(
             interactive: false,
             records: RecordMode::BoundedJson(1024),
             label: hook_label!("image-validator"),
-        }, StartGate::outside_local_only()),
+        }, StartGate::never_in_local_only(local_only, "This image run"), None),
         &mut collect,
         stop,
         batch,
@@ -172,6 +174,7 @@ fn validation_failure(primary: Option<&Failure>, exit: Option<&Exit>, received: 
 pub(crate) async fn validate_outputs(
     images: &[std::path::PathBuf],
     cwd: &Path,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
 ) -> std::result::Result<(), Failure> {
@@ -189,7 +192,7 @@ pub(crate) async fn validate_outputs(
                 interactive: false,
                 records: RecordMode::BoundedJson(1024),
                 label: hook_label!("image-validator"),
-            }, StartGate::outside_local_only()),
+            }, StartGate::never_in_local_only(local_only, "This image run")),
             &mut |_: &[u8]| {
                 accepted = true;
                 Ok(Reply::Nothing)

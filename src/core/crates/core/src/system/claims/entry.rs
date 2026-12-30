@@ -8,7 +8,8 @@ use super::{Claim, Store, claim_directory_in, namespace_paths, session_key, sha2
 use crate::base::failure::Failure;
 use crate::rules::local_only::refused;
 use crate::system::platform::{self, Identity};
-use crate::system::process::{Stop, check_deadline};
+use crate::providers::Provider;
+use crate::system::process::{self, Stop, check_deadline};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use tokio::time::Instant;
 
 /// A damaged or grown file is not read further.
 const MAX_ENTRY_BYTES: u64 = 1024;
+const UNREMOVED: &str = "The record that lets local calls only resume this chat could not be removed.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +124,7 @@ impl StartedChat {
     fn entry(&self, id: &str) -> Result<(PathBuf, Entry), Failure> {
         let store = self.store.binding.get().ok_or_else(not_started_here)?;
         let provider = self.store.provider;
-        let name = format!("{}.entry", session_key(provider, &store.identity, id));
+        let name = entry_name(provider, &store.identity, id);
         let directory = self.store.claim_directory().map_err(|_| not_started_here())?;
         let entry = Entry {
             provider: provider.name().to_owned(),
@@ -137,6 +139,51 @@ impl StartedChat {
 }
 
 impl Store {
+    /// A run or chat without the mode goes on with the chat `id`, whose writer
+    /// claim it holds: the mode can no longer vouch for it. Where there is no
+    /// entry, nothing is written. An entry that stays ends the run.
+    pub(crate) async fn forget_started(
+        &self,
+        id: &str,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> crate::base::failure::Result<()> {
+        let (store, id) = (self.clone(), id.to_owned());
+        let removed = process::bounded_fs("session-entry", deadline, UNREMOVED, move || {
+            Ok(store.remove_entry(&id))
+        });
+        Ok(process::before_stop(removed, stop, deadline).await???)
+    }
+
+    #[cfg(unix)]
+    fn remove_entry(&self, id: &str) -> Result<(), Failure> {
+        let kept = || Failure::new("core_error", UNREMOVED);
+        let resolved;
+        let binding = match self.binding.get() {
+            Some(binding) => binding,
+            None => {
+                resolved = self.resolve(true)?;
+                &resolved
+            }
+        };
+        let directory = self.claim_directory().map_err(|_| kept())?;
+        let path = directory.join(entry_name(self.provider, &binding.identity, id));
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            // Only a verifiably missing entry is as good as a removed one.
+            Err(_) => match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                _ => Err(kept()),
+            },
+        }
+    }
+
+    // Windows keeps no entries.
+    #[cfg(not(unix))]
+    fn remove_entry(&self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+
     /// The verified directory of the claims of this store's account.
     fn claim_directory(&self) -> io::Result<PathBuf> {
         #[cfg(test)]
@@ -146,6 +193,10 @@ impl Store {
         let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
         claim_directory_in(anchor, &base)
     }
+}
+
+fn entry_name(provider: Provider, store: &Identity, id: &str) -> String {
+    format!("{}.entry", session_key(provider, store, id))
 }
 
 fn not_started_here() -> Failure {

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, skipIf
 from unittest.mock import patch
@@ -20,10 +22,11 @@ from _scenarios import install_sidecar, launches, observations, read_observation
 
 from _windows_console import run_consoleless_worker
 
-from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
+from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client, Prompt, RunRequest
 from agent_subprocess._auth import AuthOperation
 from agent_subprocess._codec.errors import WireError
 
+ADDRESS = "person@example.test"
 LOGIN_ID = "00000000-0000-4000-8000-00000000aabb"
 DEVICE_TIMEOUT_HINT = (
     "If the verification page reported an error, check that device code authorization is enabled "
@@ -946,6 +949,159 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         client = Client(executables={"claude": cli})
         self.assertEqual((await client.sign_out("claude")).error.code, "unsupported_setting")
         self.assertNotIn(["auth", "logout"], [row["argv"] for row in launches(self.root, "claude")])
+
+    def plan_account(self, **fields):
+        return {"result": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                           "subscriptionType": "max", **fields}}
+
+    async def test_claude_status_reports_the_end_and_the_address_only_when_asked(self):
+        client = Client(executables={"claude": self.install_claude(self.plan_account(
+            email=ADDRESS, loginExpiresAt="2027-01-18T19:00:54.106+02:00"))})
+        with self.assertNoLogs("agent_subprocess", level="DEBUG"):
+            unasked = await client.auth_status("claude")
+            asked = await client.auth_status("claude", include_identity=True)
+        end = datetime(2027, 1, 18, 17, 0, 54, 106000, tzinfo=timezone.utc)
+        self.assertEqual((unasked.sign_in_ends_at, unasked.account_email), (end, None))
+        self.assertEqual((asked.sign_in_ends_at, asked.account_email), (end, ADDRESS))
+        self.assertEqual(asked.sign_in_ends_at.utcoffset(), timedelta(0))
+        self.assertNotIn(ADDRESS, repr(asked))
+        self.assertEqual(repr(asked), repr(replace(unasked, auth_id=asked.auth_id)))
+        rows = await client.list_providers(operation="auth")
+        self.assertNotIn(ADDRESS, repr(rows))
+
+    async def test_claude_status_keeps_working_without_usable_values(self):
+        for fields, end, address in (
+            ({}, None, None),
+            ({"email": None, "loginExpiresAt": None}, None, None),
+            ({"email": "", "loginExpiresAt": "soon"}, None, None),
+            ({"email": "a" * 255, "loginExpiresAt": "2027-01-18T17:00:54"}, None, None),
+            ({"email": ADDRESS + "\n", "loginExpiresAt": 1800000000}, None, None),
+            ({"email": [ADDRESS], "loginExpiresAt": {"at": "2027-01-18T17:00:54Z"}}, None, None),
+            # A time that has passed is still what the status said.
+            ({"email": ADDRESS, "loginExpiresAt": "2001-01-01T00:00:00Z"},
+             datetime(2001, 1, 1, tzinfo=timezone.utc), ADDRESS),
+        ):
+            with self.subTest(fields=fields):
+                client = Client(executables={"claude": self.install_claude(self.plan_account(**fields))})
+                result = await client.auth_status("claude", include_identity=True)
+                self.assertEqual((result.status, result.sign_in_ends_at, result.account_email),
+                                 ("signed_in_eligible", end, address))
+
+    async def test_claude_status_without_a_verified_plan_tells_neither(self):
+        told = {"email": ADDRESS, "loginExpiresAt": "2027-01-18T17:00:54Z"}
+        for account, state in (
+            ({"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty"}, "signed_in_ineligible"),
+            ({"loggedIn": True, "authMethod": "third_party", "apiProvider": "bedrock"}, "signed_in_ineligible"),
+            ({"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}, "signed_in_ineligible"),
+            ({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+              "subscriptionType": "free"}, "signed_in_ineligible"),
+            ({"loggedIn": True, "authMethod": "none"}, "unknown"),
+            ({"loggedIn": False, "authMethod": "none"}, "signed_out"),
+        ):
+            with self.subTest(account=account):
+                client = Client(executables={"claude": self.install_claude({"result": {**account, **told}})})
+                result = await client.auth_status("claude", include_identity=True)
+                self.assertEqual((result.status, result.sign_in_ends_at, result.account_email), (state, None, None))
+                self.assertNotIn(ADDRESS, repr(result))
+
+    def raw_status(self, extra):
+        """A signed-in plan status as text, so a member can be repeated or unreadable."""
+        status = {**self.plan_account()["result"], "configDirectory": str(self.root / "claude-config")}
+        return {"result": status, "raw": json.dumps(status)[:-1] + ", " + extra + "}"}
+
+    async def test_claude_status_drops_a_repeated_or_unreadable_value_only(self):
+        email, end = f'"email": "{ADDRESS}"', '"loginExpiresAt": "2027-01-18T17:00:54Z"'
+        moment = datetime(2027, 1, 18, 17, 0, 54, tzinfo=timezone.utc)
+        for extra, expected in (
+            (f"{email}, {email}, {end}", (moment, None)),
+            (f"{email}, {end}, {end}", (None, ADDRESS)),
+            (f'"email": 1e400, {end}', (moment, None)),
+            (f'{email}, "loginExpiresAt": 1e400', (None, ADDRESS)),
+            (f'{email}, "loginExpiresAt": {{"a": 1, "a": 2}}', (None, ADDRESS)),
+        ):
+            with self.subTest(extra=extra):
+                cli = self.install_claude(self.raw_status(extra))
+                with self.assertNoLogs("agent_subprocess", level="DEBUG"):
+                    result = await Client(executables={"claude": cli}).auth_status("claude", include_identity=True)
+                self.assertEqual((result.outcome, result.status, result.sign_in_ends_at, result.account_email),
+                                 ("succeeded", "signed_in_eligible", *expected))
+
+    async def test_claude_run_admission_ignores_unreadable_new_members(self):
+        session = "01234567-89ab-cdef-0123-456789abcdef"
+        cli = self.install_claude(self.raw_status('"email": 1e400, "loginExpiresAt": 1e400'), run={"steps": [
+            {"read_stdin": {}},
+            {"emit": {"type": "system", "subtype": "init", "session_id": session, "tools": [], "mcp_servers": []}},
+            {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": "OK",
+                      "session_id": session}},
+        ]})
+        result = await Client(executables={"claude": cli}).run(RunRequest("claude", self.root, Prompt.text("Synthetic.")))
+        self.assertEqual((result.status, result.error), ("succeeded", None))
+
+    async def test_sign_in_and_sign_out_tell_neither(self):
+        told = {"email": ADDRESS, "loginExpiresAt": "2027-01-18T17:00:54Z"}
+        cli = self.install_claude(self.plan_account(**told))
+        claude = await Client(executables={"claude": cli}).sign_out("claude")
+        with_address = {"requiresOpenaiAuth": True, "account": {**ELIGIBLE["account"], "email": ADDRESS}}
+        client = self.install([start(), completed(LOGIN_ID, True), challenge(self.sentinel),
+                               {"wait_for_file": _SEEN, "timeout_ms": 10000}, *read_account(3, with_address)])
+        events, codex = await _auth_call(client, "codex", "sign_in", "device", self.root / _SEEN)
+        self.assertEqual((codex.status, claude.status), ("signed_in_eligible", "signed_in_eligible"))
+        for result in (codex, claude):
+            self.assertEqual((result.sign_in_ends_at, result.account_email), (None, None))
+        self.assertNotIn(ADDRESS, repr((events, codex, claude)))
+
+    async def test_codex_status_reports_the_address_only_when_asked(self):
+        account = {**ELIGIBLE["account"], "email": ADDRESS}
+        for number, (data, include, address) in enumerate((
+            ({"requiresOpenaiAuth": True, "account": account}, True, ADDRESS),
+            ({"requiresOpenaiAuth": True, "account": account}, False, None),
+            (ELIGIBLE, True, None),
+            ({"requiresOpenaiAuth": True, "account": {**account, "email": "a\u0007@example.test"}}, True, None),
+            ({"requiresOpenaiAuth": True, "account": {"type": "apiKey", "email": ADDRESS}}, True, None),
+            ({"requiresOpenaiAuth": False, "account": account}, True, None),
+        )):
+            with self.subTest(number=number):
+                client = self.install(read_account(2, data), name=f"codex-identity-{number}")
+                with self.assertNoLogs("agent_subprocess", level="DEBUG"):
+                    result = await client.auth_status("codex", include_identity=include)
+                self.assertEqual((result.account_email, result.sign_in_ends_at), (address, None))
+                self.assertNotIn(ADDRESS, repr((result, result.error)))
+
+    async def test_include_identity_is_a_bool(self):
+        with self.assertRaises(TypeError):
+            await Client().auth_status("claude", include_identity=1)
+
+    async def test_a_status_without_the_member_gets_the_result_of_before(self):
+        # An SDK that does not know the new members sends no `include_identity`.
+        cli = self.install_claude(self.plan_account(email=ADDRESS, loginExpiresAt="2027-01-18T17:00:54Z"))
+        core = await asyncio.create_subprocess_exec(
+            real_core(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        await core.stdout.readline()
+        core.stdin.write(json.dumps({
+            "type": "auth", "auth_id": "older", "provider": "claude", "action": "status",
+            "deadline_seconds": 10, "executable": [str(cli)],
+        }).encode() + b"\n")
+        while (frame := json.loads(await asyncio.wait_for(core.stdout.readline(), 20)))["type"] != "finished":
+            pass
+        core.stdin.close()
+        await asyncio.wait_for(core.wait(), 20)
+        self.assertEqual(frame["auth"], {
+            "auth_id": "older", "provider": "claude", "action": "status", "outcome": "succeeded",
+            "status": "signed_in_eligible", "plan": "max", "cancellation": None, "error": None,
+        })
+
+    async def test_the_core_takes_include_identity_on_a_status_only(self):
+        for action, value in (("sign_out", True), ("status", "yes")):
+            with self.subTest(action=action):
+                core = await asyncio.create_subprocess_exec(
+                    real_core(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                await core.stdout.readline()
+                core.stdin.write(json.dumps({
+                    "type": "auth", "auth_id": "identity", "provider": "codex", "action": action,
+                    "deadline_seconds": 10, "include_identity": value,
+                }).encode() + b"\n")
+                output, _ = await asyncio.wait_for(core.communicate(), 20)
+                self.assertEqual(json.loads(output.splitlines()[-1])["auth"]["error"]["code"], "invalid_request")
 
     async def test_claude_terminal_refuses_detached_caller(self):
         cli = self.install_claude()
@@ -2027,6 +2183,47 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
             records = read_observations(root / "core.observations.jsonl")
             self.assertTrue(any(row["event"] == "write" for row in records))
             self.assertFalse(any(row["event"] == "read" for row in records))
+
+    def test_the_new_members_are_taken_only_from_a_frame_that_may_carry_them(self):
+        told = {"account_email": ADDRESS}
+        end = {"sign_in_ends_at": "2027-01-18T17:00:54+00:00"}
+        eligible = {"outcome": "succeeded", "status": "signed_in_eligible", "plan": "max", "error": None}
+        failed = {"outcome": "failed", "status": "signed_in_eligible", "plan": "max",
+                  "error": {"code": "auth_busy", "message": "A sentence."}}
+        ineligible = {**eligible, "status": "signed_in_ineligible"}
+        for action, include, result, extra in (
+            ("status", False, eligible, told),
+            ("sign_out", False, {**eligible, "status": "signed_out", "plan": None}, told),
+            ("sign_out", False, {**eligible, "status": "signed_out", "plan": None}, end),
+            ("status", True, failed, told),
+            ("status", True, failed, end),
+            ("status", True, ineligible, told),
+            ("status", True, ineligible, end),
+        ):
+            with self.subTest(action=action, result=result["outcome"], extra=list(extra), include=include):
+                operation = AuthOperation("id", "claude", action, None, 10, None, include)
+                decoder = operation.inbound()
+                decoder.accept(_HELLO)
+                decoder.accept(json.dumps({"type": "auth_event", **operation.identity(), "kind": "started",
+                                           "data": {}, "sequence": 1}).encode())
+                with self.assertRaises(WireError):
+                    decoder.accept(json.dumps({"type": "finished", "auth": {
+                        **operation.identity(), **result, "cancellation": None, **extra}}).encode())
+
+    async def test_an_old_core_refuses_an_asked_address_before_the_request(self):
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            executable = root / fake_core().name
+            features = [name for name in CURRENT if name != "account_identity"]
+            install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": [
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.22.0", "features": features}},
+                {"read_stdin": {}},
+            ]}, "core.observations.jsonl")
+            with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}):
+                result = await Client().auth_status("claude", include_identity=True)
+            self.assertEqual((result.error.code, result.error.message, result.account_email),
+                             ("core_error", OLDER_CORE, None))
+            self.assertFalse(any(row["event"] == "read" for row in read_observations(root / "core.observations.jsonl")))
 
     async def test_gui_watchdog(self):
         from agent_subprocess._transport import core_transport as _core_transport

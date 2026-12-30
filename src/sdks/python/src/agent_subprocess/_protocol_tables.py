@@ -131,7 +131,7 @@ WATCHDOG_SECONDS = 30
 SESSION_HANDSHAKE_SECONDS = 120
 CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
 CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt", "model_literal", "sub_agents", "context_window",)
-REQUIRED_FEATURES = ("auth", "claude_gui_auth", "claude_code_sign_in", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_event_credit", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "chat_context", "chat_compact", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status",)
+REQUIRED_FEATURES = ("auth", "claude_gui_auth", "claude_code_sign_in", "account_identity", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_event_credit", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "chat_context", "chat_compact", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status",)
 CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
@@ -162,6 +162,14 @@ MAX_RUN_TAG_KEY_BYTES = 64
 MAX_RUN_TAG_VALUE_BYTES = 256
 MAX_RUN_TAGS_BYTES = 2048
 MAX_COMPACTION_PLACES = 32
+MAX_PROMPT_BYTES = 1048576
+MAX_EXACT_CONTAINERS = 32
+MAX_EXACT_VALUES = 65536
+MAX_EXACT_NUMBER_BYTES = 64
+MAX_EXACT_DIGITS = 34
+MAX_EXACT_EXPONENT = 999
+MAX_EXACT_ADJUSTED = 18
+MAX_EXACT_NEGATIVE_ADJUSTED = 308
 PROTOCOL_VERSION = 1
 WIRE_ID_PATTERN = '[A-Za-z0-9._:-]{1,128}'
 IDENTIFIER_PATTERN = '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'
@@ -175,10 +183,54 @@ MAX_IMAGE_BYTES = 1048576
 MAX_IMAGE_COUNT = 4
 MAX_IMAGE_BASE64_BYTES = 1572864
 APP_TOOLS_PERMISSION = 'app_tools'
+INPUT_MESSAGES = {
+    'attested_removed': 'App tools no longer run under an attested supervisor. Build the request again.',
+    'image_bytes': 'An image must contain between 1 byte and 1 MiB.',
+    'image_count': 'Attach at most four images.',
+    'image_total': 'The encoded images exceed the 1.5 MiB limit.',
+    'image_object': 'Images must be bounded ImageInput objects.',
+    'image_text': 'Supply nonempty text without NUL characters with images.',
+    'prompt_rejected': 'The prompt or image attachments are invalid.',
+    'executables': 'Use a trusted codex or claude command with an absolute executable path.',
+    'executable_path': 'The executable override needs a nonempty path.',
+    'inventory_operation': 'operation must be run, interactive or auth.',
+    'question_operation': 'operation must be run or interactive.',
+    'native_tools_operation': 'native_tools requires operation="run" or operation="interactive".',
+    'run_features': 'selected must be a tuple of registered run feature names.',
+    'features': 'selected must be a tuple of registered feature names.',
+    'session_resume': 'Invalid session or resume selector.',
+    'permissions_selector': 'Invalid permissions selector.',
+    'approval_mode_selector': 'Invalid approval_mode selector.',
+    'auth_provider': 'provider must be codex or claude.',
+    'auth_method': 'method must be browser, code, device, gui or terminal.',
+    'include_identity': 'include_identity must be a boolean.',
+    'local_only_options': 'local_only and require_local_only must be booleans.',
+    'old_core_local_only': 'The core is older than this SDK and has no local calls only. Update the core or remove the option.',
+    'run_id': 'The run ID must be 1 to 128 safe characters.',
+    'session_ref': 'The session reference must be 1 to 128 safe characters.',
+    'command_id': 'The command ID must be 1 to 128 safe characters.',
+    'session_command': 'Unknown session command.',
+    'frame_limit': 'The request exceeds the 8 MiB frame limit.',
+    'request_too_large': 'The {request} request is too large.',
+    'command_too_large': 'The session command is too large.',
+    'provider': 'The provider must be codex or claude.',
+    'provider_launch': 'Choose the codex or claude provider.',
+    'permission_profile': 'Unknown permission profile.',
+    'approval_mode': 'The approval mode must be an identifier.',
+    'acknowledgement': 'The full-access acknowledgement must be true or false.',
+    'payload': 'The request payload must be a strict JSON object within its limits.',
+    'prompt_file_size': 'The prompt exceeds the 1 MiB limit.',
+    'prompt': 'Supply a Prompt with text for the provider.',
+    'model_literal': 'model_literal must be a boolean.',
+    'report_spec': 'Describe reports with a ReportSpec of named ReportType entries.',
+    'unencodable': 'The request cannot be encoded as UTF-8 JSON.',
+    'trust_token': 'Invalid workspace trust preview token.',
+    'auth_bad_frame': 'The core sent an invalid authentication frame.',
+}
+CHECK_LONG_BYTES = 65536
 RUN_SESSION_DEFAULT = 'ephemeral'
 RUN_SESSION_FIELDS = {'ephemeral': {}, 'persistent': {'session': 'persistent'}}
 RUN_SESSION_ERROR = 'Choose an ephemeral or persistent session.'
-RUN_NESTED_OPT_INS = (('app_tools', ('servers',), 'app_tools_multi_server'),)
 RUN_OPT_INS = ('run_usage', 'tool_inventory')
 INVENTORY_OPT_INS = {'auth': ('operation_facts_v1', 'windows_install')}
 INSTALL_OPT_INS = ('windows_install',)

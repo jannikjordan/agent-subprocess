@@ -33,7 +33,20 @@ fn guard() -> (Guard<'static>, impl Sized) {
     (guard, (stop, jobs))
 }
 
+/// Report the request made last as completely written.
+fn written(guard: &mut Guard<'_>) {
+    let (flushed, written) = tokio::sync::oneshot::channel();
+    flushed.send(()).unwrap();
+    guard.sent(written);
+}
+
+/// Answer a request after it was written.
 fn answer(guard: &mut Guard<'_>, request: &Value, body: Value) -> Result<Step> {
+    written(guard);
+    reply(guard, request, body)
+}
+
+fn reply(guard: &mut Guard<'_>, request: &Value, body: Value) -> Result<Step> {
     guard.receive(
         &json!({"type":"control_response", "response":{
             "request_id":request["request_id"], "subtype":"success", "response":body}}),
@@ -56,8 +69,27 @@ async fn the_inventory_is_asked_only_after_the_settings_are_proven() {
 }
 
 #[tokio::test]
+async fn an_answer_before_its_request_is_written_ends_the_app_tools_start() {
+    for stage in ["initialize", "get_settings", "mcp_status"] {
+        let (mut guard, _keep) = guard();
+        let mut request = guard.begin();
+        let mut bodies = [initialize_reply(), settings_reply(), json!({"mcpServers":[]})]
+            .into_iter();
+        while request["request"]["subtype"] != stage {
+            answer(&mut guard, &request, bodies.next().unwrap()).unwrap();
+            request = guard.tick(false).unwrap().unwrap();
+        }
+        // Queued, but the write is not confirmed.
+        let (_flushed, unwritten) = tokio::sync::oneshot::channel();
+        guard.sent(unwritten);
+        let error = reply(&mut guard, &request, bodies.next().unwrap()).err().expect(stage);
+        assert_eq!(error.code(), Some("local_only_refused"), "{stage}");
+    }
+}
+
+#[tokio::test]
 async fn a_looser_answer_ends_the_app_tools_start() {
-    for stage in ["initialize", "settings"] {
+    for stage in ["initialize", "settings", "served_settings_state"] {
         let (mut guard, _keep) = guard();
         let first = guard.begin();
         let mut ready = initialize_reply();
@@ -70,7 +102,12 @@ async fn a_looser_answer_ends_the_app_tools_start() {
             Ok(_) => {
                 let settings = guard.tick(false).unwrap().unwrap();
                 let mut reply = settings_reply();
-                reply["effective"]["disableAllHooks"] = json!(false);
+                if stage == "settings" {
+                    reply["effective"]["disableAllHooks"] = json!(false);
+                } else {
+                    // The plan name of the first answer looks personal.
+                    reply["served_settings_state"] = json!("applied");
+                }
                 answer(&mut guard, &settings, reply).err().expect(stage)
             }
         };
@@ -107,7 +144,7 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     let launcher = fake.directory.join("claude");
     let binary = fake.request["executable"][0].as_str().unwrap().to_owned();
     if fs::hard_link(&binary, &launcher).is_err() {
-        fs::copy(&binary, &launcher).unwrap();
+        process::copy_program(binary.as_ref(), &launcher);
     }
     fs::copy(fake.directory.join("scenario.json"), fake.directory.join("claude.scenario.json"))
         .unwrap();
@@ -164,4 +201,70 @@ fn an_app_server_without_its_whole_origin_is_refused() {
         assert!(!complete_provenance(&incomplete), "{field}");
     }
     assert!(complete_provenance(&server("connected")));
+}
+
+#[tokio::test]
+async fn activity_after_the_result_ends_a_proven_app_tools_run() {
+    let ended = || {
+        let (mut guard, keep) = guard();
+        // The mark of a turn whose result has arrived.
+        guard.close();
+        (guard, keep)
+    };
+    let receive = |frame: Value| ended().0.receive(&frame, &mut Vec::new(), false).map(drop);
+    for harmless in [
+        json!({"type":"system","subtype":"ui_invalidate"}),
+        json!({"type":"keep_alive"}),
+    ] {
+        assert!(receive(harmless.clone()).is_ok(), "{harmless}");
+    }
+    for record in [
+        json!({"type":"system","subtype":"status","status":"requesting"}),
+        json!({"type":"system","subtype":"init"}),
+        json!({"type":"system","subtype":"task_started"}),
+        json!({"type":"assistant"}),
+        json!({"type":"stream_event","event":{"type":"ping"}}),
+        json!({"type":"control_request","request":{"subtype":"can_use_tool"}}),
+        json!({"type":"control_request","request":{"subtype":"mcp_message",
+            "message":{"method":"tools/call"}}}),
+    ] {
+        let error = receive(record.clone()).err().expect("refusal");
+        assert_eq!(error.code(), Some("local_only_refused"), "{record}");
+    }
+}
+
+/// The session start itself, past the admission that refuses chats.
+#[tokio::test]
+async fn an_app_tools_chat_is_refused_at_its_own_start() {
+    process::start_test_spawner();
+    let fake = Fake::new(released());
+    let mut request = fake.request.clone();
+    for key in ["run_id", "prompt", "deadline_seconds", "tool_inventory", "run_usage"] {
+        request.as_object_mut().unwrap().remove(key);
+    }
+    request["type"] = json!("open_session");
+    request["session_ref"] = json!("chat");
+    request["session"] = json!("ephemeral");
+    let Inbound::OpenSession(id, Some(frame)) =
+        crate::wire::protocol::parse_frame(request.to_string().as_bytes(), true)
+    else {
+        panic!("attributable request");
+    };
+    let writer = Writer::new();
+    let (commands, frames) = mpsc::channel(1);
+    let (close, closed) = tokio::sync::watch::channel(None);
+    let (_handle, stop) = process::stop_channel();
+    let mode = crate::session::one_turn::Mode::Chat;
+    let session = crate::session::run(
+        id, Some(frame), &writer, frames, closed, &stop, Instant::now(),
+        (mode, crate::system::policy::LocalOnly::On(crate::system::policy::Source::Client)),
+    );
+    crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope(
+        [2, 1, 353],
+        process::CHILD_ENVIRONMENT.scope(fake.environment(), session),
+    )
+    .await;
+    drop((commands, close));
+    let result = writer.take_finished_for_test().expect("expected terminal frame");
+    assert_eq!(result["session"]["error"]["code"], "local_only_refused", "{result}");
 }

@@ -30,6 +30,7 @@
   ]},
   "then": {"properties": {"consent": {"const": false}}, "not": {"required": ["preview_token"]}},
   "else": {"required": ["consent", "preview_token"], "properties": {"consent": {"const": true}}},
+  "x-trust-messages": {"malformed_token": "Invalid workspace trust preview token."},
   "$defs": {
     "id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
     "token": {"type": "string", "pattern": "^v1:[a-f0-9]{64}$"},

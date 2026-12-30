@@ -1,3 +1,4 @@
+use crate::system::policy::LocalOnly;
 use crate::system::process::StartGate;
 use crate::base::failure::Failure;
 use crate::system::process::{self, Invocation, Reply, Stop};
@@ -35,7 +36,7 @@ pub(super) fn prepare(
     executable: Vec<OsString>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
-    id: String,
+    (id, local_only): (String, LocalOnly),
 ) -> (Probe, impl Future<Output = ()> + 'static) {
     let (begin, start) = oneshot::channel();
     let (publish, result) = oneshot::channel();
@@ -46,7 +47,7 @@ pub(super) fn prepare(
                 &executable,
                 &cwd,
                 environment,
-                &id,
+                (&id, local_only),
                 &stop,
                 deadline,
                 publish,
@@ -64,7 +65,7 @@ async fn active(
     executable: &[OsString],
     cwd: &Path,
     environment: Vec<(OsString, OsString)>,
-    id: &str,
+    (id, local_only): (&str, LocalOnly),
     stop: &Stop,
     deadline: Instant,
     publish: oneshot::Sender<Option<bool>>,
@@ -80,7 +81,7 @@ async fn active(
     };
     let output = Mutex::new(Vec::new());
     process::run_child_in(
-        (invocation, StartGate::outside_local_only()),
+        (invocation, StartGate::never_in_local_only(local_only, "A Claude chat")),
         &mut |line| {
             let mut output = output.lock().unwrap();
             if output.len() + line.len() > LIST_BYTES {
@@ -135,4 +136,26 @@ fn valid_entry(entry: &Value) -> bool {
             .get("pid")
             .is_none_or(|pid| pid.as_u64().is_some_and(|pid| pid > 0))
         && entry.get("sessionId").is_none_or(Value::is_string)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::system::platform::TemporaryDirectory;
+    use crate::system::policy::Source;
+    use crate::system::process::{marker_program, start_test_spawner};
+
+    #[tokio::test]
+    async fn the_session_listing_starts_nothing_in_the_mode() {
+        start_test_spawner();
+        for (local_only, ran) in [(LocalOnly::On(Source::Client), false), (LocalOnly::Off, true)] {
+            let root = TemporaryDirectory::new().unwrap();
+            let (argv, mark) = marker_program(root.path());
+            let asked = ("00000000-0000-4000-8000-000000000001".to_owned(), local_only);
+            let (probe, cleanup) = prepare(argv, root.path().to_owned(), Vec::new(), asked);
+            probe.active(Instant::now() + Duration::from_secs(8)).await;
+            cleanup.await;
+            assert_eq!(mark.exists(), ran, "{local_only:?}");
+        }
+    }
 }

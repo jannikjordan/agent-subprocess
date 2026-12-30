@@ -64,6 +64,10 @@ pub use run::{Exit, Output, run_child};
 #[cfg(test)]
 pub(crate) use spawn::TEST_CHECKED_STARTS;
 pub(crate) use run::{run_child_in, run_child_with_settlement};
+#[cfg(test)]
+pub(crate) use options::copy_program;
+#[cfg(all(test, unix))]
+pub(crate) use options::marker_program;
 pub(crate) use session::{
     CloseDiagnostic, Closed, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
     with_session_child_diagnostics,

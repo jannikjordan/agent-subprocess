@@ -24,6 +24,7 @@ mod trees;
 mod turns;
 mod write_attempt;
 
+use crate::system::policy::LocalOnly;
 use commands::write_command_result;
 use dispatch::WritingApproval;
 pub(crate) use dispatch::{ApprovalWrite, Replacement};
@@ -46,6 +47,7 @@ use crate::wire::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionC
 use crate::providers::{
     Provider, claude_session, codex_app_server,
 };
+use crate::rules::run_rules::MAX_PROMPT_BYTES;
 use crate::screening::user_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -66,7 +68,6 @@ pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 // The user's cutoff expires before the automatic refusal can be written.
 // Give the refusal a short budget for I/O without extending a grant.
 const APPROVAL_REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
-const TEXT_LIMIT: usize = 1024 * 1024;
 const REVIEW_ID_PREFIX: &str = "review:";
 const COMMAND_LIMIT: usize = crate::rules::run_rules::RECEIPT_FRAMES - 1;
 
@@ -239,12 +240,12 @@ pub(crate) async fn run(
     close: watch::Receiver<Option<String>>,
     stop: &Stop,
     start: Instant,
-    mode: Mode<'_>,
+    (mode, local_only): (Mode<'_>, LocalOnly),
 ) {
     let one_turn = mode.one_turn().is_some();
     let request = frame
         .ok_or_else(invalid)
-        .and_then(|frame| OpenSession::parse(id.provider, frame, one_turn));
+        .and_then(|frame| OpenSession::parse(id.provider, frame, one_turn, local_only));
     run_open(id, request, writer, frames, close, stop, start, mode).await;
 }
 
@@ -454,7 +455,7 @@ mod tests {
             else {
                 panic!("attributable request");
             };
-            let parsed = OpenSession::parse(id.provider, frame, false);
+            let parsed = OpenSession::parse(id.provider, frame, false, LocalOnly::Off);
             assert_eq!(parsed.is_ok(), accepted, "{field}");
         }
     }
@@ -532,6 +533,7 @@ mod tests {
             provider: Provider::Codex,
         };
         let request = OpenSession {
+            local_only: LocalOnly::Off,
             cwd: ".".into(),
             executable: None,
             mode: "ask".into(),

@@ -203,6 +203,14 @@ async fn a_failed_result_keeps_nothing() {
 }
 
 #[tokio::test]
+async fn a_contradiction_after_the_result_keeps_nothing() {
+    let change = |script: &mut Vec<Value>| {
+        script.push(json!({"send":{"type":"system", "subtype":"task_started"}}));
+    };
+    assert_nothing_kept(json!({}), change, "local_only_refused").await;
+}
+
+#[tokio::test]
 async fn an_invalid_structured_output_keeps_nothing() {
     let schema: Value = serde_json::from_str(SCHEMA).unwrap();
     let change = |script: &mut Vec<Value>| {
@@ -378,4 +386,56 @@ async fn a_folder_that_changed_before_the_process_starts_starts_none() {
         assert_not_started(name, true).await;
     }
     assert_not_started("claims", true).await;
+}
+
+/// Make the fake answer a plain run, as one without the mode sends it.
+fn plain_scenario(fake: &Fake) {
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["run"] = json!({"steps":[{"read_stdin":{"expect":PROMPT}},
+        {"emit":native::init()}, {"emit":native::result(json!("u"), 1, "Synthetic answer.")}]});
+    scenario.as_object_mut().unwrap().remove("session");
+    fs::write(path, scenario.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_chat_continued_without_the_mode_is_not_resumed_in_it() {
+    let (fake, first) = started(true, |_| ()).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    assert_eq!(entries(&fake).len(), 1);
+    plain_scenario(&fake);
+    let result = dispatch(&fake, run_frame(&fake, &resume(json!({}))), false).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert!(entries(&fake).is_empty());
+    assert_refused_unstarted(&fake, json!({})).await;
+}
+
+#[tokio::test]
+async fn an_entry_that_cannot_be_removed_ends_the_run_before_its_prompt() {
+    let (fake, first) = started(true, |_| ()).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    // A folder in its place cannot be removed as a file and is not missing.
+    let entry = entries(&fake).remove(0);
+    fs::remove_file(&entry).unwrap();
+    fs::create_dir(&entry).unwrap();
+    plain_scenario(&fake);
+    let result = dispatch(&fake, run_frame(&fake, &resume(json!({}))), false).await;
+    assert_eq!(result["error"]["code"], "core_error", "{result}");
+    assert_eq!(prompts(&fake), 1, "only the first run's prompt");
+}
+
+#[tokio::test]
+async fn a_chat_that_could_not_be_kept_answers_and_is_not_resumed() {
+    let (fake, first) = started(true, |_| ()).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    // A folder with content in its place keeps the entry from being published.
+    let entry = entries(&fake).remove(0);
+    fs::remove_file(&entry).unwrap();
+    fs::create_dir(&entry).unwrap();
+    fs::write(entry.join("content"), "").unwrap();
+    let frame = run_frame(&fake, &json!({"session":"persistent"}));
+    let result = dispatch(&fake, frame, true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["native_session_id"], native::SESSION, "{result}");
+    assert_refused_unstarted(&fake, json!({})).await;
 }

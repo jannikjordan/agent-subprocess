@@ -232,6 +232,8 @@ pub(crate) struct GuardedTurn {
 impl GuardedTurn {
     pub(crate) fn new(hold: Hold, proof: Option<Proof>, prompt: &str) -> Self {
         let id = crate::providers::session_events::PromptIds::default().next();
+        // Without a proof no request has to be tracked.
+        let asked = Arc::new(AtomicBool::new(proof.is_none()));
         Self {
             hold: Some(hold),
             proof,
@@ -242,13 +244,17 @@ impl GuardedTurn {
             phase: Arc::new(AtomicU8::new(HELD)),
             verified: Arc::default(),
             delivered: Arc::default(),
-            // The opening request is the process's first input.
-            asked: Arc::new(AtomicBool::new(true)),
+            asked,
         }
     }
 
     pub(crate) fn start() -> Vec<u8> {
         line(&super::codec::control("initialize", "initialize"))
+    }
+
+    /// The flag to set once the opening request is written completely.
+    pub(crate) fn opening(&self) -> Option<Arc<AtomicBool>> {
+        self.proof.is_some().then(|| Arc::clone(&self.asked))
     }
 
     /// The CLI has the whole prompt.
@@ -444,6 +450,12 @@ impl GuardedTurn {
             Some(_) => strict_record(record, MAX_RECORD).map_err(|_| invalid())?,
             None => serde_json::from_slice(record).map_err(|_| invalid())?,
         };
+        if let Some(proof) = &self.proof
+            && self.stage == Stage::Finished
+            && changes_the_session(&message)
+        {
+            return Err(proof.refuse("Claude changed its session after the result"));
+        }
         if !super::codec::is_activity(&message) {
             return if self.stage == Stage::Finished { Ok(Reply::Nothing) } else { provider_record(record) };
         }

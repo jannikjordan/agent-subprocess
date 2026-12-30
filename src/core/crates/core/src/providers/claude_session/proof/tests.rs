@@ -228,7 +228,9 @@ impl Exchange {
     fn new() -> Self {
         let gate: InputGate = Box::new(|| Ok(()));
         let proof = Some(Proof::local_only(&argv()));
-        Self { turn: GuardedTurn::new(Hold::Gate(gate), proof, "prompt") }
+        let exchange = Self { turn: GuardedTurn::new(Hold::Gate(gate), proof, "prompt") };
+        exchange.turn.opening().expect("tracked").store(true, Ordering::Release);
+        exchange
     }
 
     fn take(&mut self, id: &str, response: &Value) -> Result<Reply, Failure> {
@@ -263,6 +265,15 @@ impl Exchange {
 
 fn code_of(result: Result<Reply, Failure>) -> &'static str {
     result.err().expect("refusal").code
+}
+
+#[test]
+fn an_answer_before_the_opening_request_is_written_is_refused() {
+    let gate: InputGate = Box::new(|| Ok(()));
+    let proof = Some(Proof::local_only(&argv()));
+    let mut exchange = Exchange { turn: GuardedTurn::new(Hold::Gate(gate), proof, "prompt") };
+    assert_eq!(code_of(exchange.take("initialize", &initialize_reply())), "local_only_refused");
+    assert!(exchange.turn.expired());
 }
 
 #[test]
@@ -318,5 +329,44 @@ async fn no_turn_data_passes_before_the_report() {
         drop(release.await.unwrap());
         delivered.store(true, Ordering::Release);
         assert_eq!(code_of(exchange.send(&json!({"type":kind}))), "local_only_refused", "{kind}");
+    }
+}
+
+#[test]
+fn a_contradiction_after_the_result_fails_a_proven_run() {
+    let finished = || {
+        let mut exchange = Exchange::new();
+        let (release, delivered) = exchange.release();
+        drop(release);
+        delivered.store(true, Ordering::Release);
+        let end = json!({"type":"result","is_error":true});
+        assert!(matches!(exchange.send(&end), Ok(Reply::Close)));
+        exchange
+    };
+    let notice = json!({"type":"system","subtype":"ui_invalidate"});
+    assert!(matches!(finished().send(&notice), Ok(Reply::Nothing)));
+    for record in [
+        json!({"type":"system","subtype":"status","permissionMode":"acceptEdits"}),
+        json!({"type":"system","subtype":"task_started"}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{}]}),
+    ] {
+        assert_eq!(code_of(finished().send(&record)), "local_only_refused", "{record}");
+    }
+    for record in [json!({"type":"system","subtype":"init"}), json!({"type":"assistant"})] {
+        assert!(finished().send(&record).is_err(), "{record}");
+    }
+}
+
+#[test]
+fn a_personal_plan_name_does_not_replace_the_served_settings_state() {
+    for state in ["pending", "applied"] {
+        let mut exchange = Exchange::new();
+        let ready = initialize_reply();
+        assert_eq!(ready["account"]["apiProvider"], "firstParty");
+        exchange.answer("initialize", &ready);
+        let mut settings = settings_reply();
+        settings["served_settings_state"] = json!(state);
+        assert_eq!(code_of(exchange.take("settings", &settings)), "local_only_refused", "{state}");
+        assert!(!exchange.turn.released());
     }
 }

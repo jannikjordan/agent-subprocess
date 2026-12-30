@@ -154,6 +154,11 @@ impl Proof {
 
 /// The running process has to show a personal subscription itself. It reports
 /// no key or token source then, and its plan name is a display name.
+///
+/// No list of display names belongs here: they change without notice. The
+/// status check before the start admits only Pro and Max by their fixed names.
+/// What protects a run whose account changed in between is the proof's
+/// `served_settings_state == "ineligible"`.
 fn personal_subscription(account: &Value) -> bool {
     let plan = account["subscriptionType"].as_str().filter(|plan| !plan.is_empty());
     let organization = |plan: &str| {

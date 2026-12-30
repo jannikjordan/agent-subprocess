@@ -94,6 +94,8 @@ fn failed() -> Failure {
 }
 
 struct Context {
+    /// Whether this status was asked for the account address.
+    include_identity: bool,
     directory: crate::system::platform::TemporaryDirectory,
     store: Store,
     env: Vec<(OsString, OsString)>,
@@ -163,6 +165,7 @@ impl Context {
         }
         Ok(Self {
             _profiles: profiles,
+            include_identity: false,
             directory,
             store,
             env,
@@ -228,13 +231,14 @@ impl Context {
 
 impl Bound<'_> {
     async fn snapshot(&self, stop: &Stop, deadline: Instant) -> Result<Snapshot> {
-        let account = auth::claude_account(
+        let (account, data) = auth::claude_status(
             &self.argv,
             self.context.directory.path(),
             stop,
             deadline,
             Some(&self.context.store),
             self.context.local_only,
+            None,
         )
         .await?;
         let auth_source = account.auth_source();
@@ -243,6 +247,7 @@ impl Bound<'_> {
                 status: Status::Out,
                 auth_source,
                 plan: None,
+                details: Default::default(),
             },
             ClaudeAccount::Eligible(plan) => Snapshot {
                 status: Status::Eligible,
@@ -251,11 +256,13 @@ impl Bound<'_> {
                     .iter()
                     .copied()
                     .find(|known| *known == plan),
+                details: auth::SignInDetails::claude(&data, self.context.include_identity),
             },
             ClaudeAccount::Ineligible(_) => Snapshot {
                 status: Status::Ineligible,
                 auth_source,
                 plan: None,
+                details: Default::default(),
             },
         })
     }
@@ -332,8 +339,9 @@ pub(super) async fn execute(
         _ => {}
     }
     let stop = events.stop;
-    let context = Context::new(id.action, local_only, stop, deadline).await?;
+    let mut context = Context::new(id.action, local_only, stop, deadline).await?;
     context.refuse_early(id.action, stop, deadline).await?;
+    context.include_identity = request.asks_identity();
     let _locks = if id.action != Action::Status {
         Some(claims::auth_mutation(&context.store, stop, deadline).await?)
     } else {

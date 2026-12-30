@@ -455,6 +455,7 @@ mod tests {
             env: Vec::new(),
             neutral: crate::system::platform::TemporaryDirectory::new().unwrap(),
             banner: b"probed".to_vec(),
+            local_only: crate::system::policy::LocalOnly::Off,
         };
         let paths = Paths::new(&workspace, &base, profile.clone(), ".claude.json").unwrap();
         let (cancel, stop) = process::stop_channel();

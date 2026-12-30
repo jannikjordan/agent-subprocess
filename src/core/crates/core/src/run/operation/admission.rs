@@ -231,7 +231,7 @@ impl Admitted<'_> {
                 let gate = match guard {
                     Some((guard, route)) => {
                         let admission = preflight(
-                            request.provider, &argv, probe, checked.cwd(), guard, &route, stop, deadline, cleanup,
+                            request.provider, &argv, probe, checked.cwd(), guard, &route, (stop, deadline, local_only), cleanup,
                         ).await?;
                         state.auth_source = Some(AuthSource::Subscription);
                         admission.admit(guard, &mut state.usage_readings)?;
@@ -267,6 +267,8 @@ async fn command_line(
         // run_child uses the same cached restricted launch environment.
         let store = crate::account::folder::store(provider, &restricted_environment(), cwd);
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
+        // Without the mode: it can no longer resume this chat.
+        store.forget_started(id, stop, deadline).await?;
     }
     let mut command = command(argv, prepared.launch.argv());
     if let (Some(schema), Some(operand)) = (&state.schema, prepared.schema_operand.take()) {
@@ -297,7 +299,7 @@ async fn name_model(
         return Ok(());
     };
     let name = (family, request.selection.effort.as_deref());
-    let id = codex_family_id(argv, prepared.probe.path(), name, stop, deadline).await?;
+    let id = codex_family_id(argv, prepared.probe.path(), name, (stop, deadline, run.local_only)).await?;
     validate_model_effort(Provider::Codex, Some(&id), None)?;
     operand.bind(&mut command[argv.len()..], std::ffi::OsStr::new(&id));
     state.resolved_model = Some(id);

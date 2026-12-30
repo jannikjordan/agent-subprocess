@@ -170,7 +170,7 @@ pub(crate) async fn plist_json(
             interactive: false,
             records: RecordMode::Text,
             label: hook_label!("plist-convert"),
-        }, process::StartGate::outside_local_only()),
+        }, process::StartGate::not_a_provider()),
         &mut |record: &[u8]| {
             if json.len() + record.len() > MAX_FILE {
                 return Err(failed());

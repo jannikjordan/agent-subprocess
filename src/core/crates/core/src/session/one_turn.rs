@@ -1,5 +1,6 @@
 //! Configured one-turn driver, sharing interactive approval dispatch and native adapters.
 
+use crate::system::policy::LocalOnly;
 use super::*;
 use crate::wire::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
@@ -14,6 +15,10 @@ use std::path::PathBuf;
 // single test run under extreme Windows load.
 #[cfg(test)]
 const FIXTURE_BUDGET: Duration = Duration::from_secs(120);
+
+/// The longest line read from a CLI in a configured run.
+#[cfg(test)]
+const NATIVE_RECORD_LIMIT: usize = 1024 * 1024;
 
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
 #[cfg(test)]
@@ -540,7 +545,7 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
         .scope(
             (),
             crate::system::process::with_one_turn_child(
-                (spec, crate::system::process::StartGate::outside_local_only()),
+                (spec, crate::system::process::StartGate::off()),
                 stop,
                 deadline,
                 |mut input, output| async move {
@@ -551,10 +556,10 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
                     loop {
                         let mut record = Vec::new();
                         (&mut output)
-                            .take((TEXT_LIMIT + 1) as u64)
+                            .take((NATIVE_RECORD_LIMIT + 1) as u64)
                             .read_until(b'\n', &mut record)
                             .await?;
-                        if record.len() > TEXT_LIMIT {
+                        if record.len() > NATIVE_RECORD_LIMIT {
                             return Err(Failure::protocol(
                                 "The CLI exceeded the 1 MiB native record limit.",
                             )
@@ -709,7 +714,7 @@ pub(crate) async fn run(
     frames: mpsc::Receiver<Inbound>,
     close: watch::Receiver<Option<String>>,
     stop: &Stop,
-    start: Instant,
+    (start, local_only): (Instant, LocalOnly),
 ) {
     let deadline = deadline_after(request.deadline_seconds, start);
     let mut state = State::new(request.provider, Some(request.prompt.clone()), deadline);
@@ -733,7 +738,7 @@ pub(crate) async fn run(
             return Err(Failure::unsupported(crate::rules::evidence::CONFIGURED_UNAVAILABLE));
         }
         if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
-        if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
+        if request.prompt.len() > MAX_PROMPT_BYTES || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
             return Err(Failure::invalid_request("Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
         }
         crate::run::operation::check_executable(request.executable.as_deref())?;
@@ -771,7 +776,7 @@ pub(crate) async fn run(
         if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }
         let (cancel, local_stop) = crate::system::process::stop_channel();
         // Keep the session driver's large parser future off the caller's stack.
-        let operation = Box::pin(crate::system::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start, Mode::OneTurn(&mut state))));
+        let operation = Box::pin(crate::system::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start, (Mode::OneTurn(&mut state), local_only))));
         tokio::pin!(operation);
         let failure = tokio::select! {
             biased;

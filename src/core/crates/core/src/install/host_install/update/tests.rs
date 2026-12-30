@@ -15,7 +15,7 @@ async fn custom_executables_and_invalid_requests_stop_before_any_work() {
         let Inbound::CliUpdate(id, request) = protocol::parse_frame(&request(fields), true) else {
             panic!("attributable request");
         };
-        run(id, request, &stop, Instant::now()).await
+        run(id, request, &stop, Instant::now(), crate::system::policy::LocalOnly::Off).await
     };
     for action in ["check", "update"] {
         let report = answer(&format!(r#","action":"{action}","custom_executable":true"#)).await;
@@ -314,7 +314,7 @@ async fn an_unreadable_request_names_no_action_and_no_reason() {
         run_id: "r1".into(),
         provider: Provider::Codex,
     };
-    let result = run(id, None, &stop, Instant::now()).await;
+    let result = run(id, None, &stop, Instant::now(), crate::system::policy::LocalOnly::Off).await;
     assert_eq!(result["error"]["code"], "invalid_request");
     assert!(result.get("action").is_none() && result["error"].get("reason").is_none());
     assert!(validator.is_valid(&json!({"type": "finished", "cli_update": result})));

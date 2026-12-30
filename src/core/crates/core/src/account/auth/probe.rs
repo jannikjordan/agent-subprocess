@@ -325,10 +325,9 @@ pub(crate) async fn codex_family_id(
     argv: &[OsString],
     cwd: &Path,
     (family, effort): (&str, Option<&str>),
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<String> {
-    let probe = read_catalog(Provider::Codex, argv, cwd, LocalOnly::Off, stop, deadline).await?;
+    let probe = read_catalog(Provider::Codex, argv, cwd, local_only, stop, deadline).await?;
     Ok(probe.catalog.resolve(family, effort)?)
 }
 
@@ -342,7 +341,7 @@ async fn read_catalog(
     deadline: Instant,
 ) -> Result<CatalogProbe> {
     let (launch, start) = match provider {
-        Provider::Codex => (account_launch(provider, cwd)?, StartGate::outside_local_only()),
+        Provider::Codex => (account_launch(provider, cwd)?, StartGate::never_in_local_only(local_only, "Codex models")),
         Provider::Claude => {
             let mut launch = claude_usage_launch();
             restrict_launch(&mut launch, local_only);

@@ -142,7 +142,12 @@ impl Connection<'_> {
         }
         if self.turns.init_by.is_some_and(|by| by <= now) {
             self.turns.init_by = None;
-            if let Some(turn) = self.open_turn().map(|turn| turn.id) {
+            let open = self.open_turn().map(|turn| turn.id);
+            if open.is_some() && self.turns.stopped_waiting {
+                // The app's stop ends the turn, once Claude has answered it.
+                self.turn.as_mut().expect("open turn").outcome = Some("interrupted");
+                self.finish_turn().await?;
+            } else if let Some(turn) = open {
                 // A late answer must not reach the next message.
                 let request = format!("unassigned-{turn}");
                 self.send(codec::control(&request, "interrupt"))?;
@@ -178,7 +183,11 @@ impl Connection<'_> {
     }
 
     /// Fail the user turn once the CLI has both answered and ended it.
-    async fn release_unassigned(&mut self) -> Result<()> {
+    pub(super) async fn release_unassigned(&mut self) -> Result<()> {
+        // The next prompt waits until Claude has answered a stop of this turn.
+        if self.turn.as_ref().is_some_and(|turn| !turn.stop_answered()) {
+            return Ok(());
+        }
         let Some(failing) = self.turns.failing.take_if(|failing| failing.answered && failing.ended)
         else {
             return Ok(());

@@ -179,8 +179,7 @@ async fn run_inventory(
                 overrides,
                 windows_install,
                 &entries,
-                stop,
-                installer_deadline,
+                (stop, installer_deadline, local_only),
             );
             Some(facts.await)
         }
@@ -228,7 +227,8 @@ async fn first_request(
             if matches!(next.0, Inbound::Invalid) {
                 writer.close();
             }
-            Ok(next)
+            // What the check asked for holds for what it was asked about.
+            Ok((next.0, asked.and(next.1)))
         }
         other => Ok((other, asked)),
     }
@@ -300,7 +300,7 @@ async fn dispatch(
             {
                 request = None;
             }
-            session::run(id, request, writer, frames, close, &stop, start, session::one_turn::Mode::Chat).await;
+            session::run(id, request, writer, frames, close, &stop, start, (session::one_turn::Mode::Chat, local_only)).await;
             return 0;
         }
         other => other,
@@ -319,7 +319,7 @@ async fn dispatch(
         && request.images.is_empty()
     {
         if let Inbound::Run(request) = first {
-            session::one_turn::run(request, writer, frames, close, &stop, start).await;
+            session::one_turn::run(request, writer, frames, close, &stop, (start, local_only)).await;
             return 0;
         }
         unreachable!();
@@ -339,13 +339,13 @@ async fn dispatch(
             account::host_auth::run(id, request, writer, &stop, start, codes, local_only).await
         },
         Inbound::WorkspaceTrust(id, request) => {
-            writer.finish_trust(account::trust::run(id, request, &stop, start).await)
+            writer.finish_trust(account::trust::run(id, request, &stop, start, local_only).await)
         }
         Inbound::InstallCli(id, request) => {
-            writer.finish_install(install::host_install::run(id, request, &stop, start).await)
+            writer.finish_install(install::host_install::run(id, request, &stop, start, local_only).await)
         }
         Inbound::CliUpdate(id, request) => {
-            writer.finish_update(install::host_install::update::run(id, request, &stop, start).await)
+            writer.finish_update(install::host_install::update::run(id, request, &stop, start, local_only).await)
         }
         Inbound::Inventory(request) => run_inventory(request, writer, &stop, start, local_only).await,
         Inbound::InvalidRun {
