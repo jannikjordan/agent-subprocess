@@ -181,7 +181,7 @@ RUN_NESTED_OPT_INS = (('app_tools', ('servers',), 'app_tools_multi_server'),)
 RUN_OPT_INS = ('run_usage', 'tool_inventory')
 INVENTORY_OPT_INS = {'auth': ('operation_facts_v1', 'windows_install')}
 INSTALL_OPT_INS = ('windows_install',)
-APP_SESSION_OMITTED = ('workspace_trusted', 'trust_workspace', 'approval_mode', 'approval_policy', 'approval_timeout_seconds', 'acknowledge_unrestricted', 'env_passthrough', 'native_tools', 'title', 'resume_session_id')
+APP_SESSION_OMITTED = ('workspace_trusted', 'approval_mode')
 CHAT_SESSION_FIELDS = {'persistent': {}, 'ephemeral': {'session': 'ephemeral'}}
 CHECK_CHAT_LEFT_OUT = ('context_window', 'sub_agents')
 MODEL_OPERATIONS = (None, 'run')
@@ -209,7 +209,10 @@ AUTH_CODE_NOT_AWAITED = 'No sign-in code is awaited now.'
 AUTH_CODE_UNCONFIRMED = "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
-AUTH_EVENT_KINDS = {None: ('started', 'code_answer'), 'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
+# The pages an installer or update result may name: none, or the provider's own.
+INSTALL_SETUP_PAGES = {'claude': (None, 'https://code.claude.com/docs/en/setup'), 'codex': (None, 'https://developers.openai.com/codex/cli/')}
+AUTH_PROGRESS_KINDS = ('started', 'code_answer')
+AUTH_EVENT_KINDS = {'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})
