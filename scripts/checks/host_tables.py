@@ -35,6 +35,27 @@ def sign_in_kinds(load) -> dict:
     return load("auth-event")["x-sign-in-kinds"]
 
 
+def event_kinds(load) -> dict:
+    """The kinds of event a core may send, by the sign-in method of the operation. None is an
+    operation without a sign-in."""
+    progress = load("auth-event")["x-progress-kinds"]
+    kinds = sign_in_kinds(load)
+    frames = {frame["properties"]["kind"]["const"] for frame in load("auth-event")["oneOf"]}
+    methods = load("auth")["$defs"]["method"]["enum"]
+    if set(kinds) != set(methods) or not {*progress, *kinds.values()} <= frames:
+        raise ValueError("x-progress-kinds and x-sign-in-kinds must name event kinds of each method")
+    return {None: tuple(progress), **{method: (*progress, kinds[method]) for method in methods}}
+
+
+def timeout_codes(load) -> tuple:
+    """The error codes of a sign-in that carry the route's timeout hint."""
+    auth = load("auth")
+    code = auth["x-auth-timeout-code"]
+    if code not in auth["$defs"]["error_code"]["enum"]:
+        raise ValueError(f"x-auth-timeout-code is no sign-in error code: {code}")
+    return (code,)
+
+
 def gui_progress(load) -> dict:
     """The route and sequence of the native GUI start event."""
     kinds = sign_in_kinds(load)
@@ -145,11 +166,11 @@ def _frozen(members: list) -> str:
 
 
 def _member_lines(load) -> list[str]:
-    """The sign-in challenge of each method, and the members an installer answer may name."""
+    """The sign-in events of each method, and the members an installer answer may name."""
     definitions = load("install-cli")["$defs"]
     remedies = definitions["result"]["properties"]["remedy"]["enum"]
     return [
-        f"AUTH_SIGN_IN_KINDS = {sign_in_kinds(load)!r}",
+        f"AUTH_EVENT_KINDS = {event_kinds(load)!r}",
         f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
         f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
         f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",
@@ -177,6 +198,7 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         f"AUTH_TIMEOUT_REQUIRES_GUI = {progress!r}",
+        f"AUTH_TIMEOUT_CODES = {timeout_codes(load)!r}",
         f"AUTH_GUI_PROGRESS = {gui_progress(load)!r}",
         *_transport_facts(load),
         f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",

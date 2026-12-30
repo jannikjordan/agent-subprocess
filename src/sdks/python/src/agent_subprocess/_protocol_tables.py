@@ -189,6 +189,7 @@ AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
 AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
 AUTH_TIMEOUT_REQUIRES_GUI = {('codex', 'device'): False, ('claude', 'gui'): True}
+AUTH_TIMEOUT_CODES = ('timeout',)
 AUTH_GUI_PROGRESS = {('claude', 'gui'): 2}
 # Whether a sign-in's core is killed at watchdog expiry, and whether its frames may be traced.
 AUTH_KILL_CORE_AT_EXPIRY = False
@@ -199,7 +200,7 @@ AUTH_CODE_NOT_AWAITED = 'No sign-in code is awaited now.'
 AUTH_CODE_UNCONFIRMED = "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
-AUTH_SIGN_IN_KINDS = {'code': 'code_challenge', 'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
+AUTH_EVENT_KINDS = {None: ('started', 'code_answer'), 'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})

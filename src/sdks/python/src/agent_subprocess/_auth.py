@@ -231,7 +231,7 @@ class AuthOperation(OperationFacts):
     def failure(self, error: RunError, *, gui_started: bool = False) -> Finished:
         """The result of a failure the SDK found itself, with the hint a core would have added."""
         requires_progress = tables.AUTH_TIMEOUT_REQUIRES_GUI.get((self.provider, self.method), False)
-        if error.code == "timeout" and (gui_started or not requires_progress):
+        if error.code in tables.AUTH_TIMEOUT_CODES and (gui_started or not requires_progress):
             hint = tables.AUTH_TIMEOUT_HINTS.get((self.provider, self.method))
             if hint:
                 error = RunError(error.code, f"{error.message} {hint}")
@@ -275,7 +275,7 @@ class AuthFrames(InboundFrames):
         kind, data, sequence = members["kind"], members["data"], members["sequence"]
         # The order over time and the challenge the requested method answers with.
         if (sequence != self.sequence + 1
-                or kind not in ("started", "code_answer", tables.AUTH_SIGN_IN_KINDS.get(self.operation.method))
+                or kind not in tables.AUTH_EVENT_KINDS.get(self.operation.method, tables.AUTH_EVENT_KINDS[None])
                 or not _admitted(data, frames.AUTH_DATA[kind])):
             return None
         if kind == "browser_challenge":
