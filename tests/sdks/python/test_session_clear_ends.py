@@ -196,7 +196,7 @@ class ClearEndsTest(ClearCase):
                     if turns == 3:
                         break
                 await sending
-            await self.close(session, events)
+            await self.close(session, events, THIRD_ID)
         self.assertEqual(states, [NEW_ID, THIRD_ID])
 
     async def send_all(self, session, texts):

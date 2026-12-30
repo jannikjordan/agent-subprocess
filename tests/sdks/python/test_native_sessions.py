@@ -1223,8 +1223,9 @@ class NativeSessionTest(NativeSessionCase):
                 notices = [(event.reason, event.count, event.core_count, event.sdk_count)
                            for event in tail if isinstance(event, SessionNotice)]
                 if closing:
+                    # Ten completions: what the window held is delivered, the rest is counted.
                     delivered = sum(isinstance(event, ApprovalReviewCompleted) for event in tail)
-                    self.assertEqual((delivered, notices), (7, [("events_discarded", 4, 0, 4)]))
+                    self.assertEqual((delivered, notices), (3, [("events_discarded", 7, 0, 7)]))
                 else:
                     self.assertEqual(notices, [])
         self.session_launches("codex")
