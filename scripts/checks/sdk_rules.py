@@ -3,10 +3,10 @@ permission, mode, sign-in method or CLI feature. The decision belongs in src/cor
 
 sdk_rules.json, beside this script, lists the lines that do so today as a count
 per file. The counts may only shrink, down to an empty list. Generated files and
-test code are not read. Asking a generated table whether it holds a value of the SDK's own is
-no decision. A line counts when its condition or comparison names one of
-the protocol's own values or asks for a feature. C# and TypeScript are read line
-by line, not parsed. The check guides reviewers and people who cooperate.
+test code are not read. A line counts when its condition or comparison names one of
+the protocol's own values or asks for a feature; in Python, asking a generated table
+whether it holds a value of the SDK's own is no decision. C# and TypeScript are read
+line by line, not parsed. The check guides reviewers and people who cooperate.
 """
 
 import ast
