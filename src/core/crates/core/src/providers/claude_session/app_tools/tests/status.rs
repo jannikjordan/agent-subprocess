@@ -253,3 +253,22 @@ async fn lose_a_server(interactive: bool, finished: bool, server: &str) {
     assert_eq!(ended["error"]["reason"], "app_server_lost", "{case}");
     session::assert_named_servers_gone(&fake);
 }
+
+/// Only the answer to the stop in force settles. An older, repeated or replayed
+/// one must not consume the status request that is out.
+#[tokio::test(start_paused = true)]
+async fn only_the_stop_in_force_settles_and_no_other_reaches_the_inventory() {
+    let mut rig = Rig::waiting(false, None).await;
+    rig.guard.interrupt("interrupt-1");
+    rig.guard.interrupt("interrupt-1-again");
+    let answer = |id: &str, replayed: bool| {
+        json!({"type":"control_response", "isReplay":replayed,
+            "response":{"request_id":id, "subtype":"success"}})
+    };
+    for stale in [answer("interrupt-1", false), answer("interrupt-1-again", true)] {
+        assert!(matches!(rig.receive(&stale).unwrap(), Step::Settled));
+    }
+    assert!(matches!(rig.receive(&answer("interrupt-1-again", false)).unwrap(), Step::Record));
+    assert!(matches!(rig.receive(&answer("interrupt-1-again", false)).unwrap(), Step::Settled));
+    assert!(matches!(rig.reply(servers()).unwrap(), Step::Settled));
+}

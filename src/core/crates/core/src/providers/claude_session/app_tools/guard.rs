@@ -250,13 +250,13 @@ impl<'a> Guard<'a> {
             return Ok(Step::Settled);
         }
         if kind == "control_response" {
-            if self.interrupt.is_some()
-                && frame["response"]["request_id"].as_str() == self.interrupt.as_deref()
-            {
-                self.interrupt = None;
-                return Ok(Step::Record);
-            }
-            return self.control_reply(frame, lost);
+            let id = frame["response"]["request_id"].as_str();
+            let Some(id) = id.filter(|id| id.starts_with("interrupt-")) else {
+                return self.control_reply(frame, lost);
+            };
+            // An older, repeated or replayed answer to a stop settles nothing.
+            let current = |sent: &mut String| sent == id && frame["isReplay"] != true;
+            return Ok(self.interrupt.take_if(current).map_or(Step::Settled, |_| Step::Record));
         }
         check_mode(frame)?;
         if kind == "stream_event"

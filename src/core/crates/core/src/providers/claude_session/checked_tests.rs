@@ -295,7 +295,7 @@ pub(super) fn cards(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -
 }
 
 /// What was written to the CLI, one line for each answer.
-async fn answers(mut connection: Connection<'_>, mut peer: DuplexStream) -> Vec<String> {
+pub(super) async fn answers(mut connection: Connection<'_>, mut peer: DuplexStream) -> Vec<String> {
     connection.writer.finish().await.unwrap();
     let mut written = String::new();
     peer.read_to_string(&mut written).await.unwrap();

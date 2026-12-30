@@ -178,7 +178,11 @@ impl Connection<'_> {
     }
 
     /// Fail the user turn once the CLI has both answered and ended it.
-    async fn release_unassigned(&mut self) -> Result<()> {
+    pub(super) async fn release_unassigned(&mut self) -> Result<()> {
+        // The next prompt waits until Claude has answered a stop of this turn.
+        if self.turn.as_ref().is_some_and(|turn| !turn.stop_answered()) {
+            return Ok(());
+        }
         let Some(failing) = self.turns.failing.take_if(|failing| failing.answered && failing.ended)
         else {
             return Ok(());

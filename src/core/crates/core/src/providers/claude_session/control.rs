@@ -2,6 +2,13 @@
 
 use super::*;
 
+impl Turn {
+    /// Claude owes no answer to a stop of this turn.
+    pub(super) fn stop_answered(&self) -> bool {
+        self.interrupt.is_none() || self.interrupt_ack
+    }
+}
+
 impl<'a> Connection<'a> {
     pub(super) async fn fail(&mut self, error: Error) -> Result<()> {
         let error = if self.settings.configured.is_some() {
@@ -69,15 +76,12 @@ impl<'a> Connection<'a> {
             if turn.interrupt.is_some() {
                 return Ok(());
             }
-            let request = format!("interrupt-{id}");
-            turn.interrupt = Some(request.clone());
             // Nothing else would end a turn that waits for its own `init`.
             if self.turns.init_by.take().is_some() {
                 turn.outcome = Some("interrupted");
             }
             // The interrupt covers the sub-agents too.
-            let withdrawn = self.app_interrupted(&request);
-            self.send(codec::control(&request, "interrupt"))?;
+            let withdrawn = self.write_stop(&format!("interrupt-{id}"))?;
             let awaited = self
                 .events
                 .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
@@ -93,4 +97,32 @@ impl<'a> Connection<'a> {
         }
         Ok(())
     }
+
+    /// Claude acknowledges but ignores a stop that comes before the `init` of a
+    /// later turn, so such a stop is written once more when that `init` arrives.
+    /// Call before the `init` marks the turn as started.
+    pub(super) fn repeat_lost_interrupt(&mut self) -> Result<()> {
+        let Some(turn) = self.turn.as_ref().filter(|turn| {
+            !turn.initialized && turn.outcome.is_none() && turn.interrupt.is_some()
+        }) else {
+            return Ok(());
+        };
+        let withdrawn = self.write_stop(&format!("interrupt-{}-again", turn.id))?;
+        self.send_all(withdrawn)
+    }
+
+    /// Put this request in force for the open turn and write it. Only its answer
+    /// counts. Returns the app tool answers that it withdraws.
+    fn write_stop(&mut self, request: &str) -> Result<Vec<Value>> {
+        let turn = self.turn.as_mut().expect("open turn");
+        turn.interrupt = Some(request.to_owned());
+        turn.interrupt_ack = false;
+        let withdrawn = self.app_interrupted(request);
+        self.send(codec::control(request, "interrupt"))?;
+        Ok(withdrawn)
+    }
 }
+
+#[cfg(all(test, unix))]
+#[path = "early_stop_tests.rs"]
+mod tests;
