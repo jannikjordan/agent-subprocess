@@ -6,7 +6,8 @@ Implement bounded session queues and ordered shutdown.
 
 [Negotiated event credit](event-credit.md#negotiated-interactive-event-credit) changes stdout
 selection and SDK buffering. The provider backlog and cleanup bounds below
-apply in both modes; the queue-and-reserve SDK rules describe the legacy path.
+apply in both modes; the queue-and-reserve SDK rules describe the legacy path. The
+core still serves it to older SDKs, the current Python SDK always uses credit.
 
 - The core reads provider output at all times, also while the SDK does not read, so the
   provider's replies to control requests (an interrupt acknowledgement, a control
