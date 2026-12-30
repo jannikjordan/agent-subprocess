@@ -286,7 +286,7 @@ async fn route_sign_in_by_code() {
 
 fn inventory_frame(fake: &Fake) -> Value {
     let launcher = [launcher(fake)];
-    json!({"type":"list_providers", "include_usage":true, "deadline_seconds":18.0,
+    json!({"type":"list_providers", "include_usage":true, "include_models":true, "deadline_seconds":18.0,
         "executables":{"claude":launcher, "codex":launcher}})
 }
 

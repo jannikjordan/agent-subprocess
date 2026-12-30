@@ -128,3 +128,17 @@ async fn a_folder_that_could_open_something_starts_no_sign_out() {
     assert!(!fake.observations().iter().any(|row| row["kind"] == "logout"), "{result}");
     assert!(result.to_string().contains("Claude sign-out"), "{result}");
 }
+
+/// A descendant that leaves the process group keeps the output open, so a
+/// later record could still contradict the proof.
+#[cfg(unix)]
+#[tokio::test]
+async fn output_left_open_after_the_exit_ends_the_run() {
+    let (fake, request) = proven("max", |script| {
+        let steps = json!([{"setsid":true}, {"sleep_ms":4000}]);
+        script.push(json!({"spawn":{"steps":steps}}));
+    });
+    let result = drive_local(&fake, request).await;
+    assert_eq!(result["status"], "failed", "{result}");
+    assert!(result.to_string().contains("output stream open"), "{result}");
+}
