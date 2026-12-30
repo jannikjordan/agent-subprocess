@@ -88,7 +88,7 @@ def _encode(frame: dict[str, Any]) -> bytes:
     except UnicodeEncodeError:  # a lone surrogate, e.g. an undecodable path
         data = None
     if data is None:
-        raise _bad_request("The request cannot be encoded as UTF-8 JSON.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["unencodable"])
     return _outbound_line(data)
 
 

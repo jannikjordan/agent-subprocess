@@ -262,7 +262,7 @@ class RunRequest(_ModelSelection, _RunInput):
         if len(state) > removed and type(state[removed]) is bool:
             if state[removed]:
                 raise RunSettingError(
-                    "unsupported_setting", "App tools no longer run under an attested supervisor. Build the request again.",
+                    "unsupported_setting", INPUT_MESSAGES["attested_removed"],
                 )
             state = [*state[:removed], *state[removed + 1:]]
         _restore_slots(self, state)

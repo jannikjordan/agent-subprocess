@@ -6,15 +6,22 @@ sdk_rules.json, beside this script, lists the lines that do so today as a count
 per file, under "decisions", "limits" and "texts". The counts may only shrink. A limit
 or a text stays listed only for a type of the language, the reading of a file the app
 names, the decoding of the core's frames or a missing or outdated core. A limit is a
-number above one that an ordering compares with; a text is a sentence handed to an
-error. Generated files and test code are not read. A line counts when its condition or comparison names one of
+number beyond one, written or named, that an ordering compares with or that a call takes
+as a minimum or maximum; a text is a sentence, or a word beside a value, handed to an
+error. Generated files and test code are not read.
+
+The check guides people who cooperate; it is no security border. It parses no C# and no
+TypeScript, sees no equality comparison and no expression over several lines there,
+follows a Python constant only through `from .module import NAME`, and compares no count
+with the base branch. A line counts when its condition or comparison names one of
 the protocol's own values or asks for a feature; in Python, asking a generated table
 whether it holds a value of the SDK's own is no decision. C# and TypeScript are read
-line by line, not parsed. The check guides reviewers and people who cooperate.
+line by line, not parsed.
 """
 
 import ast
 import json
+import operator
 import re
 import sys
 from functools import lru_cache
@@ -25,12 +32,14 @@ import code_size  # noqa: E402  (a sibling; it also puts the release scripts on 
 import gen_protocol_tables as generator  # noqa: E402
 
 ROOT = code_size.ROOT
-SOURCES = ("src/sdks/**/*.py", "src/sdks/**/*.cs", "src/sdks/**/*.ts")
+SOURCES = tuple(f"src/sdks/**/*.{suffix}" for suffix in ("py", "cs", "ts", "js", "mts", "cts"))
 RULES = {
     "decisions": "SDKs are wrappers: the decision belongs in src/core/.",
     "limits": "SDKs are wrappers: a limit comes from src/protocol/ through the generator.",
     "texts": "SDKs are wrappers: an error text comes from src/protocol/ or from the core.",
 }
+OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+             ast.Pow: operator.pow, ast.LShift: operator.lshift}
 # Calls that build an error outside a raise statement.
 ERRORS = frozenset({"_bad_request", "_bad_frame", "RunError", "RunSettingError", "SessionFailure", "WireError"})
 # Names an SDK can only use to decide by what a CLI can do or how a sign-in runs.
@@ -252,46 +261,105 @@ def brace_lines(text: str, words: frozenset) -> set[int]:
             if not line.lstrip().startswith(("//", "*", "/*")) and not re.search(r"\b(?:hello|negotiated|REQUIRED_FEATURES)\b", line) and subject.search(kind.sub("", line)) and branch.search(line)}
 
 
+BOUND_ARGUMENT = re.compile(r"(^|_)(min|max|limit|minimum|maximum|bound|cap)($|_)")
+# A word with room around it: what makes a formatted value a sentence.
+WORD = re.compile(r"\s[A-Za-z]{2}|[A-Za-z]{2}\s")
+# A string of C# or TypeScript, kept as the first group, or a comment.
+STRING_OR_COMMENT = re.compile(r""""((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`|//.*|/\*.*?(?:\*/|$)""")
+DIGITS = r"0x[0-9a-fA-F_]+|\d[\d_]*"
+NAMED = re.compile(r"\b(?:const|static\s+readonly)\s+(?:[\w<>\[\]?.]+\s+)?(\w+)\s*(?::\s*\w+\s*)?=\s*([^;]+)")
+
+
 def number(node: ast.AST, known: dict[str, float]) -> float | None:
-    """The value of an expression made of numbers and the module's own numeric constants."""
+    """The value of an expression made of numbers and named numeric constants."""
     if isinstance(node, ast.Constant):
         return node.value if type(node.value) in (int, float) else None
     if isinstance(node, ast.Name):
         return known.get(node.id)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Add, ast.Sub)):
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = number(node.operand, known)
+        return None if value is None else -value
+    if isinstance(node, ast.BinOp) and (apply := OPERATORS.get(type(node.op))):
         left, right = number(node.left, known), number(node.right, known)
-        if left is None or right is None:
-            return None
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        return left + right if isinstance(node.op, ast.Add) else left - right
+        return None if left is None or right is None else apply(left, right)
     return None
 
 
-def python_limits(text: str) -> set[int]:
-    """The lines that order a value against a number of the SDK's own."""
-    tree = ast.parse(text)
-    known: dict[str, float] = {}
+def beyond_one(node: ast.AST, known: dict[str, float]) -> bool:
+    """Whether `node` is a number a limit can be: not nothing, zero or one."""
+    return abs(number(node, known) or 0) > 1
+
+
+def sentence(node: ast.AST, named: frozenset = frozenset()) -> bool:
+    """Whether `node` is written text: two words, a word beside a value, or a named one."""
+    if isinstance(node, ast.Name):
+        return node.id in named
+    if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "format":
+        template = node.func.value
+        if isinstance(template, ast.Constant) and isinstance(template.value, str):
+            return bool(WORD.search(template.value))
+        return sentence(template, named)
+    if isinstance(node, ast.JoinedStr):
+        valued = any(isinstance(part, ast.FormattedValue) for part in node.values)
+        return any(sentence(part) or valued and bool(WORD.search(part.value))
+                   for part in node.values if isinstance(part, ast.Constant))
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and " " in node.value.strip()
+
+
+@lru_cache(maxsize=None)
+def module_constants(path: Path) -> tuple[dict, frozenset]:
+    """What a hand-written module defines itself; a generated one holds no limit or text of the
+    SDK. Its own imports are not followed, so modules that import each other end."""
+    text = path.read_text("utf-8-sig")
+    return ({}, frozenset()) if code_size.generated(text) else constants_of(ast.parse(text), None)
+
+
+def constants_of(tree: ast.Module, path: Path | None) -> tuple[dict, frozenset]:
+    """The numbers and the sentences `tree` names at module level, its own and those it
+    imports from a hand-written module beside it."""
+    numbers: dict[str, float] = {}
+    texts: set[str] = set()
     for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            if (value := number(node.value, known)) is not None:
-                known[node.targets[0].id] = value
+        if isinstance(node, ast.ImportFrom) and node.level and path is not None:
+            source = path.parents[node.level - 1].joinpath(*(node.module or "__init__").split(".")).with_suffix(".py")
+            if not source.is_file():
+                continue
+            theirs, their_texts = module_constants(source)
+            for alias in node.names:
+                if alias.name in theirs:
+                    numbers[alias.asname or alias.name] = theirs[alias.name]
+                if alias.name in their_texts:
+                    texts.add(alias.asname or alias.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [target.id for target in targets if isinstance(target, ast.Name)]
+            if (value := number(node.value, numbers)) is not None:
+                numbers.update(dict.fromkeys(names, value))
+            elif sentence(node.value, frozenset(texts)):
+                texts.update(names)
+    return numbers, frozenset(texts)
+
+
+def python_limits(text: str, path: Path | None = None) -> set[int]:
+    """The lines that hold a value against a number of the SDK's own."""
+    tree = ast.parse(text)
+    known = constants_of(tree, path)[0]
     ordering = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
-    return {node.lineno for node in ast.walk(tree)
-            if isinstance(node, ast.Compare) and any(isinstance(op, ordering) for op in node.ops)
-            and any(abs(number(part, known) or 0) > 1 for part in (node.left, *node.comparators))}
+    lines = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and any(isinstance(op, ordering) for op in node.ops):
+            if any(beyond_one(part, known) for part in (node.left, *node.comparators)):
+                lines.add(node.lineno)
+        elif isinstance(node, ast.keyword) and node.arg and BOUND_ARGUMENT.search(node.arg):
+            if beyond_one(node.value, known):
+                lines.add(node.value.lineno)
+    return lines
 
 
-def sentence(node: ast.AST) -> bool:
-    """Whether `node` is written text of more than one word, plain or formatted."""
-    parts = node.values if isinstance(node, ast.JoinedStr) else [node]
-    return any(isinstance(part, ast.Constant) and isinstance(part.value, str) and " " in part.value.strip()
-               for part in parts)
-
-
-def python_texts(text: str) -> set[int]:
+def python_texts(text: str, path: Path | None = None) -> set[int]:
     """The lines that hand a sentence of the SDK's own to an error."""
     tree = ast.parse(text)
+    named = constants_of(tree, path)[1]
     raised = {id(node.exc) for node in ast.walk(tree) if isinstance(node, ast.Raise) and node.exc}
     lines = set()
     for node in ast.walk(tree):
@@ -300,34 +368,70 @@ def python_texts(text: str) -> set[int]:
         name = getattr(node.func, "attr", getattr(node.func, "id", ""))
         if id(node) in raised or name in ERRORS:
             values = [*node.args, *(keyword.value for keyword in node.keywords)]
-            lines.update(value.lineno for value in values if sentence(value))
+            lines.update(value.lineno for value in values if sentence(value, named))
     return lines
 
 
-def brace_limits(text: str) -> set[int]:
-    """The same for C# and TypeScript, read line by line."""
-    bound = re.compile(r"(?<![<>=-])[<>]=?\s*-?(?:0x[0-9a-fA-F]+|\d[\d_]*)|\b(?:0x[0-9a-fA-F]+|\d[\d_]*)\s*[<>]=?(?![<>=])")
-    return {number_ for number_, line in code_lines(text)
-            if any(int(re.search(r"0x[0-9a-fA-F]+|\d[\d_]*", found_).group().replace("_", ""), 0) > 1
-                   for found_ in bound.findall(line))}
-
-
-def brace_texts(text: str) -> set[int]:
-    """The lines of C# and TypeScript that hand a sentence to an error."""
-    error = re.compile(r"""(?:\bthrow\b|\bnew \w*(?:Exception|Error)\b|\bRefus\w*\().*["'`][^"'`]*\w [^"'`]*["'`]""")
-    return {number_ for number_, line in code_lines(text) if error.search(line)}
-
-
 def code_lines(text: str):
-    """The numbered lines of a C# or TypeScript file that are no comment."""
+    """The numbered lines of a C# or TypeScript file, without their comments."""
     for number_, line in enumerate(text.splitlines(), 1):
         if not line.lstrip().startswith(("//", "*", "/*")):
-            yield number_, line
+            yield number_, STRING_OR_COMMENT.sub(
+                lambda found_: "" if found_.group().startswith("/") else found_.group(), line)
+
+
+def blanked(line: str) -> str:
+    """`line` with its strings emptied, so nothing inside one is read as code."""
+    return STRING_OR_COMMENT.sub('""', line)
+
+
+def named_values(text: str) -> tuple[set[str], set[str]]:
+    """The names a C# or TypeScript file gives to a number beyond one, and to a sentence."""
+    numbers, texts = set(), set()
+    for _, line in code_lines(text):
+        for name, value in NAMED.findall(line):
+            written = re.sub(r"(?<=\d)[uUlLfFdDmMn]+\b|_(?=\d)", "", value.strip())
+            try:
+                if beyond_one(ast.parse(written, mode="eval").body, {}):
+                    numbers.add(name)
+            except SyntaxError:
+                pass
+            if written[:1] in "\"'`" and WORD.search(written):
+                texts.add(name)
+    return numbers, texts
+
+
+def brace_limits(text: str, path: Path | None = None) -> set[int]:
+    """The same for C# and TypeScript, read line by line."""
+    operand = "|".join([DIGITS, *map(re.escape, sorted(named_values(text)[0]))])
+    bound = re.compile(rf"(?<![<>=-])[<>]=?\s*-?({operand})\b|(?<![\w.])-?\b({operand})\s*[<>]=?(?![<>=])")
+
+    def limit(value: str) -> bool:
+        return not value[0].isdigit() or int(value.replace("_", ""), 0) > 1
+
+    return {number_ for number_, line in code_lines(text)
+            if any(limit(before or after) for before, after in bound.findall(blanked(line)))}
+
+
+def brace_texts(text: str, path: Path | None = None) -> set[int]:
+    """The lines of C# and TypeScript that hand a sentence to an error."""
+    error = re.compile(r"\bthrow\b|\bnew \w*(?:Exception|Error)\b|\bRefus\w*\(")
+    named = [re.compile(rf"\b{re.escape(name)}\b") for name in named_values(text)[1]]
+    lines = set()
+    for number_, line in code_lines(text):
+        if not (start := error.search(blanked(line))):
+            continue
+        strings = (next(part for part in found_.groups() if part is not None)
+                   for found_ in STRING_OR_COMMENT.finditer(line) if not found_.group().startswith("/"))
+        if any(WORD.search(written) for written in strings) or any(
+                name.search(blanked(line), start.start()) for name in named):
+            lines.add(number_)
+    return lines
 
 
 def found(root: Path, words: frozenset, kind: str = "decisions") -> dict[str, list[int]]:
     """The lines of one kind in every hand-written SDK file that has any."""
-    python, brace = {"decisions": (lambda text: python_lines(text, words), lambda text: brace_lines(text, words)),
+    python, brace = {"decisions": (lambda text, _: python_lines(text, words), lambda text, _: brace_lines(text, words)),
                      "limits": (python_limits, brace_limits), "texts": (python_texts, brace_texts)}[kind]
     result = {}
     for path in sorted(file for pattern in SOURCES for file in root.glob(pattern)):
@@ -337,7 +441,7 @@ def found(root: Path, words: frozenset, kind: str = "decisions") -> dict[str, li
         text = path.read_text("utf-8-sig")
         if not code_size.generated(text):
             measure = python if path.suffix == ".py" else brace
-            if lines := measure(text):
+            if lines := measure(text, path):
                 result[relative] = sorted(lines)
     return result
 

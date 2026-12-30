@@ -46,7 +46,7 @@ OTHER_ANNOTATIONS = frozenset("""
     x-chat-check x-claude-minimum x-cli-output x-code x-configured-run x-decoded-bytes x-discovery-features
     x-discovery-operations x-discovery-scopes x-droppable
     x-image-cleanup-message x-install-sources x-left-out-while-unset x-limit-bytes x-limits x-model-operations x-native-tool-rules x-opt-in x-persistent-session-commands
-    x-policy-reply x-protected x-public-auth-reasons x-resume-sessions x-run-check x-run-mode-rules x-run-status x-sdk-input-messages x-sdk-opt-ins x-sign-in-kinds x-status-of-code
+    x-policy-reply x-protected x-public-auth-reasons x-resume-sessions x-run-check x-run-mode-rules x-run-status x-sdk-input-messages x-sdk-opt-ins x-sign-in-kinds x-status-of-code x-trust-messages
     x-tool-data
 """.split())
 

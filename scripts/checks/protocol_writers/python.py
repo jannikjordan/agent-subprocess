@@ -53,7 +53,12 @@ def input_message_lines(load) -> list[str]:
     run, chat = load("run")["x-run-check"], load("open-session")["x-chat-check"]
     messages = load("common")["x-sdk-input-messages"] | {
         name: run[name] for name in ("provider", "provider_launch", "permission_profile")}
-    messages["approval_mode"] = chat["mode_identifier"]
+    trust = load("workspace-trust")["x-trust-messages"]
+    messages |= {"approval_mode": chat["mode_identifier"], "acknowledgement": chat["acknowledgement"],
+                 "payload": run["schema_payload"], "prompt_file_size": run["prompt_size"],
+                 "prompt": run["prompt"], "model_literal": run["model_literal"], "report_spec": run["report_spec"],
+                 "unencodable": run["unencodable"], "trust_token": trust["malformed_token"],
+                 "auth_bad_frame": load("auth")["x-auth-messages"]["bad_frame"]}
     long_text = next(shape for shape in load("check")["$defs"]["marker"]["oneOf"]
                      if "$long" in shape.get("properties", {}))
     return ["INPUT_MESSAGES = {", *(f"    {name!r}: {text!r}," for name, text in messages.items()), "}",

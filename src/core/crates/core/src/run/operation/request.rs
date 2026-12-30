@@ -5,6 +5,7 @@ use crate::base::schema_subset::Schema;
 use crate::providers::{Permission, Provider, Session, Settings, select_run};
 use crate::rules::evidence::{self, RunRoute};
 use crate::rules::shape::Shape;
+use crate::rules::run_rules::CHECK_PROMPT_SIZE;
 use crate::rules::usage_headroom;
 use crate::run::image_input;
 use crate::run::reports::ReportSpec;
@@ -114,7 +115,7 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
 /// Why the prompt cannot be sent, or None.
 pub(super) fn prompt_problem(prompt: &str) -> Option<&'static str> {
     if prompt.len() > MAX_PROMPT_BYTES {
-        Some("The prompt exceeds the 1 MiB limit.")
+        Some(CHECK_PROMPT_SIZE)
     } else if prompt.chars().all(is_python_space) || prompt.contains('\0') {
         Some("Supply a nonempty prompt without NUL characters.")
     } else {

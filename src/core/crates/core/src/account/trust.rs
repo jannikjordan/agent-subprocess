@@ -11,6 +11,7 @@ mod preview;
 #[cfg(test)]
 mod tests;
 
+use crate::rules::run_rules::TRUST_MESSAGE_MALFORMED_TOKEN;
 use crate::screening::user_cli::screen::Screen;
 use crate::{
     system::claims::{LockedFile, sha256},
@@ -121,7 +122,7 @@ impl Problem {
 }
 
 macro_rules! problems {
-    ($($name:ident => ($code:literal, $reason:literal, $message:literal)),+ $(,)?) => {
+    ($($name:ident => ($code:literal, $reason:literal, $message:expr)),+ $(,)?) => {
         $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), Cow::Borrowed($message), None);)+
     };
 }
@@ -148,7 +149,7 @@ problems! {
     // The argument refusals an app reads, in the order `validate` answers them.
     RELATIVE => ("invalid_request", "path", "Use an absolute workspace path without control characters."),
     INSPECT_DRY_RUN => ("invalid_request", "invalid", "Workspace trust inspection cannot be a dry run."),
-    MALFORMED_TOKEN => ("invalid_request", "preview", "Invalid workspace trust preview token."),
+    MALFORMED_TOKEN => ("invalid_request", "preview", TRUST_MESSAGE_MALFORMED_TOKEN),
 }
 
 #[cfg(any(unix, test))]

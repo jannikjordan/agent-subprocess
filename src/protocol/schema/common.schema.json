@@ -9,12 +9,12 @@
   "x-image-cleanup-message": "Image processing could not be fully cleaned up.",
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-sdk-input-messages": {
+    "attested_removed": "App tools no longer run under an attested supervisor. Build the request again.",
     "image_bytes": "An image must contain between 1 byte and 1 MiB.",
     "image_count": "Attach at most four images.",
     "image_total": "The encoded images exceed the 1.5 MiB limit.",
     "image_object": "Images must be bounded ImageInput objects.",
     "image_text": "Supply nonempty text without NUL characters with images.",
-    "prompt_file_size": "The prompt exceeds the 1 MiB limit.",
     "prompt_rejected": "The prompt or image attachments are invalid.",
     "executables": "Use a trusted codex or claude command with an absolute executable path.",
     "executable_path": "The executable override needs a nonempty path.",
@@ -30,15 +30,13 @@
     "auth_method": "method must be browser, code, device, gui or terminal.",
     "run_id": "The run ID must be 1 to 128 safe characters.",
     "session_ref": "The session reference must be 1 to 128 safe characters.",
-    "acknowledgement": "The full-access acknowledgement must be true or false.",
     "command_id": "The command ID must be 1 to 128 safe characters.",
     "session_command": "Unknown session command.",
     "frame_limit": "The request exceeds the 8 MiB frame limit.",
     "request_too_large": "The {request} request is too large.",
-    "command_too_large": "The session command is too large.",
-    "payload": "The request payload must be a strict JSON object within its limits."
+    "command_too_large": "The session command is too large."
   },
-  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024, "run_tags": 16, "run_tag_key_bytes": 64, "run_tag_value_bytes": 256, "run_tags_bytes": 2048, "compaction_places": 32, "prompt_bytes": 1048576},
+  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024, "run_tags": 16, "run_tag_key_bytes": 64, "run_tag_value_bytes": 256, "run_tags_bytes": 2048, "compaction_places": 32, "prompt_bytes": 1048576, "exact_containers": 32, "exact_values": 65536, "exact_number_bytes": 64, "exact_digits": 34, "exact_exponent": 999, "exact_adjusted": 18, "exact_negative_adjusted": 308},
   "x-status-of-code": {"timeout": "timed_out", "cancelled": "cancelled"},
   "x-opt-in": {
     "event_kinds": {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},

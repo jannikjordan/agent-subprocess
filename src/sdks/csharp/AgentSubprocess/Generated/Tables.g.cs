@@ -587,6 +587,13 @@ internal static class Limits
     public const long MaxRunTagsBytes = 2048;
     public const long MaxCompactionPlaces = 32;
     public const long MaxPromptBytes = 1048576;
+    public const long MaxExactContainers = 32;
+    public const long MaxExactValues = 65536;
+    public const long MaxExactNumberBytes = 64;
+    public const long MaxExactDigits = 34;
+    public const long MaxExactExponent = 999;
+    public const long MaxExactAdjusted = 18;
+    public const long MaxExactNegativeAdjusted = 308;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;

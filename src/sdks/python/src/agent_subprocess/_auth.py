@@ -28,7 +28,7 @@ AuthState = Literal["signed_out", "signed_in_eligible", "signed_in_ineligible", 
 AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
 AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgment"]
 
-_PROBLEM = "The core sent an invalid authentication frame."
+_PROBLEM = tables.INPUT_MESSAGES["auth_bad_frame"]
 
 
 @dataclass(frozen=True, slots=True)
