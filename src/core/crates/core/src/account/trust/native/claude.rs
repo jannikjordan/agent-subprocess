@@ -9,9 +9,10 @@ mod replace;
 pub(in crate::account::trust) mod replace;
 
 mod policy;
-pub(crate) use policy::{Budget, managed_sources, read_document};
-#[cfg(target_os = "macos")]
-pub(crate) use policy::plist_json;
+pub(crate) use policy::{
+    Budget, ManagedSources, harmless_setting, managed_documents, managed_fixture, managed_sources,
+    read_document,
+};
 #[cfg(test)]
 pub(crate) use policy::registry_text;
 

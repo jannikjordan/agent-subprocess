@@ -8,9 +8,10 @@ use crate::{
 use std::ffi::OsString;
 
 pub(super) mod claude;
-pub(crate) use claude::{Budget, managed_sources, read_document};
-#[cfg(target_os = "macos")]
-pub(crate) use claude::plist_json;
+pub(crate) use claude::{
+    Budget, ManagedSources, harmless_setting, managed_documents, managed_fixture, managed_sources,
+    read_document,
+};
 #[cfg(test)]
 pub(crate) use claude::registry_text;
 mod codex;

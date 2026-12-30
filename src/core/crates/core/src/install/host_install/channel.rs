@@ -1,13 +1,9 @@
 //! The release channel the native Claude updater follows.
 
-use super::verify::bounded;
-#[cfg(target_os = "macos")]
-use super::verify::stage_failure;
-#[cfg(target_os = "macos")]
-use crate::account::trust::plist_json;
+use super::verify::{bounded, stage_failure};
 use crate::base::failure::Failure;
 use crate::system::process::Stop;
-use crate::account::trust::{Budget, managed_sources, read_document};
+use crate::account::trust::{Budget, managed_documents, managed_fixture, managed_sources, read_document};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -22,11 +18,7 @@ pub(super) async fn read(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Option<&'static str>, Failure> {
-    #[cfg(debug_assertions)]
-    let fixture = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from);
-    #[cfg(not(debug_assertions))]
-    let fixture: Option<PathBuf> = None;
-    effective(profile.to_owned(), fixture, stop, deadline).await
+    effective(profile.to_owned(), managed_fixture(), stop, deadline).await
 }
 
 /// Read every source under one budget, then decide.
@@ -46,32 +38,18 @@ async fn effective(
     let Some(((user, managed), budget)) = found else {
         return Ok(None);
     };
-    #[cfg(target_os = "macos")]
-    let managed = {
-        let (mut managed, mut budget) = (managed, budget);
-        // Converted here, so a stop returns only after the tool is gone.
-        for list in std::mem::take(&mut managed.preferences) {
-            let json = match plist_json(list, stop, deadline).await {
-                Ok(json) => json,
-                Err(error) => {
-                    let unread = Failure::preferences_unreadable();
-                    let error = stage_failure(error, unread);
-                    return match error.code {
-                        "core_error" => Ok(None),
-                        _ => Err(error),
-                    };
-                }
+    let documents = match managed_documents(managed, budget, stop, deadline).await {
+        Ok(Some(documents)) => documents,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            let error = stage_failure(error, Failure::preferences_unreadable());
+            return match error.code {
+                "core_error" => Ok(None),
+                _ => Err(error),
             };
-            if budget.take(json.len()).is_err() {
-                return Ok(None);
-            }
-            managed.documents.push(json);
         }
-        managed
     };
-    #[cfg(not(target_os = "macos"))]
-    let _ = budget;
-    Ok(choose(user.as_deref(), &managed.documents))
+    Ok(choose(user.as_deref(), &documents))
 }
 
 /// A managed value wins over the user's own, and managed values must agree.
