@@ -3,7 +3,6 @@ use crate::install::compat::{HelpCache, Installation};
 use crate::base::failure::{Error, Failure, Result};
 use crate::rules::run_rules::table;
 use crate::run::operation;
-use crate::rules::local_only::Operation;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::{self, Writer};
@@ -72,33 +71,6 @@ impl Identity {
             provider,
             action,
         })
-    }
-
-    pub(crate) fn provider(&self) -> Provider {
-        self.provider
-    }
-
-    /// The operation of `request` for the "local only" table.
-    pub(crate) fn operation(&self, request: &Request) -> Operation {
-        let extra_arguments = request.executable.as_ref().is_some_and(|words| words.len() > 1);
-        match self.action {
-            Action::Status => Operation::Probe { extra_arguments },
-            Action::SignIn => Operation::SignIn {
-                by_code: request.method == Some(Method::Code),
-                extra_arguments,
-            },
-            Action::SignOut => Operation::SignOut { extra_arguments },
-        }
-    }
-
-    /// The result of a request that was refused before it started anything.
-    pub(crate) fn refused(&self, failure: Failure) -> Value {
-        let mut result = self.envelope();
-        result["status"] = json!("unknown");
-        result["plan"] = Value::Null;
-        result["cancellation"] = Value::Null;
-        set_outcome(&mut result, Some(failure));
-        result
     }
 
     fn envelope(&self) -> Value {
@@ -411,6 +383,7 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 }
 
 mod address;
+mod admitted;
 mod claude;
 mod codex;
 pub(crate) mod public;
