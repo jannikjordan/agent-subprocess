@@ -553,6 +553,29 @@ def tag_target(repository: str, tag: str) -> str | None:
     return None
 
 
+def create_tag(repository: str, tag: str, commit: str) -> None:
+    """Create the tag and require the answer to name it at the pinned commit.
+
+    The answer comes from the write itself. A read right after it may not list
+    the new tag yet, so the tag is not read back.
+    """
+    reply = github(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repository}/git/refs",
+        "-f",
+        f"ref=refs/tags/{tag}",
+        "-f",
+        f"sha={commit}",
+    )
+    created = json.loads(reply)
+    target = created["object"]
+    expected = (f"refs/tags/{tag}", "commit", commit)
+    if (created["ref"], target["type"], target["sha"]) != expected:
+        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
+
+
 def json_lines(output: str) -> list[dict]:
     """Decode the one-object-per-line output of `gh api --jq`.
 
@@ -715,18 +738,7 @@ def publish(
             check_draft(release, tag, draft_body(notes, commit))
 
     if target is None:
-        github(
-            "api",
-            "--method",
-            "POST",
-            f"repos/{repository}/git/refs",
-            "-f",
-            f"ref=refs/tags/{tag}",
-            "-f",
-            f"sha={commit}",
-        )
-    if tag_target(repository, tag) != commit:
-        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
+        create_tag(repository, tag, commit)
 
     if release is None:
         fields = {
