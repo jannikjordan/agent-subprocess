@@ -189,7 +189,14 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
     // `package_managed_installation` is the reason of a success, not a refusal.
     // No action ends with `permission_denied` or `provider_error`: the version
     // probe absorbs a CLI that it cannot run.
-    let unreached = ["permission_denied", "provider_error"];
+    // The local only codes end the admission, before either action starts.
+    let unreached = [
+        "permission_denied",
+        "provider_error",
+        "local_only_required",
+        "local_only_refused",
+        "policy_invalid",
+    ];
     let actions: [(&str, &[&str], &[&str]); 2] = [
         ("check", &["update_check_failed"], &["custom_executable"]),
         (
