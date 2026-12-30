@@ -103,10 +103,6 @@
       "then": {"properties": {"expect": {"required": ["events"]}}}
     },
     {
-      "if": {"properties": {"scope": {"const": "public"}}},
-      "then": {"properties": {"request": {"not": {"required": ["opt_in"]}}}}
-    },
-    {
       "if": {
         "properties": {
           "operation": {"enum": ["run", "session"]},
@@ -264,7 +260,6 @@
     "run_request": {
       "type": "object",
       "additionalProperties": false,
-      "not": {"required": ["output_schema_json", "opt_in"]},
       "required": ["provider", "prompt"],
       "properties": {
         "provider": {"$ref": "conformance-case.schema.json#/$defs/provider"},
@@ -304,13 +299,7 @@
         "on_unavailable": {"$ref": "run.schema.json#/properties/on_unavailable"},
         "images": {"$ref": "run.schema.json#/properties/images"},
         "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
-        "reports": {"$ref": "conformance-case.schema.json#/$defs/run_request/properties/reports"},
-        "opt_in": {
-          "description": "Opt-in request fields the request counts as carrying, through a test hook of the SDK's transport layer rather than real fields. A name that is no opt-in field stands for a feature of that name, so a case can test the hello.features gate with a synthetic feature. Transport cases only.",
-          "type": "array",
-          "uniqueItems": true,
-          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
-        }
+        "reports": {"$ref": "conformance-case.schema.json#/$defs/run_request/properties/reports"}
       }
     },
     "error": {"$ref": "conformance-case.schema.json#/$defs/run_error_match"},
