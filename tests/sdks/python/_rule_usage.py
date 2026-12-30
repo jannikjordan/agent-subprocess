@@ -33,7 +33,8 @@ def _codex(workspace: Path, used: int) -> dict:
               "origins": {}}
     window = {"windowDurationMins": 10080, "usedPercent": used, "resetsAt": 1_950_000_000}
     script = [
-        *_rpc(1, "initialize", {}), {"expect": {"method": "initialized"}},
+        *_rpc(1, "initialize", {"codexHome": str(workspace.parent / "home" / ".codex")}),
+        {"expect": {"method": "initialized"}},
         *_rpc(2, "account/read", account), *_rpc(3, "getAuthStatus", auth), *_rpc(4, "config/read", config),
         *_rpc(5, "config/read", config), *_rpc(6, "account/read", account),
         *_rpc(7, "account/rateLimits/read",

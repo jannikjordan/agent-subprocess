@@ -438,6 +438,13 @@ def _refusing() -> dict:
     return scenario
 
 
+def _unreported(provider: str) -> dict:
+    """A CLI that names no account folder, so a run that binds a store ends at its sign-in check."""
+    scenario = provider_scenario(provider, CASES["clis"]["current"])
+    scenario["account"].pop("report_config_dir", None)
+    return scenario
+
+
 def _scenario_of(recorder, operation: str, provider: str, base_name: str, fields: dict) -> dict:
     """The provider dialogue one request leads to."""
     prompt = getattr(fields.get("prompt"), "content", "Synthetic.")
@@ -453,13 +460,15 @@ def _scenario_of(recorder, operation: str, provider: str, base_name: str, fields
     # A run without a configured profile asks the CLI once; the others hold a dialogue.
     permissions = fields.get("permissions", "prompt_only" if operation == "run" else "user_cli")
     if permissions in ("prompt_only", "workspace_read"):
+        if fields.get("max_used_percent") is not None:
+            return _unreported(provider)
         return provider_scenario(provider, CASES["clis"]["current"])
     if permissions == "app_tools":
         apps = fields.get("app_tools")
         # The app dialogue names one server, its one tool and no native tool. Other app
         # settings end at the first control request: their launch is what differs.
         if not (isinstance(apps, AppToolsConfig) and tuple(apps.allowed_tools) == ("ping",) and not apps.native_tools):
-            return provider_scenario(provider, CASES["clis"]["current"])
+            return _unreported(provider)
         scenario = _claude(recorder, "manual")
         scenario["session"] = {"allow_unexpected": True, "script": _app_script(recorder.workspace)}
         return scenario
