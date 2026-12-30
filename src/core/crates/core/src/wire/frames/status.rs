@@ -36,6 +36,7 @@ pub struct StatusFrame {
 impl StatusFrame {
     /// The `status` frame that answers this one: the tuple, or the refusal of
     /// native tools no request can name.
+    #[cfg(test)]
     pub(crate) fn answer(&self) -> Value {
         self.answer_under(&Ok(LocalOnly::Off))
     }

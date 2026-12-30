@@ -24,6 +24,7 @@ const RETENTIONS: [(Option<&str>, bool); 5] = [
 
 /// Add `status_answers` to each entry the core can read back. The entries of an
 /// inventory are otherwise unchanged.
+#[cfg(test)]
 pub(crate) fn attach(
     entries: &mut [Value],
     core_features: &Value,
