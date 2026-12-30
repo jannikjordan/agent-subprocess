@@ -101,7 +101,7 @@ def model_request_lines(load) -> list[str]:
 def policy_reply_lines(load) -> list[str]:
     """The refusal of an app's own reply while a policy answers the approvals."""
     reply = load("session-command")["x-policy-reply"]
-    if reply["code"] not in load("common")["$defs"]["error_code"]["enum"] or not reply["message"]:
+    if reply["code"] not in load("common")["$defs"]["error_code"]["enum"] or not (isinstance(reply["message"], str) and reply["message"]):
         raise ValueError(f"x-policy-reply must name an error code and say why: {reply}")
     return [f"POLICY_MANUAL_REPLY = {(reply['code'], reply['message'])!r}"]
 
@@ -130,7 +130,8 @@ def opt_in_lines(load) -> list[str]:
 
 
 def _may_be_true(member: dict) -> bool:
-    return member.get("type") == "boolean" or member.get("const") is True
+    return (("type" in member or "const" in member) and member.get("type", "boolean") == "boolean"
+            and member.get("const", True) is True and True in member.get("enum", [True]))
 
 
 def status_query_lines(load) -> list[str]:

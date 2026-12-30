@@ -35,16 +35,17 @@ def sign_in_kinds(load) -> dict:
     return load("auth-event")["x-sign-in-kinds"]
 
 
-def event_kinds(load) -> tuple[tuple, dict]:
-    """The kinds every sign-in operation may send, and those of each method: the same and the
-    method's challenge. The first are the kinds no method has as its challenge."""
+def event_kinds(load) -> dict:
+    """The kinds of event each sign-in method may send: its own challenge and the kinds that are
+    no method's challenge. None is an operation without a method, which has only the latter."""
     kinds = sign_in_kinds(load)
     events = dict.fromkeys(frame["properties"]["kind"]["const"] for frame in load("auth-event")["oneOf"])
     methods = load("auth")["$defs"]["method"]["enum"]
-    if set(kinds) != set(methods) or not set(kinds.values()) <= events.keys():
-        raise ValueError("x-sign-in-kinds must name an event kind of each sign-in method")
-    progress = tuple(kind for kind in events if kind not in kinds.values())
-    return progress, {method: (*progress, kinds[method]) for method in methods}
+    challenges = set(kinds.values())
+    if set(kinds) != set(methods) or not challenges <= events.keys() or len(challenges) != len(kinds):
+        raise ValueError("x-sign-in-kinds must name a distinct event kind of each sign-in method")
+    progress = tuple(kind for kind in events if kind not in challenges)
+    return {None: progress, **{method: (*progress, kinds[method]) for method in methods}}
 
 
 def timeout_codes(load) -> tuple:
@@ -170,8 +171,7 @@ def _member_lines(load) -> list[str]:
     definitions = load("install-cli")["$defs"]
     remedies = definitions["result"]["properties"]["remedy"]["enum"]
     return [
-        f"AUTH_PROGRESS_KINDS = {event_kinds(load)[0]!r}",
-        f"AUTH_EVENT_KINDS = {event_kinds(load)[1]!r}",
+        f"AUTH_EVENT_KINDS = {event_kinds(load)!r}",
         f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
         f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
         f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",

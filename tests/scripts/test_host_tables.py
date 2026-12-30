@@ -69,6 +69,8 @@ class SdkTableFactsTest(unittest.TestCase):
             ("run", lambda s: s.update({"x-sdk-opt-ins": ["provider"]})),
             ("run", lambda s: s["required"].append("run_usage")),
             ("run", lambda s: s["properties"].update(run_usage={"const": 1})),
+            ("run", lambda s: s["properties"].update(run_usage={"type": "boolean", "const": False})),
+            ("run", lambda s: s["properties"].update(run_usage={"type": "boolean", "enum": [False]})),
             ("list-providers", lambda s: s.update({"x-sdk-opt-ins": {"run": ["windows_install"]}})),
         )] + [(python_writer.chat_request_lines, name, change) for name, change in (
             ("check", lambda s: chat_selection(s)["x-left-out-while-unset"].append("sub_agents")),
@@ -76,6 +78,10 @@ class SdkTableFactsTest(unittest.TestCase):
             ("check", lambda s: chat_selection(s)["properties"]["session"].update(default="other")),
         )] + [(python_writer.policy_reply_lines, "session-command",
                lambda s: s["x-policy-reply"].update(message="")),
+              (python_writer.policy_reply_lines, "session-command",
+               lambda s: s["x-policy-reply"].update(message=1)),
+              (generator.host_tables.event_kinds, "auth-event",
+               lambda s: s["x-sign-in-kinds"].update(browser="device_challenge")),
               (generator.host_tables.event_kinds, "auth-event",
                lambda s: s["x-sign-in-kinds"].update(gui="unknown"))]
         for number, (table, name, change) in enumerate(cases):

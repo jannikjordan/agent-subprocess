@@ -211,8 +211,7 @@ AUTH_CODE_UNCONFIRMED = "The sign-in ended before the code's delivery was confir
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
 # The pages an installer or update result may name: none, or the provider's own.
 INSTALL_SETUP_PAGES = {'claude': (None, 'https://code.claude.com/docs/en/setup'), 'codex': (None, 'https://developers.openai.com/codex/cli/')}
-AUTH_PROGRESS_KINDS = ('started', 'code_answer')
-AUTH_EVENT_KINDS = {'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
+AUTH_EVENT_KINDS = {None: ('started', 'code_answer'), 'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})

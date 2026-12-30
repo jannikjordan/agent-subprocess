@@ -53,7 +53,7 @@ if set(REQUIRED_FEATURES) <= set(features): pass
         words = sdk_rules.vocabulary()
         text = """found = (provider, method) in tables.AUTH_TERMINAL_ROUTES
 if url not in tables.INSTALL_SETUP_PAGES[provider]: pass
-if kind in tables.AUTH_EVENT_KINDS.get(method, tables.AUTH_PROGRESS_KINDS): pass
+if kind in tables.AUTH_EVENT_KINDS[method]: pass
 if operation not in tuple(tables.INVENTORY_OPERATIONS): pass
 """
         self.assertEqual(sdk_rules.python_lines(text, words), set())
@@ -68,7 +68,8 @@ if operation not in tuple(tables.INVENTORY_OPERATIONS): pass
             'if "claude" in tables.AUTH_TERMINAL_ROUTES: pass',
             'if url in tables.INSTALL_SETUP_PAGES["claude"]: pass',
             'if url in tables.INSTALL_SOURCES[provider][0]: pass',
-            'if kind in tables.AUTH_EVENT_KINDS.get("gui", tables.AUTH_PROGRESS_KINDS): pass',
+            'if kind in tables.AUTH_EVENT_KINDS["gui"]: pass',
+            'if name in tables.INVENTORY_OPT_INS.get(operation, tables.DISCOVERY_FEATURES): pass',
             'if kind in tables.AUTH_EVENT_KINDS.get(method, ("gui",)): pass',
             'if kind in tables.AUTH_EVENT_KINDS.get(method, tables.APP_TOOLS_PERMISSION): pass',
             'if url in (None, tables.INSTALL_SOURCES[provider][1]): pass',
