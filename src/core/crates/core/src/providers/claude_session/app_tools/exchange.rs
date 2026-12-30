@@ -4,18 +4,19 @@ use super::*;
 use super::turn::count_informational;
 use crate::providers::session_events::PromptIds;
 
-/// The write side of an exchange and what it has counted so far.
-struct Stream {
-    // Fields drop in this order: the receipt and the gate before stdin.
+/// The pipes of an exchange and what it has counted so far.
+struct Stream<R> {
+    // Fields drop in this order, which is the order the pipes are let go.
     receipt: Option<transport::PromptReceipt>,
     gate: Arc<transport::PromptGate>,
+    output: transport::Reader<BufReader<R>, Value>,
     input: Option<transport::Writer>,
     prompt_id: String,
     answer_bytes: usize,
     ignored: u32,
 }
 
-impl Stream {
+impl<R> Stream<R> {
     fn send(&self, frame: Value) -> Result<()> {
         Ok(self.input.as_ref().unwrap().send(frame)?)
     }
@@ -27,8 +28,7 @@ impl Turn<'_> {
         stdin: impl transport::Input,
         stdout: impl AsyncRead + Unpin,
     ) -> Result<()> {
-        let mut stream = self.begin(stdin)?;
-        let mut output = transport::Reader::<_, Value>::new(BufReader::new(stdout));
+        let mut stream = self.begin(stdin, stdout)?;
         let startup = self.startup;
         loop {
             self.advance(&mut stream).await?;
@@ -52,7 +52,7 @@ impl Turn<'_> {
                         stream.send(answer)?;
                     }
                 }
-                frame = poll_fn(|cx| stream.gate.poll_stdout(&mut output, cx)) => {
+                frame = poll_fn(|cx| stream.gate.poll_stdout(&mut stream.output, cx)) => {
                     let Some(frame) = frame.map_err(read_failure)? else {
                         stream.gate.attest(transport::Attestation::Failed, None);
                         return self.stdout_closed();
@@ -65,13 +65,18 @@ impl Turn<'_> {
     }
 
     /// Open stdin with the first control request and report the start.
-    fn begin(&mut self, stdin: impl transport::Input) -> Result<Stream> {
+    fn begin<R: AsyncRead + Unpin>(
+        &mut self,
+        stdin: impl transport::Input,
+        stdout: R,
+    ) -> Result<Stream<R>> {
         let input = Some(transport::Writer::new(
             stdin,
             CONTROL_QUEUE,
             "Claude",
             "claude-approval-write",
         ));
+        let output = transport::Reader::new(BufReader::new(stdout));
         let gate = Arc::new(transport::PromptGate::new(None));
         gate.attest(transport::Attestation::Pending, None);
         input.as_ref().unwrap().send(self.guard.begin())?;
@@ -79,6 +84,7 @@ impl Turn<'_> {
         Ok(Stream {
             receipt: None,
             gate,
+            output,
             input,
             prompt_id: PromptIds::default().next(),
             answer_bytes: 0,
@@ -87,7 +93,7 @@ impl Turn<'_> {
     }
 
     /// What is due before the next wait.
-    async fn advance(&mut self, stream: &mut Stream) -> Result<()> {
+    async fn advance<R>(&mut self, stream: &mut Stream<R>) -> Result<()> {
         // An attested prompt still has to start before the startup deadline.
         if stream.receipt.is_some() && Instant::now() >= self.startup {
             return Err(startup_unattested()
@@ -105,7 +111,7 @@ impl Turn<'_> {
     }
 
     /// When the loop has to look again without any input.
-    fn wake(&self, stream: &Stream) -> Instant {
+    fn wake<R>(&self, stream: &Stream<R>) -> Instant {
         [self.guard.wake(), stream.receipt.is_some().then_some(self.startup)]
             .into_iter()
             .flatten()
@@ -115,7 +121,7 @@ impl Turn<'_> {
     }
 
     /// Check a frame and write the answers it asks for.
-    fn receive(&mut self, frame: &Value, stream: &Stream) -> Result<Step> {
+    fn receive<R>(&mut self, frame: &Value, stream: &Stream<R>) -> Result<Step> {
         let mut answers = Vec::new();
         let lost = self.replies.is_closed();
         let step = self.guard.receive(frame, &mut answers, lost);
@@ -135,11 +141,11 @@ impl Turn<'_> {
     }
 
     /// Do what a checked frame means for the turn.
-    async fn apply(
+    async fn apply<R>(
         &mut self,
         step: Step,
         frame: &Value,
-        stream: &mut Stream,
+        stream: &mut Stream<R>,
         startup: Instant,
     ) -> Result<()> {
         match step {
@@ -166,7 +172,7 @@ impl Turn<'_> {
     }
 
     /// Queue the prompt. Its write is admitted only before a stop and the startup deadline.
-    fn release_prompt(&mut self, stream: &mut Stream, startup: Instant) -> Result<()> {
+    fn release_prompt<R>(&mut self, stream: &mut Stream<R>, startup: Instant) -> Result<()> {
         let stop = self.stop.clone();
         stream.gate.set_deadline(startup);
         stream.gate.attest(transport::Attestation::Verified, None);
