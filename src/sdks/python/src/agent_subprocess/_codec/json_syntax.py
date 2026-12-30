@@ -14,14 +14,12 @@ import re
 from decimal import Decimal
 from typing import Any
 
-from .._protocol_tables import (
-    EXACT_MAX_ADJUSTED, EXACT_MAX_CONTAINERS, EXACT_MAX_DIGITS, EXACT_MAX_EXPONENT, EXACT_MAX_NUMBER_BYTES,
-    EXACT_MAX_VALUES, EXACT_MIN_ADJUSTED,
-)
-
-# The wire integers are signed 64 bit, the core's `i64`.
+_MAX_NUMBER_BYTES = 64
 _MIN_INTEGER = -(2**63)
 _MAX_INTEGER = 2**63 - 1
+# A strict nested value: its open containers and its values, names not counted.
+_MAX_EXACT_CONTAINERS = 32
+_MAX_EXACT_VALUES = 65_536
 
 
 class _Syntax(Exception):
@@ -221,10 +219,10 @@ def _scalar_value(text: str, pos: int) -> tuple[Any, int]:
 
 def _read_exact_number(token: str) -> int | Decimal:
     """Check the wire bounds before converting a number to its public type."""
-    if len(token) > EXACT_MAX_NUMBER_BYTES or not _EXACT_NUMBER.fullmatch(token):
+    if len(token) > _MAX_NUMBER_BYTES or not _EXACT_NUMBER.fullmatch(token):
         raise _Syntax
     _, _, explicit = token.lower().partition("e")
-    if explicit and abs(int(explicit)) > EXACT_MAX_EXPONENT:
+    if explicit and abs(int(explicit)) > 999:
         raise _Syntax
     value = _parse_decimal(token)
     if value.is_zero():
@@ -235,7 +233,7 @@ def _read_exact_number(token: str) -> int | Decimal:
     significant = len(digits)
     while digits[significant - 1] == 0:
         significant -= 1
-    if significant > EXACT_MAX_DIGITS or not EXACT_MIN_ADJUSTED <= adjusted <= EXACT_MAX_ADJUSTED:
+    if significant > 34 or not -308 <= adjusted <= 18:
         raise _Syntax
     if not _MIN_INTEGER <= value <= _MAX_INTEGER:
         raise _Syntax
@@ -275,7 +273,7 @@ def _read_plain(text: str, pos: int, byte_limit: int) -> tuple[Any, int]:
         values += len(level)
         containers = [item for item in level if type(item) in (dict, list)]
         depth += bool(containers)
-        if depth > EXACT_MAX_CONTAINERS or values > EXACT_MAX_VALUES:
+        if depth > _MAX_EXACT_CONTAINERS or values > _MAX_EXACT_VALUES:
             raise _Syntax
         level = [item for one in containers for item in (one.values() if type(one) is dict else one)]
     # Encoding refuses lone surrogates in any name or text.

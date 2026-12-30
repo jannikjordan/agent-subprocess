@@ -10,12 +10,10 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
 use std::io::{self, Write};
 
-use crate::rules::run_rules::table::{
-    EXACT_MAX_ADJUSTED as MAX_ADJUSTED, EXACT_MAX_CONTAINERS as MAX_CONTAINERS, EXACT_MAX_DIGITS as MAX_DIGITS,
-    EXACT_MAX_EXPONENT as MAX_EXPONENT, EXACT_MAX_NUMBER_BYTES as MAX_NUMBER_BYTES, EXACT_MAX_VALUES as MAX_VALUES,
-    EXACT_MIN_ADJUSTED as MIN_ADJUSTED,
-};
-
+const MAX_CONTAINERS: usize = 32;
+const MAX_VALUES: usize = 65_536;
+const MAX_NUMBER_BYTES: usize = 64;
+const MAX_DIGITS: usize = 34;
 pub(crate) const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -58,7 +56,7 @@ impl Decimal {
             }
             None => (unsigned, 0),
         };
-        if !(-MAX_EXPONENT..=MAX_EXPONENT).contains(&exponent) {
+        if !(-999..=999).contains(&exponent) {
             return None;
         }
         let (whole, fraction) = match mantissa.split_once('.') {
@@ -84,11 +82,11 @@ impl Decimal {
         let exponent =
             exponent + (significant.len() - trimmed.len()) as i16 - fraction.len() as i16;
         let adjusted = exponent + trimmed.len() as i16 - 1;
-        if trimmed.len() > MAX_DIGITS || !(MIN_ADJUSTED..=MAX_ADJUSTED).contains(&adjusted) {
+        if trimmed.len() > MAX_DIGITS || !(-308..=18).contains(&adjusted) {
             return None;
         }
         let coefficient = trimmed.parse::<u128>().ok()?;
-        if adjusted == MAX_ADJUSTED {
+        if adjusted == 18 {
             // Compare against a scaled integer endpoint, so a fractional
             // excess over that endpoint cannot disappear by rounding.
             let endpoint = i64::MAX as u128 + u128::from(negative);

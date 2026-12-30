@@ -686,7 +686,7 @@ class ExactSnapshotTest(unittest.TestCase):
             source = {"a": shared, "b": shared}
             byte_limit = len(expected) - (limit == "bytes")
             # The root and two copies of the shared subtree take seven values.
-            values = mock.patch.object(_exact_payload, "EXACT_MAX_VALUES", 6) if limit == "values" else nullcontext()
+            values = mock.patch.object(_exact_payload, "_MAX_EXACT_VALUES", 6) if limit == "values" else nullcontext()
             if limit == "depth":
                 for _ in range(30):
                     source["b"] = [source["b"]]

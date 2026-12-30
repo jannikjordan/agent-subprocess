@@ -21,7 +21,6 @@ def sdk_lines(load) -> list[str]:
     """Tables only the SDK's codec reads."""
     common = load("common")
     lines = [f"MAX_{name.upper()} = {value}" for name, value in common["x-limits"].items()]
-    lines += [f"EXACT_{name.upper()} = {value}" for name, value in common["x-exact-json"].items()]
     lines.append(f"PROTOCOL_VERSION = {load('hello')['properties']['protocol']['const']}")
     definitions = common["$defs"]
     for name, path in (("WIRE_ID_PATTERN", "wire_id"), ("IDENTIFIER_PATTERN", "open_identifier")):

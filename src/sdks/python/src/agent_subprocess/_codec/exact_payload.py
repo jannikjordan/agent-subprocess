@@ -8,12 +8,14 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from .._protocol_tables import EXACT_MAX_CONTAINERS, EXACT_MAX_NUMBER_BYTES, EXACT_MAX_VALUES
 from .errors import _bad_request
 from .json_syntax import (
     _DECODER,
     _JsonBuilder,
+    _MAX_EXACT_CONTAINERS,
+    _MAX_EXACT_VALUES,
     _MAX_INTEGER,
+    _MAX_NUMBER_BYTES,
     _MIN_INTEGER,
     _Syntax,
     _read_exact_number,
@@ -42,7 +44,7 @@ class _ExactJsonBuilder(_JsonBuilder):
         super().__init__()
         self._data = bytearray()
         self._byte_limit = byte_limit
-        self._values_left = EXACT_MAX_VALUES
+        self._values_left = _MAX_EXACT_VALUES
 
     def payload(self) -> _ExactPayload:
         return _ExactPayload(self.value, bytes(self._data))
@@ -93,7 +95,7 @@ class _ExactJsonBuilder(_JsonBuilder):
         if is_string:
             self.string(self._read_string(text, start, end))
         elif text[start] in "-0123456789":
-            if end - start > EXACT_MAX_NUMBER_BYTES:
+            if end - start > _MAX_NUMBER_BYTES:
                 raise _Syntax
             self.number(text[start:end])
         else:
@@ -113,7 +115,7 @@ class _ExactJsonBuilder(_JsonBuilder):
         self._write(json.dumps(value).encode("ascii"))
 
     def push(self, container: dict | list) -> None:
-        if len(self.containers) == EXACT_MAX_CONTAINERS:
+        if len(self.containers) == _MAX_EXACT_CONTAINERS:
             raise _Syntax
         super().push(container)
         self._write(b"[" if isinstance(container, list) else b"{")
@@ -123,7 +125,7 @@ class _ExactJsonBuilder(_JsonBuilder):
         self._write(delimiter * count)
 
     def push_arrays(self, count: int) -> None:
-        if count > EXACT_MAX_CONTAINERS - len(self.containers):
+        if count > _MAX_EXACT_CONTAINERS - len(self.containers):
             raise _Syntax
         super().push_arrays(count)
 
