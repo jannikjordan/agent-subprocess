@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 mod codex_image_tests;
+mod local_only_run_tests;
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"integer","enum":[9223372036854775807]}},"required":["n"],"additionalProperties":false}"#;
 const PROMPT: &str = "Synthetic prompt on stdin";
