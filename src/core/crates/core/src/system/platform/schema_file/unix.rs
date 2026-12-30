@@ -152,6 +152,18 @@ pub(super) fn open_child(parent: &File, name: &OsStr, kind: Kind) -> io::Result<
     open_at(parent, &name, flags)
 }
 
+pub(super) fn look_child(parent: &File, name: &OsStr) -> io::Result<libc::stat> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: the descriptor and terminated component are live, and the zeroed
+    // buffer is written by fstatat.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut info, flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
 pub(super) fn open_read_file(parent: &File, name: &OsStr) -> io::Result<File> {
     open_child(parent, name, Kind::File)
 }

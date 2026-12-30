@@ -7,7 +7,9 @@ const SWITCH: &str = "closed_by_switch";
 const NO_CALL: &str = "closed_no_call";
 const UNCHECKED: &str = "not_checked";
 
-const SET: &str = "a switch turns it off and is checked before the prompt";
+const SET: &str = "a switch turns it off; checked at every run before the prompt";
+const HOST_OR_NEVER: &str =
+    "closed by a switch the host sets, else because no call can start it; checked at every run";
 const NEVER: &str = "no call of this library starts it";
 
 const FUNCTIONS: &[(&str, &str, &str)] = &[
@@ -17,7 +19,7 @@ const FUNCTIONS: &[(&str, &str, &str)] = &[
     ("connectors", SWITCH, SET),
     ("deep_links", SWITCH, SET),
     ("cron", SWITCH, SET),
-    ("channels", NO_CALL, NEVER),
+    ("channels", NO_CALL, HOST_OR_NEVER),
     ("cloud_sessions", NO_CALL, NEVER),
     ("teleport", NO_CALL, NEVER),
     ("routines", NO_CALL, NEVER),
@@ -27,6 +29,11 @@ const FUNCTIONS: &[(&str, &str, &str)] = &[
     ("exec_server", NO_CALL, NEVER),
     ("app_server_daemon", NO_CALL, NEVER),
     ("daemon_updates", NO_CALL, "only the daemon, which is never started, updates itself"),
+    (
+        "program_ownership",
+        UNCHECKED,
+        "the host must own the core, the provider programs, their folders and the start environment",
+    ),
     (
         "other_processes",
         UNCHECKED,
@@ -39,10 +46,16 @@ const FUNCTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// One row per function, in a fixed order.
-pub(crate) fn rows() -> Vec<Value> {
+const OFF: &str = "local calls only is not on, so nothing is claimed as closed";
+
+/// One row per function, in a fixed order. Only with the mode on is a function
+/// named as closed.
+pub(crate) fn rows(on: bool) -> Vec<Value> {
     FUNCTIONS
         .iter()
-        .map(|(name, state, reason)| json!({"name": name, "state": state, "reason": reason}))
+        .map(|&(name, state, reason)| {
+            let (state, reason) = if on { (state, reason) } else { (UNCHECKED, OFF) };
+            json!({"name": name, "state": state, "reason": reason})
+        })
         .collect()
 }

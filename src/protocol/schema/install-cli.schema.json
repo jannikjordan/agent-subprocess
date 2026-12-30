@@ -36,7 +36,7 @@
     "codex_unix_source": {"const": "https://chatgpt.com/codex/install.sh"},
     "codex_windows_source": {"const": "https://chatgpt.com/codex/install.ps1"},
     "reason": {
-      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"]
+      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation", "local_only"]
     },
     "setup_url": {"anyOf": [{"$ref": "#/$defs/claude_setup"}, {"$ref": "#/$defs/codex_setup"}]},
     "availability": {

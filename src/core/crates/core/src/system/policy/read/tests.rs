@@ -1,6 +1,7 @@
 use super::*;
 use crate::system::platform::TemporaryDirectory;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
@@ -172,3 +173,70 @@ fn an_acl_that_grants_anything_is_refused() {
     }
 }
 
+
+#[test]
+fn a_special_file_or_a_second_name_is_refused() {
+    let root = Root::new();
+    root.folder("etc/agent-subprocess");
+    let file = root.path("etc/agent-subprocess/policy.toml");
+    let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the path is terminated. A pipe would block a reading open.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    assert!(root.read().is_err(), "pipe");
+    fs::remove_file(&file).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(&file);
+    // A long temporary path does not fit a socket address.
+    if socket.is_ok() {
+        assert!(root.read().is_err(), "socket");
+        fs::remove_file(&file).unwrap();
+    }
+
+    root.write("local_only = false\n");
+    fs::hard_link(&file, root.path("etc/other-name.toml")).unwrap();
+    assert!(root.read().is_err(), "hard link");
+}
+
+/// Read, with `change` made between the look at the file and its opening.
+fn read_changed(root: &Root, change: impl FnOnce()) -> Result<Option<bool>, io::ErrorKind> {
+    let held = open_search_root(&root.base).unwrap();
+    // SAFETY: getuid takes no arguments.
+    let owner = unsafe { libc::getuid() };
+    read_looked(held, PATH, owner, change).map_err(|error| error.kind())
+}
+
+#[test]
+fn a_file_replaced_after_the_look_is_refused() {
+    let root = Root::new();
+    root.write("local_only = false\n");
+    let file = root.path("etc/agent-subprocess/policy.toml");
+    let replaced = read_changed(&root, || {
+        let other = root.path("etc/agent-subprocess/other.toml");
+        fs::write(&other, "local_only = false\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&other, &file).unwrap();
+    });
+    assert!(replaced.is_err());
+    let removed = read_changed(&root, || fs::remove_file(&file).unwrap());
+    assert!(removed.is_err());
+}
+
+#[test]
+fn a_replaced_folder_does_not_replace_the_verified_one() {
+    let root = Root::new();
+    root.write("local_only = true\n");
+    let read = read_changed(&root, || {
+        fs::rename(root.path("etc"), root.path("moved")).unwrap();
+        root.write("local_only = false\n");
+    });
+    assert_eq!(read, Ok(Some(true)));
+}
+
+/// A pseudo filesystem passes the owner and mode checks and still is not one
+/// that private files accept.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_unknown_filesystem_is_refused() {
+    let pseudo = if cfg!(target_os = "linux") { "/proc" } else { "/dev" };
+    let root = open_search_root(std::path::Path::new(pseudo)).unwrap();
+    assert!(read_at(root, PATH, 0).is_err(), "{pseudo}");
+}

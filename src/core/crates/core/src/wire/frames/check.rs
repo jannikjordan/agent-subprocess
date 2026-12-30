@@ -1,9 +1,13 @@
 //! The `check` request and its `checked` answer.
 
 use super::Inbound;
-use crate::providers::{Shape, parse_object};
-use crate::rules::check::{Selection, check, check_chat, control_lane};
+use crate::base::failure::Failure;
+use crate::providers::{Provider, Shape, parse_object};
+use crate::rules::check::{Selection, check, check_chat, control_lane, has_images};
+use crate::rules::local_only::{self, Profile, Route};
+use crate::rules::refusal::{RaiseAs, Refusal};
 use crate::session::approval;
+use crate::system::policy::LocalOnly;
 use crate::wire::fields::{executable, is_wire_id};
 use serde_json::{Value, json};
 
@@ -50,16 +54,56 @@ impl CheckFrame {
     }
 
     /// The `checked` frame that answers this one.
+    #[cfg(test)]
     pub(crate) fn answer(&self) -> Value {
-        let (refusal, lane) = match self.operation {
-            Operation::Run => (check(&self.selection), control_lane(&self.selection)),
-            Operation::Chat => (check_chat(&self.selection), false),
-        };
+        self.answer_under(&Ok(LocalOnly::Off))
+    }
+
+    /// As the request itself would be answered: "local only" is asked at
+    /// admission, so its refusal comes before every rule of the settings.
+    pub(crate) fn answer_under(&self, local: &Result<LocalOnly, Failure>) -> Value {
+        let lane = self.operation == Operation::Run && control_lane(&self.selection);
+        let refusal = self.local_refusal(local).or_else(|| match self.operation {
+            Operation::Run => check(&self.selection),
+            Operation::Chat => check_chat(&self.selection),
+        });
         json!({
             "type": "checked",
             "id": self.id,
             "refusal": refusal.map(|refusal| refusal.to_json()),
             "control_lane": lane,
+        })
+    }
+
+    /// A refused run is its own result, a refused chat a session failure.
+    fn local_refusal(&self, local: &Result<LocalOnly, Failure>) -> Option<Refusal> {
+        let raise_as = match self.operation {
+            Operation::Run => RaiseAs::Result,
+            Operation::Chat => RaiseAs::Session,
+        };
+        let failure = match local {
+            Err(failure) => failure.clone(),
+            // Without a provider the rules of the settings refuse.
+            Ok(local) => {
+                let provider = self.selection.get("provider").text().and_then(Provider::parse)?;
+                local_only::check(*local, provider, self.asked_of_the_table()).err()?
+            }
+        };
+        Some(Refusal { raise_as, failure })
+    }
+
+    fn asked_of_the_table(&self) -> local_only::Operation {
+        if self.operation == Operation::Chat {
+            return local_only::Operation::Chat;
+        }
+        let set = |name| self.selection.get(name);
+        local_only::Operation::Run(Route {
+            profile: Profile::parse(set("permissions").text().unwrap_or_default()),
+            images: has_images(&self.selection),
+            native_tools: set("native_tools").truthy() || !set("artifact_dir").is_null(),
+            // No setting of a run asks for one.
+            tool_inventory: false,
+            extra_arguments: self.selection.executable.as_ref().is_some_and(|words| words.len() > 1),
         })
     }
 }
@@ -72,7 +116,16 @@ pub(super) fn parse_check_frame(text: &str) -> Inbound {
 
 fn read(text: &str) -> Option<CheckFrame> {
     let frame = parse_object(text, &Shape::Unique)?;
-    let known = ["type", "id", "operation", "selection", "executable"];
+    let known = [
+        "type",
+        "id",
+        "operation",
+        "selection",
+        "executable",
+        // Read by the stdin reader.
+        "local_only",
+        "require_local_only",
+    ];
     if !frame.keys().all(|name| known.contains(&name.as_str())) {
         return None;
     }

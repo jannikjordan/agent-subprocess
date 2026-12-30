@@ -100,7 +100,7 @@ An interactive session error may carry a `reason` that refines its code. Configu
 
 ## Installer and image cleanup reasons
 
-- `installer_unavailable`: `custom_executable`, `unqualified_platform`, `elevated_context`, `missing_prerequisite`, `unsafe_home`, `prerequisite_check_failed`, `package_managed_installation`.
+- `installer_unavailable`: `custom_executable`, `unqualified_platform`, `elevated_context`, `missing_prerequisite`, `unsafe_home`, `prerequisite_check_failed`, `package_managed_installation`, `local_only`.
 - `image_cleanup_error` carries `image_cleanup_failed` with `process_unsettled` or `private_residue`.
 
 Error messages are short summaries. They never contain raw provider

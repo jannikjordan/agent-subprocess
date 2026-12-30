@@ -89,6 +89,26 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(status.available for status in statuses))
         self.assert_nothing_started()
 
+    async def test_the_sign_in_facts_of_a_listing(self):
+        entries = await self.client().list_providers(operation="auth")
+        for entry in entries:
+            self.assertEqual((entry.error.code, entry.installer.reason), (CODE, "local_only"))
+            statuses = entry.feature_status(operation="auth")
+            self.assertEqual({status.code for status in statuses}, {CODE}, statuses)
+        self.assert_nothing_started()
+
+    async def test_feature_status_gives_the_reason_of_the_start(self):
+        for provider in PROVIDERS:
+            entries = await self.client().list_providers(operation="run")
+            entry = next(entry for entry in entries if entry.provider == provider)
+            result = await self.client().run(RunRequest(provider, self.folder, Prompt.text("Hi")))
+            asked = (entry.feature_status(operation="run"), entry.feature_status(selected=("reports",)),
+                     entry.feature_status(operation="run", selected=("max_turns",)))
+            for statuses in asked:
+                self.assertEqual({(status.code, status.message) for status in statuses},
+                                 {(CODE, result.error.message)})
+        self.assert_nothing_started()
+
     async def test_maintenance_and_trust(self):
         client = self.client()
         for provider in PROVIDERS:
@@ -158,10 +178,12 @@ class Options(unittest.TestCase):
 @unittest.skipUnless(WINDOWS, "Windows only.")
 class OnWindows(unittest.IsolatedAsyncioTestCase):
     async def test_both_options_refuse_with_their_reason(self):
-        for name in ("local_only", "require_local_only"):
-            result = await Client(**{name: True}).auth_status("claude")
-            self.assertEqual(result.error.code, CODE)
-            self.assertIn("Windows", result.error.message)
+        refused = await Client(local_only=True).auth_status("claude")
+        self.assertEqual(refused.error.code, CODE)
+        self.assertIn("Windows", refused.error.message)
+        # There is no policy file, so none turned the mode on.
+        required = await Client(require_local_only=True).auth_status("claude")
+        self.assertEqual(required.error.code, "local_only_required")
 
 
 if __name__ == "__main__":

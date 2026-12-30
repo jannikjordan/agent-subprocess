@@ -73,8 +73,7 @@ fn route(request: &RunFrame) -> Route {
         profile: Profile::parse(&request.permissions),
         images: !request.images.is_empty(),
         native_tools: request.uses_native_tools(),
-        turn_limit: request.max_turns.is_some(),
-        reporting: request.run_usage || request.inventory_events,
+        tool_inventory: request.inventory_events,
         extra_arguments: request.executable.as_ref().is_some_and(|words| words.len() > 1),
     }
 }

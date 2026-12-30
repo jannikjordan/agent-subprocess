@@ -34,6 +34,20 @@ pub(crate) fn open_entry(parent: &File, name: &OsStr, directory: bool) -> io::Re
     os::open_child(parent, name, kind)
 }
 
+/// The type, owner and link count of an entry, which is not opened and whose
+/// link is not followed.
+#[cfg(unix)]
+pub(crate) fn look_entry(parent: &File, name: &OsStr) -> io::Result<libc::stat> {
+    os::look_child(parent, name)
+}
+
+/// Refuse a filesystem that private files would not trust either. An overlay
+/// is accepted, as for the folders above a private file.
+#[cfg(unix)]
+pub(crate) fn verify_policy_mount(file: &File) -> io::Result<()> {
+    os::verify_mount(file, Access::Ancestor)
+}
+
 /// What a private file holds. The messages name neither its content nor its path.
 pub(crate) struct Purpose {
     directory_prefix: &'static str,

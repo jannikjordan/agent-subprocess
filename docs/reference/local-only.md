@@ -2,6 +2,16 @@
 
 Keep every operation of the library on this computer: no remote control, no background or cloud work, no hooks or connectors of the account. This page lists what the mode offers, what your host must own and what it cannot promise.
 
+## What your host must own
+
+The library cannot protect itself from someone who controls what it runs. The administrator must own and protect:
+
+- the core and the provider programs, with their folders
+- the environment the core starts in
+- the policy file
+
+The core does not check who owns a program. Discovery also finds programs in the person's own folder, so a person who can write there decides what runs. `local_only_status()` therefore lists program ownership as not checked. Give the application's users separate system accounts and no shell, if they must not start programs of their own.
+
 ## Turn it on
 
 | Way | Effect |
@@ -16,39 +26,29 @@ The policy file and the client add up, and the stricter wins. The file holds exa
 | --- | --- |
 | Linux | `/etc/agent-subprocess/policy.toml` |
 | macOS | `/private/etc/agent-subprocess/policy.toml` |
-| Windows | None yet. Both client options are refused |
+| Windows | None yet. `local_only=True` is refused (`local_only_refused`), `require_local_only=True` too (`local_only_required`) |
 
 The core reads the file at every start. It walks from `/` without following links, and every folder and the file must be owned by root and closed to writes of others, ACLs included. A file that is there and unreadable, damaged, owned by someone else or writable for others refuses every start with `policy_invalid`. Only a file that is verifiably missing in a root-owned folder means that there is no policy.
 
-`await client.local_only_status()` reads the current state: whether the mode is on, whether the policy or the client turned it on, and one row per function, closed by a switch, closed because no call starts it, or not checked.
+`await client.local_only_status()` reads the current state: whether the mode is on, whether the policy or the client turned it on, and one row per function, closed by a switch, closed because no call starts it, or not checked. With the mode off it claims nothing as closed. A switch is checked at every run, before the prompt.
 
 ## What the mode offers
 
 | Call | In the mode |
 | --- | --- |
-| Claude `prompt_only` and `workspace_read` runs, their chats by resume, app tools | Offered, with text, resume, answer deltas, output schema, reports and the usage guard |
+| Claude `prompt_only` and `workspace_read` runs, their chats by resume, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage and the usage guard |
 | Claude status, usage and model reading, sign-out, sign-in by code | Offered |
 | Every Codex call | Refused: Codex is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
-| Turn limits, run usage and tool inventory reports | Refused |
+| The tool inventory report | Refused: not qualified yet |
 | Workspace trust changes, CLI install and update, other sign-in methods | Refused |
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
-A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` answers the same way.
+A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` gives the same first reason. A stored answer, such as a listed `ProviderInfo`, is a snapshot: the start decides again. A listing reports installing as refused with the reason `local_only` and checks no prerequisite.
 
 Only personal Claude plans run in the mode. Organization settings can override the library's switches and run a hook while the CLI starts, so Team and Enterprise accounts are refused.
-
-## What your host must own
-
-The library cannot protect itself from someone who controls what it runs. The administrator must own and protect:
-
-- the core and the provider programs, with their folders
-- the environment the core starts in
-- the policy file
-
-Give the application's users separate system accounts and no shell, if they must not start programs of their own.
 
 ## Limits
 

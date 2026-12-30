@@ -182,6 +182,11 @@ pub(crate) async fn inventory(
     ]
 }
 
+/// Installing is refused with "local calls only", so no prerequisite is checked.
+pub(crate) fn refused_inventory() -> [Value; 2] {
+    [Provider::Codex, Provider::Claude].map(|provider| facts(provider, Some("local_only")))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn prerequisite_reason(error: &Failure) -> &'static str {
     error.reason().unwrap_or("prerequisite_check_failed")

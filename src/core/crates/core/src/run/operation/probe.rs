@@ -9,9 +9,11 @@ use crate::providers::{
     codex_run_launch, config_path,
 };
 use crate::rules::evidence::{self, RunOptIn, RunRoute};
+use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::providers::context;
 use crate::run::image_input;
 use crate::system::platform::{self, Platform};
+use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, check_deadline};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -31,6 +33,7 @@ struct Probe<'a> {
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
+    local_only: LocalOnly,
 }
 
 impl<'a> Probe<'a> {
@@ -48,6 +51,21 @@ impl<'a> Probe<'a> {
         .await
     }
 
+    /// Why the mode does not offer this launch, which then is not probed.
+    fn refusal(&self, operation: Operation) -> Option<Failure> {
+        check(self.local_only, self.provider, operation).err()
+    }
+
+    /// [`Self::refusal`] of a run on `route` with this probe's executable.
+    fn run_refusal(&self, route: Route) -> Option<Failure> {
+        let extra_arguments = self.extra_arguments();
+        self.refusal(Operation::Run(Route { extra_arguments, ..route }))
+    }
+
+    fn extra_arguments(&self) -> bool {
+        self.executable.is_some_and(|words| words.len() > 1)
+    }
+
     fn base_run(&self, permission: Permission, session: Session<'_>) -> Result<Launch> {
         Ok(match self.provider {
             Provider::Codex => {
@@ -61,8 +79,7 @@ impl<'a> Probe<'a> {
 pub(super) async fn probe_provider(
     info: &mut ProviderInfo,
     (executable, help): (Option<&[String]>, &HelpCache),
-    include_usage: bool,
-    include_models: bool,
+    (include_usage, include_models, local_only): (bool, bool, LocalOnly),
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -72,7 +89,8 @@ pub(super) async fn probe_provider(
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;
     let provider = info.provider;
-    let probe = Probe { provider, platform, executable, help, cwd: check.path(), stop, deadline };
+    let cwd = check.path();
+    let probe = Probe { provider, platform, executable, help, cwd, stop, deadline, local_only };
     // Compatible means: account status and a prompt_only run can launch.
     let run = probe.base_run(Permission::PromptOnly, Session::Ephemeral)?;
     let mut opt_in_runs = Vec::new();
@@ -100,6 +118,11 @@ pub(super) async fn probe_provider(
         probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),
         interactive_candidate(probe),
     );
+    if operation == Some("interactive")
+        && let Some(failure) = probe.refusal(Operation::Chat)
+    {
+        refused_interactive_facts(info, &failure);
+    }
     if let Some(mut candidate) = interactive {
         info.interactive = candidate.compatible();
         if operation == Some("interactive") {
@@ -137,11 +160,18 @@ async fn probe_base(
             }
         }
     }
-    let outcome = account_info(info, &mut installation, cwd, include_usage, stop, deadline).await;
+    let extra_arguments = probe.extra_arguments();
+    let usage = include_usage && probe.refusal(Operation::Usage { extra_arguments }).is_none();
+    let outcome = account_info(info, &mut installation, cwd, usage, stop, deadline).await;
     if include_models && outcome.is_ok() {
-        match crate::account::auth::inventory_models(provider, &installation.argv, cwd, stop, deadline).await {
-            Ok(models) => info.models = Some(models),
-            Err(error) => info.model_catalog_error = Some(error.into_failure()),
+        if let Some(failure) = probe.refusal(Operation::Models { extra_arguments }) {
+            info.model_catalog_error = Some(failure);
+        } else {
+            let argv = &installation.argv;
+            match crate::account::auth::inventory_models(provider, argv, cwd, stop, deadline).await {
+                Ok(models) => info.models = Some(models),
+                Err(error) => info.model_catalog_error = Some(error.into_failure()),
+            }
         }
     }
     let version_facts = installation.version_facts().await?;
@@ -182,8 +212,17 @@ struct RouteChecks<'a, 'b> {
 }
 
 impl RouteChecks<'_, '_> {
-    async fn check(&mut self, key: String, launches: &[&Launch]) -> Result<()> {
-        let problem = self.installation.missing(launches).await?;
+    /// Probe the launches of one route, unless the mode does not offer it.
+    async fn check(
+        &mut self,
+        probe: &Probe<'_>,
+        (key, route): (String, Route),
+        launches: &[&Launch],
+    ) -> Result<()> {
+        let problem = match probe.run_refusal(route) {
+            Some(failure) => Some(failure.message),
+            None => self.installation.missing(launches).await?,
+        };
         self.checks.insert(key, json!(problem));
         Ok(())
     }
@@ -193,14 +232,26 @@ impl RouteChecks<'_, '_> {
         let provider = probe.provider;
         let usage = usage_launches(provider);
         let usage_check: Vec<_> = [account, run].into_iter().chain(&usage).collect();
-        self.check("prompt_only/ephemeral/usage_headroom".to_owned(), &usage_check).await?;
+        let plain = Route {
+            profile: Profile::PromptOnly,
+            ..Route::default()
+        };
+        let guard = "prompt_only/ephemeral/usage_headroom".to_owned();
+        let extra_arguments = probe.extra_arguments();
+        match probe.refusal(Operation::Usage { extra_arguments }) {
+            Some(failure) => {
+                self.checks.insert(guard, json!(failure.message));
+            }
+            None => self.check(probe, (guard, plain), &usage_check).await?,
+        }
         let qualified = crate::rules::run_rules::admission_evidence(
             image_input::FEATURE, provider.name(), probe.platform.name(), "",
         ).is_some();
         let key = "prompt_only/ephemeral/image_input".to_owned();
         if qualified {
             let image = image_launch(provider, None, None, probe.cwd)?;
-            self.check(key, &[account, &image]).await?;
+            let route = Route { images: true, ..plain };
+            self.check(probe, (key, route), &[account, &image]).await?;
         } else {
             self.checks.insert(key, json!(image_input::unsupported().message));
         }
@@ -227,12 +278,18 @@ impl RouteChecks<'_, '_> {
         let (provider, platform) = (probe.provider, probe.platform);
         let prefix = format!("{}/{retention}", permission.name());
         let launch = probe.base_run(permission, session)?;
-        self.check(prefix.clone(), &[account, &launch]).await?;
+        let listed = Route {
+            profile: Profile::parse(permission.name()),
+            ..Route::default()
+        };
+        let tools = Route { native_tools: true, ..listed };
+        self.check(probe, (prefix.clone(), listed), &[account, &launch]).await?;
         let route = RunRoute::new(provider, platform, permission, session);
         if evidence::supports_turn_limit(route, probe.executable) {
             let mut capped = probe.base_run(permission, session)?;
             crate::rules::turn_limit::add_to_launch(&mut capped, 1);
-            self.check(format!("{prefix}/max_turns"), &[account, &capped]).await?;
+            let key = format!("{prefix}/max_turns");
+            self.check(probe, (key, listed), &[account, &capped]).await?;
         }
         let candidate = |tool| {
             crate::rules::run_rules::native_tool_candidate(
@@ -242,18 +299,21 @@ impl RouteChecks<'_, '_> {
         if candidate("web_search") {
             let mut launch = launch;
             launch.enable_claude_web_search(permission);
-            self.check(format!("{prefix}/web_search"), &[account, &launch]).await?;
+            let key = format!("{prefix}/web_search");
+            self.check(probe, (key, tools), &[account, &launch]).await?;
         }
         if candidate(codex_app_server::image_generation::TOOL) {
             let launch = codex_app_server::image_generation::launch(config_path(probe.cwd)?, false);
-            self.check(format!("{prefix}/image_generation"), &[account, &launch]).await?;
+            let key = format!("{prefix}/image_generation");
+            self.check(probe, (key, tools), &[account, &launch]).await?;
         }
         for opt_in in RunOptIn::ALL {
             let mut launch = probe.base_run(permission, session)?;
             if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
                 launch.add_opt_in_option(provider, opt_in);
             }
-            self.check(format!("{prefix}/{}", opt_in.name()), &[account, &launch]).await?;
+            let key = format!("{prefix}/{}", opt_in.name());
+            self.check(probe, (key, listed), &[account, &launch]).await?;
         }
         Ok(())
     }
@@ -264,6 +324,13 @@ impl RouteChecks<'_, '_> {
         probe: &Probe<'_>,
         version_facts: &crate::install::compat::VersionFacts,
     ) -> Result<Option<String>> {
+        let route = Route {
+            profile: Profile::Configured,
+            ..Route::default()
+        };
+        if let Some(failure) = probe.run_refusal(route) {
+            return Ok(Some(failure.message));
+        }
         if !evidence::configured(probe.provider, probe.platform) {
             return Ok(Some(evidence::CONFIGURED_UNAVAILABLE.to_owned()));
         }
@@ -281,6 +348,10 @@ impl RouteChecks<'_, '_> {
 }
 
 async fn interactive_candidate(probe: Probe<'_>) -> Option<Installation<'_>> {
+    // A chat that is refused is not looked for.
+    if probe.refusal(Operation::Chat).is_some() {
+        return None;
+    }
     let provider = probe.provider;
     let requirements = match provider {
         Provider::Claude if claude_session::supported(provider) => claude_session::requirements(),
@@ -290,6 +361,16 @@ async fn interactive_candidate(probe: Probe<'_>) -> Option<Installation<'_>> {
         _ => return None,
     };
     probe.select(&[&requirements]).await.ok()
+}
+
+/// The facts of a chat the mode refuses: nothing was looked for.
+fn refused_interactive_facts(info: &mut ProviderInfo, failure: &Failure) {
+    let version = info.version.as_deref();
+    let mut facts =
+        operation_facts("interactive", info.provider, version, false, Some(&failure.message));
+    facts["route_checks"] = json!({});
+    facts["deferred"] = json!([]);
+    info.feature_checks.get_or_insert_with(|| json!({}))["interactive"] = facts;
 }
 
 async fn add_interactive_facts(info: &mut ProviderInfo, candidate: &mut Installation<'_>) {
