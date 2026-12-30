@@ -12,9 +12,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep};
+
+mod actions;
 
 pub(super) struct Script {
     start: Vec<Value>,
@@ -185,8 +188,39 @@ impl Adapter for Script {
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
             "title_source": if request.title.is_some() { "set" } else { "unknown" },
         });
-        let commands = self
-            .start
+        let (observations, mut observed) = watch::channel(Observations {
+            commands: self.awaited_commands(),
+            finished: 0,
+        });
+        let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
+        let admission_dir = self.directory.clone();
+        let process_cleanup = self
+            .contain_fake_process
+            .then(|| hold_fake_process(request));
+        let cleanup = self.cleanup(process_cleanup);
+        let trace_cleanup = self.mark_cleanup;
+        let reader = tokio::spawn(async move {
+            if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
+                let _ = events.send(ProviderEvent::Failed(failure)).await;
+            }
+        });
+        Transport {
+            control,
+            title_control: super::TitleControl::Unsupported,
+            permission_modes: &[],
+            tasks: vec![reader],
+            cleanup,
+            trace_cleanup,
+            observations,
+            admission_dir: Some(admission_dir),
+        }
+    }
+}
+
+impl Script {
+    /// The commands a barrier of the script waits for.
+    fn awaited_commands(&self) -> HashMap<String, CommandObservation> {
+        self.start
             .iter()
             .chain(
                 self.turns
@@ -205,46 +239,22 @@ impl Adapter for Script {
             })
             .filter_map(Value::as_str)
             .map(|id| (id.to_owned(), CommandObservation::default()))
-            .collect();
-        let (observations, mut observed) = watch::channel(Observations {
-            commands,
-            finished: 0,
-        });
-        let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
-        let admission_dir = self.directory.clone();
-        let process_cleanup = self.contain_fake_process.then(|| {
-            let (signal, stop) = crate::system::process::stop_channel();
-            let argv = request.executable.clone().unwrap_or_default();
-            let cwd = PathBuf::from(&request.cwd);
-            let task = tokio::spawn(async move {
-                let mut argv: Vec<_> = argv.into_iter().map(std::ffi::OsString::from).collect();
-                argv.push("exec".into());
-                let spec = crate::system::process::Spec {
-                    argv,
-                    cwd,
-                    env: crate::providers::child_environment(),
-                    label: "session",
-                };
-                crate::system::process::hold_contained_fake(
-                    spec,
-                    &stop,
-                    Instant::now() + Duration::from_secs(120),
-                )
-                .await;
-            });
-            async move {
-                signal.request(crate::system::process::StopReason::Cancel);
-                let _ = task.await;
-            }
-        });
+            .collect()
+    }
+
+    /// What the session still has to settle once the script stopped, if anything.
+    fn cleanup(
+        &self,
+        process_cleanup: Option<impl Future<Output = ()> + 'static>,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<()>>>>> {
         #[cfg(test)]
         let native = self.one_turn_child.as_ref().map(|child| (self.native.clone(), child.completed.clone()));
         let needs_cleanup = self.mark_cleanup || process_cleanup.is_some();
         #[cfg(test)]
         let needs_cleanup = needs_cleanup || native.is_some();
-        let cleanup = needs_cleanup.then(|| {
+        needs_cleanup.then(|| {
             let marker = self.mark_cleanup.then(|| self.path("cleanup-started"));
-            async move {
+            Box::pin(async move {
                 // Release the wire reader after drain, before waiting for the
                 // process tree. A post-cleanup marker could hide early settlement.
                 let marked = marker.map_or(Ok(()), |path| {
@@ -258,28 +268,10 @@ impl Adapter for Script {
                     return marked.and(native.finish(&completed).await);
                 }
                 marked
-            }
-        });
-        let trace_cleanup = self.mark_cleanup;
-        let reader = tokio::spawn(async move {
-            if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
-                let _ = events.send(ProviderEvent::Failed(failure)).await;
-            }
-        });
-        Transport {
-            control,
-            title_control: super::TitleControl::Unsupported,
-            permission_modes: &[],
-            tasks: vec![reader],
-            cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
-            trace_cleanup,
-            observations,
-            admission_dir: Some(admission_dir),
-        }
+            }) as _
+        })
     }
-}
 
-impl Script {
     async fn run(
         &mut self,
         events: &ProviderEvents,
@@ -337,223 +329,6 @@ impl Script {
             }
         }
         Ok(())
-    }
-
-    async fn actions(
-        &mut self,
-        actions: Vec<Value>,
-        turn: u64,
-        events: &ProviderEvents,
-        controls: &mut mpsc::Receiver<Control>,
-        observed: &mut watch::Receiver<Observations>,
-    ) -> Result<bool> {
-        for action in actions {
-            let action = action
-                .as_object()
-                .filter(|action| {
-                    action.len() == 1
-                        || action.len() == 2
-                            && action.contains_key("approval")
-                            && action.contains_key("as")
-                })
-                .ok_or_else(bad_script)?;
-            let (kind, data) = action
-                .iter()
-                .find(|(kind, _)| *kind != "as")
-                .ok_or_else(bad_script)?;
-            let event = match kind.as_str() {
-                "startup_control" => ProviderEvent::StartupControl {
-                    id: data["id"].as_u64().ok_or_else(bad_script)?,
-                    pending: data["pending"].as_bool().ok_or_else(bad_script)?,
-                },
-                "report" => {
-                    let mut report = self.report.clone();
-                    for key in ["native_session_id", "approval_mode"] {
-                        if let Some(value) = data.get(key) {
-                            report[key] = value.clone();
-                        }
-                    }
-                    if data["cwd"] == "elsewhere" {
-                        report["cwd"] = json!(self.directory.join("elsewhere"));
-                    }
-                    ProviderEvent::Ready(report, None)
-                }
-                "event" => {
-                    let kind = data["kind"]
-                        .as_str()
-                        .filter(|kind| {
-                            matches!(
-                                *kind,
-                                "answer_delta"
-                                    | "answer_snapshot"
-                                    | "tool_call"
-                                    | "plan"
-                                    | "usage"
-                                    | "title"
-                                    | "notice"
-                            )
-                        })
-                        .ok_or_else(bad_script)?;
-                    ProviderEvent::Event(turn, kind.to_owned(), data["data"].clone())
-                }
-                "approval" => {
-                    let name = action
-                        .get("as")
-                        .and_then(Value::as_str)
-                        .ok_or_else(bad_script)?;
-                    let key = approval::Key {
-                        instance: 0,
-                        generation: 1,
-                        turn,
-                        request: name.to_owned(),
-                        item: data["call_id"].as_str().map(str::to_owned),
-                        owner: None,
-                        ticket: None,
-                    };
-                    ProviderEvent::Approval(approval::Request {
-                        evidence: None,
-                        key,
-                        preview: data.clone(),
-                        credit: None,
-                    })
-                }
-                "withdraw" => {
-                    let key = events
-                        .live_request(data.as_str().ok_or_else(bad_script)?)
-                        .ok_or_else(bad_script)?;
-                    ProviderEvent::Withdraw(key)
-                }
-                "await_reply" => {
-                    let name = data.as_str().ok_or_else(bad_script)?;
-                    while events.live_request(name).is_some() {
-                        self.dispatch_next_approval(events, controls).await?;
-                    }
-                    continue;
-                }
-                "updates" | "snapshots" => {
-                    let count = data["count"].as_u64().ok_or_else(bad_script)?;
-                    let bytes = data["text_bytes"].as_u64().unwrap_or(16 * 1024);
-                    if count > 100_000 || bytes > 262_144 {
-                        return Err(bad_script());
-                    }
-                    let text = "x".repeat(bytes as usize);
-                    let (kind, data) = match (kind.as_str(), data["kind"].as_str()) {
-                        ("snapshots", _) => ("answer_snapshot", json!({"text": text})),
-                        ("updates", Some("tool_call")) => (
-                            "tool_call",
-                            json!({
-                                "call_id":"k1","tool":"read","category":"read","status":"updated","output":text
-                            }),
-                        ),
-                        _ => ("answer_delta", json!({"text": text})),
-                    };
-                    for _ in 0..count {
-                        publish(
-                            events,
-                            ProviderEvent::Event(turn, kind.to_owned(), data.clone()),
-                        )
-                        .await?;
-                    }
-                    continue;
-                }
-                "finish" => ProviderEvent::Finished(
-                    turn,
-                    match data.as_str() {
-                        Some("completed") => "completed",
-                        Some("interrupted") => "interrupted",
-                        Some("failed") => "failed",
-                        _ => return Err(bad_script()),
-                    },
-                ),
-                "ack_interrupt" => ProviderEvent::Interrupted(turn),
-                "await_interrupt" | "await_interrupt_request" => {
-                    if self.stop_reading {
-                        return std::future::pending().await;
-                    }
-                    loop {
-                        match controls.recv().await {
-                            Some(Control::Approval(dispatch)) => {
-                                events
-                                    .dispatch(dispatch, |reply| self.record_reply(reply))
-                                    .await?
-                            }
-                            Some(Control::Interrupt(id)) if id == turn => break,
-                            _ => return Err(bad_script()),
-                        }
-                    }
-                    self.interrupted = true;
-                    self.record()?;
-                    if kind == "await_interrupt_request" {
-                        continue;
-                    }
-                    ProviderEvent::Interrupted(turn)
-                }
-                "await_close" | "await_close_request" => {
-                    if !matches!(controls.recv().await, Some(Control::Close)) {
-                        return Err(bad_script());
-                    }
-                    if kind == "await_close" {
-                        self.complete_input_close(events, controls).await?;
-                    }
-                    continue;
-                }
-                "confirm_close" => {
-                    self.complete_input_close(events, controls).await?;
-                    continue;
-                }
-                "dispatch_approval" => {
-                    self.dispatch_next_approval(events, controls).await?;
-                    continue;
-                }
-                "exit" => return Ok(false),
-                "stop_reading" => {
-                    self.stop_reading = true;
-                    continue;
-                }
-                "close_control" => {
-                    controls.close();
-                    continue;
-                }
-                "await_core" => {
-                    observed
-                        .wait_for(|state| state.observed(data, turn))
-                        .await
-                        .map_err(|_| bad_script())?;
-                    continue;
-                }
-                "assert_core_pending" => {
-                    if observed.borrow().observed(data, turn) {
-                        return Err(bad_script());
-                    }
-                    continue;
-                }
-                "sleep_ms" => {
-                    sleep(Duration::from_millis(data.as_u64().ok_or_else(bad_script)?)).await;
-                    continue;
-                }
-                #[cfg(test)]
-                "await_file" => {
-                    super::one_turn::wait_file(&self.path(data.as_str().ok_or_else(bad_script)?)?)
-                        .await?;
-                    continue;
-                }
-                "touch" => {
-                    let path = self.path(data.as_str().ok_or_else(bad_script)?)?;
-                    hooks::touch(&path).map_err(|_| bad_script())?;
-                    continue;
-                }
-                "wait_for_file" => {
-                    self.wait_for_file(data).await?;
-                    continue;
-                }
-                _ => return Err(bad_script()),
-            };
-            publish(events, event).await?;
-        }
-        if self.stop_reading {
-            return std::future::pending().await;
-        }
-        Ok(true)
     }
 
     async fn dispatch_next_approval(
@@ -629,6 +404,33 @@ impl Script {
             sleep(Duration::from_millis(5)).await;
         }
         Ok(())
+    }
+}
+
+/// Keep a fake process tree alive until the returned future stops it.
+fn hold_fake_process(request: &OpenSession) -> impl Future<Output = ()> + use<> {
+    let (signal, stop) = crate::system::process::stop_channel();
+    let argv = request.executable.clone().unwrap_or_default();
+    let cwd = PathBuf::from(&request.cwd);
+    let task = tokio::spawn(async move {
+        let mut argv: Vec<_> = argv.into_iter().map(std::ffi::OsString::from).collect();
+        argv.push("exec".into());
+        let spec = crate::system::process::Spec {
+            argv,
+            cwd,
+            env: crate::providers::child_environment(),
+            label: "session",
+        };
+        crate::system::process::hold_contained_fake(
+            spec,
+            &stop,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .await;
+    });
+    async move {
+        signal.request(crate::system::process::StopReason::Cancel);
+        let _ = task.await;
     }
 }
 
