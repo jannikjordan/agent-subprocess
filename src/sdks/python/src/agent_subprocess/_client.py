@@ -361,7 +361,9 @@ class Client:
 
     def _carry(self, operation) -> CoreTransport:
         """One core for an operation that has no event stream of its own."""
-        return CoreTransport(self._core, operation, lambda frame: None, wishes=self._wishes)
+        # Named only when set, so that a client without an option builds it as before.
+        options = {"wishes": self._wishes} if self._wishes else {}
+        return CoreTransport(self._core, operation, lambda frame: None, **options)
 
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15,
