@@ -105,7 +105,7 @@ class Offered(unittest.IsolatedAsyncioTestCase):
         self.store.mkdir(mode=0o700)
         self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.store)}))
 
-    async def assert_succeeds(self, script: list, **request):
+    async def run_offered(self, script: list, **request):
         launcher = self.folder / "claude"
         account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
                    "subscriptionType": "max", "configDirectory": str(self.store)}
@@ -117,9 +117,21 @@ class Offered(unittest.IsolatedAsyncioTestCase):
         async with client.start(run) as handle:
             events = [event.kind async for event in handle.events()]
             result = await handle.wait()
-        self.assertIn("tool_inventory", events)
+        return events, result
+
+    async def assert_succeeds(self, script: list, **request):
+        events, result = await self.run_offered(script, **request)
         self.assertEqual((result.status, result.error), ("succeeded", None))
+        self.assertIn("tool_inventory", events)
         self.assertIsInstance(result.tool_inventory, ToolInventory)
+
+    async def assert_refused(self, script: list, **request):
+        """A report about a command that the run did not send ends it."""
+        for step in script:
+            if step.get("send", {}).get("type") == "command_lifecycle":
+                step["send"]["command_uuid"] = "00000000-0000-4000-8000-0000000000bb"
+        _, result = await self.run_offered(script, **request)
+        self.assertEqual((result.status, result.error.code), ("failed", "local_only_refused"))
 
     async def test_prompt_only(self):
         await self.assert_succeeds(plain())
@@ -129,6 +141,15 @@ class Offered(unittest.IsolatedAsyncioTestCase):
         await self.assert_succeeds(plain(), permissions="workspace_read")
 
     async def test_app_tools(self):
+        await self.assert_succeeds(app_tools(self.workspace), permissions="app_tools",
+                                   app_tools=self.app_server())
+
+    async def test_app_tools_about_another_command(self):
+        await self.assert_refused(app_tools(self.workspace), permissions="app_tools",
+                                  app_tools=self.app_server())
+
+    def app_server(self) -> AppToolsConfig:
+        """The fake CLI as the application's own tool server."""
         server = self.folder / "server.json"
         tools = [{"name": "ping", "inputSchema": {"type": "object"}}, {"name": "unlisted"}]
         write_scenario(server, {"session": {"allow_unexpected": True, "script": [
@@ -140,6 +161,5 @@ class Offered(unittest.IsolatedAsyncioTestCase):
             {"expect": {"id": 2, "method": "tools/list"}},
             {"send": {"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}}},
         ]}}, "server.observations.jsonl")
-        config = AppToolsConfig(str(fake_cli()), args=(str(server), "--input-format", "stream-json"),
-                                allowed_tools=["ping"])
-        await self.assert_succeeds(app_tools(self.workspace), permissions="app_tools", app_tools=config)
+        return AppToolsConfig(str(fake_cli()), args=(str(server), "--input-format", "stream-json"),
+                              allowed_tools=["ping"])
