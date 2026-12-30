@@ -182,6 +182,10 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
         "cli_missing",
         "installer_verification_failed",
         "installer_unavailable",
+        // The admission ends either action with these, before its first stage.
+        "local_only_required",
+        "local_only_refused",
+        "policy_invalid",
     ];
     // A check takes no claim and runs no updater, so it cannot find one taken,
     // fail to execute or mismatch. An update reads no release host, so only a
@@ -189,14 +193,7 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
     // `package_managed_installation` is the reason of a success, not a refusal.
     // No action ends with `permission_denied` or `provider_error`: the version
     // probe absorbs a CLI that it cannot run.
-    // The local only codes end the admission, before either action starts.
-    let unreached = [
-        "permission_denied",
-        "provider_error",
-        "local_only_required",
-        "local_only_refused",
-        "policy_invalid",
-    ];
+    let unreached = ["permission_denied", "provider_error"];
     let actions: [(&str, &[&str], &[&str]); 2] = [
         ("check", &["update_check_failed"], &["custom_executable"]),
         (
@@ -251,7 +248,8 @@ fn members_before_failure(action: &str, code: &str) -> Vec<&'static [&'static st
     const CHECKED: &[&str] = &["installed", "available_version", "update_available"];
     const SELECTED: &[&str] = &["before", "after", "selected", "remedy"];
     match (action, code) {
-        (_, "installer_busy") | ("update", "cli_missing") => vec![&[]],
+        (_, "installer_busy" | "local_only_required" | "local_only_refused" | "policy_invalid")
+        | ("update", "cli_missing") => vec![&[]],
         // A check that names a reason succeeds, so only the caller's stop can
         // still end it.
         ("check", "cancelled" | "invalid_request") => vec![
