@@ -112,7 +112,7 @@ SUPPORTED = {
         *CASE,
         operation=one_of("run", "list_providers"),
         request=keys(
-            "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id", "output_schema_json",
+            "provider", "deadline_seconds", "include_usage", "session", "resume_session_id", "output_schema_json",
             "reports", "answer_deltas", "native_tools", "on_unavailable",
             max_used_percent=keys("session", "weekly"), images=keys("data"),
             prompt=keys("text", repeat=keys("text", "count")),
