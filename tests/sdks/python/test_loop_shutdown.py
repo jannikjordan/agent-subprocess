@@ -172,7 +172,21 @@ class LoopShutdownTest(unittest.TestCase):
             self.install(session.run_id, [HELLO, {"read_stdin": {}}])
             return session
 
-        session = self.run_to_shutdown(main)
+        prepare = _process._CoreProcess._prepare_and_spawn
+        held = []
+
+        def until_cancelled(process):
+            # The owner thread may otherwise commit the start before the loop cancels it.
+            held.append(process._changed.wait(READY_BOUND))
+            return prepare(process)
+
+        with (
+            patch.object(_process._CoreProcess, "_prepare_and_spawn", until_cancelled),
+            patch.object(_process, "_spawn_core", wraps=_spawn._spawn_core) as spawn,
+        ):
+            session = self.run_to_shutdown(main)
+        self.assertEqual(held, [True], "the loop never stopped the start")
+        spawn.assert_not_called()
         self.assert_published(session, "cancelled")
         self.assertFalse((self.root / OBSERVATIONS).exists(), "a core was started")
 
