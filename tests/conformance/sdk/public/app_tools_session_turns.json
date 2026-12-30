@@ -43,6 +43,7 @@
     {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 26, "kind": "tool_call", "turn_id": "closing", "data": {"call_id": "call-closing", "tool": "ping", "category": "mcp", "status": "started"}}},
     {"read_stdin": {"lines": 1}},
     {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 27, "kind": "command_result", "turn_id": null, "data": {"command_id": "close", "outcome": "accepted", "error": null}}},
+    {"emit": {"type": "commands_done", "session_ref": "session-synthetic", "provider": "claude", "last_sequence": 27, "ordinary_count": 6, "close_id": "close", "status": "closed", "error_code": null}},
     {"emit": {"type": "finished", "session": {"session_ref": "session-synthetic", "provider": "claude", "status": "closed", "error": null, "native_session_id": null, "auth_source": "subscription"}}},
     {"read_stdin": {}}
   ]}},

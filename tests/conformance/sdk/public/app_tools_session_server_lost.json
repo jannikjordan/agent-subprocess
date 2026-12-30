@@ -14,6 +14,7 @@
     {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 2, "kind": "command_result", "turn_id": null, "data": {"command_id": "first", "outcome": "accepted", "error": null}}},
     {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 3, "kind": "turn_started", "turn_id": "first", "data": {"command_id": "first"}}},
     {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 4, "kind": "tool_call", "turn_id": "first", "data": {"call_id": "call-first", "tool": "ping", "category": "mcp", "status": "started"}}},
+    {"emit": {"type": "commands_done", "session_ref": "session-synthetic", "provider": "claude", "last_sequence": 4, "ordinary_count": 1, "close_id": null, "status": "failed", "error_code": "provider_error"}},
     {"emit": {"type": "finished", "session": {"session_ref": "session-synthetic", "provider": "claude", "status": "failed", "error": {"code": "provider_error", "reason": "app_server_lost", "message": "The app server exited."}, "native_session_id": null}}},
     {"read_stdin": {}}
   ]}},
