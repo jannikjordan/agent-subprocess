@@ -196,7 +196,7 @@ internal static class Frames
             ["cancellation"] = new(new("optional", new Check("one_of", "accepted", "missing_attempt", "missing_acknowledgment")), Unique: true),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
-                ["code"] = new(new("one_of", "auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"), Unique: true),
+                ["code"] = new(new("one_of", "auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "local_only_refused", "local_only_required", "permission_denied", "policy_invalid", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"), Unique: true),
                 ["message"] = new(new("text", 1m, 256m, null), Unique: true),
             }, Closed: true), Unique: true),
         }, Closed: true, Rules:

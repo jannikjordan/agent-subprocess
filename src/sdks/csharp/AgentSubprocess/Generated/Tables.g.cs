@@ -105,14 +105,17 @@ internal static class AuthErrorCodes
     public const string CliTooOld = "cli_too_old";
     public const string CoreError = "core_error";
     public const string InvalidRequest = "invalid_request";
+    public const string LocalOnlyRefused = "local_only_refused";
+    public const string LocalOnlyRequired = "local_only_required";
     public const string PermissionDenied = "permission_denied";
+    public const string PolicyInvalid = "policy_invalid";
     public const string ProtocolError = "protocol_error";
     public const string ProviderError = "provider_error";
     public const string SubscriptionRequired = "subscription_required";
     public const string Timeout = "timeout";
     public const string UnqualifiedPlatform = "unqualified_platform";
     public const string UnsupportedSetting = "unsupported_setting";
-    public static readonly IReadOnlyList<string> All = [AuthBusy, AuthCheckFailed, AuthCleanupUnsafe, AuthCodeRejected, AuthDeviceDisabled, AuthFlowFailed, AuthPortConflict, AuthSuperseded, AuthTerminalRequired, Cancelled, CliMissing, CliTooOld, CoreError, InvalidRequest, PermissionDenied, ProtocolError, ProviderError, SubscriptionRequired, Timeout, UnqualifiedPlatform, UnsupportedSetting];
+    public static readonly IReadOnlyList<string> All = [AuthBusy, AuthCheckFailed, AuthCleanupUnsafe, AuthCodeRejected, AuthDeviceDisabled, AuthFlowFailed, AuthPortConflict, AuthSuperseded, AuthTerminalRequired, Cancelled, CliMissing, CliTooOld, CoreError, InvalidRequest, LocalOnlyRefused, LocalOnlyRequired, PermissionDenied, PolicyInvalid, ProtocolError, ProviderError, SubscriptionRequired, Timeout, UnqualifiedPlatform, UnsupportedSetting];
 }
 
 internal static class AuthFeatures

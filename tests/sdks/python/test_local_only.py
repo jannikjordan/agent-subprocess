@@ -12,14 +12,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import real_core
+from _repository import CURRENT
 from agent_subprocess import (
     Client,
+    Prompt,
     RunRequest,
     RunSettingError,
     SessionRequest,
     WorkspaceTrustError,
 )
-from agent_subprocess._protocol_tables import REQUIRED_FEATURES
 
 PROVIDERS = ("claude", "codex")
 CODE = "local_only_refused"
@@ -54,14 +55,16 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             for options in ({}, {"permissions": "workspace_read"},
                             {"permissions": "user_cli", "workspace_trusted": True}):
                 with self.subTest(provider=provider, **options):
-                    result = await self.client().run(RunRequest(provider, self.folder, "Hi", **options))
+                    result = await self.client().run(RunRequest(provider, self.folder, Prompt.text("Hi"), **options))
                     self.assertEqual((result.status, result.error.code), ("failed", CODE))
         self.assert_nothing_started()
 
     async def test_a_chat(self):
         for provider in PROVIDERS:
-            session = await self.client().open_session(SessionRequest(provider, self.folder, workspace_trusted=True))
-            result = await session.wait()
+            session = await self.client().open_session(
+                SessionRequest(provider, self.folder, workspace_trusted=True))
+            events = [event async for event in session.events()]
+            result = events[-1].result
             self.assertEqual((result.status, result.error.code), ("failed", CODE))
         self.assert_nothing_started()
 
@@ -115,7 +118,7 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RunSettingError) as raised:
             await client.local_only_status()
         self.assertEqual(raised.exception.code, "local_only_required")
-        result = await client.run(RunRequest("claude", self.folder, "Hi"))
+        result = await client.run(RunRequest("claude", self.folder, Prompt.text("Hi")))
         self.assertEqual(result.error.code, "local_only_required")
         self.assert_nothing_started()
 
@@ -128,7 +131,7 @@ class OlderCore(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             core = Path(folder, "core")
             seen = Path(folder, "seen")
-            hello = {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": list(REQUIRED_FEATURES)}
+            hello = {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": [name for name in CURRENT if name != "local_only"]}
             core.write_text(f"#!{sys.executable}\nimport json, sys\n"
                             f"print(json.dumps({hello!r}), flush=True)\n"
                             f"open({str(seen)!r}, 'w').write(sys.stdin.read())\n")
