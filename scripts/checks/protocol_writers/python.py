@@ -39,6 +39,7 @@ def sdk_lines(load) -> list[str]:
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     lines += run_request_lines(load)
     lines += opt_in_lines(load)
+    lines += chat_request_lines(load)
     lines += status_query_lines(load)
     return lines
 
@@ -48,9 +49,7 @@ def run_request_lines(load) -> list[str]:
     run = load("run")
     session = run["properties"]["session"]
     default = session["default"]
-    if default not in session["enum"]:
-        raise ValueError("The default run session must be a session value")
-    fields = {value: {} if value == default else {"session": value} for value in session["enum"]}
+    fields = session_fields("run", session)
     variants = run["$defs"]["app_tools_request"]["oneOf"]
     nested = []
     for variant in variants:
@@ -65,6 +64,27 @@ def run_request_lines(load) -> list[str]:
             f"RUN_SESSION_FIELDS = {fields!r}",
             f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}",
             f"RUN_NESTED_OPT_INS = {tuple(nested)!r}"]
+
+
+def session_fields(name: str, session: dict) -> dict:
+    """What a frame carries for each session value: nothing for the default."""
+    default = session["default"]
+    if default not in session["enum"]:
+        raise ValueError(f"The default {name} session must be a session value")
+    return {value: {} if value == default else {"session": value} for value in session["enum"]}
+
+
+def chat_request_lines(load) -> list[str]:
+    """What the frame of a chat and the check of its settings leave out."""
+    schema = load("open-session")
+    omitted = tuple(name for rule in schema["then"]["not"]["anyOf"] for name in rule["required"])
+    selection = load("check")["$defs"]["chat_selection"]
+    left_out = selection["x-left-out-while-unset"]
+    if not set(omitted) <= schema["properties"].keys() or not set(left_out) <= selection["properties"].keys():
+        raise ValueError("A chat request can only leave out its own members")
+    return [f"APP_SESSION_OMITTED = {omitted!r}",
+            f"CHAT_SESSION_FIELDS = {session_fields('chat', schema['properties']['session'])!r}",
+            f"CHECK_CHAT_LEFT_OUT = {tuple(left_out)!r}"]
 
 
 def opt_in_lines(load) -> list[str]:
