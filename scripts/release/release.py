@@ -562,17 +562,17 @@ def json_lines(output: str) -> list[dict]:
     return [json.loads(line) for line in output.split("\n") if line]
 
 
+def list_objects(repository: str, path: str, query: str) -> list[dict]:
+    """List every page of a repository listing as the objects `query` selects."""
+    url = f"repos/{repository}/{path}?per_page=100"
+    return json_lines(github("api", url, "--paginate", "--jq", query))
+
+
 def find_releases(repository: str, tag: str) -> list[dict]:
     """List the published and draft releases that name the tag."""
-    output = github(
-        "api",
-        f"repos/{repository}/releases?per_page=100",
-        "--paginate",
-        "--jq",
-        f'.[] | select(.tag_name == "{tag}")'
-        " | {id, draft, name, body, author: .author.login}",
-    )
-    return json_lines(output)
+    query = f'.[] | select(.tag_name == "{tag}")'
+    query += " | {id, draft, name, body, author: .author.login}"
+    return list_objects(repository, "releases", query)
 
 
 def write_object(repository: str, method: str, path: str, fields: dict) -> dict:
@@ -589,13 +589,13 @@ def write_object(repository: str, method: str, path: str, fields: dict) -> dict:
     return json.loads(reply)
 
 
-def create_tag(repository: str, tag: str, commit: str) -> None:
-    """Create the tag; a read right after may not list it, so check the write's answer."""
+def create_tag(repository: str, tag: str, commit: str) -> str | None:
+    """Create the tag; return its commit from the answer, as a read right after may lag."""
     ref = f"refs/tags/{tag}"
     made = write_object(repository, "POST", "git/refs", {"ref": ref, "sha": commit})
-    named = (made["ref"], made["object"]["type"], made["object"]["sha"])
-    if named != (ref, "commit", commit):
-        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
+    if (made["ref"], made["object"]["type"]) != (ref, "commit"):
+        return None
+    return made["object"]["sha"]
 
 
 def draft_body(notes: str, commit: str) -> str:
@@ -619,14 +619,8 @@ def check_draft(release: dict, tag: str, expected_body: str) -> None:
 
 def remote_assets(repository: str, release_id: int) -> list[dict]:
     """List the assets of one release with their upload state and digest."""
-    output = github(
-        "api",
-        f"repos/{repository}/releases/{release_id}/assets?per_page=100",
-        "--paginate",
-        "--jq",
-        ".[] | {id, name, state, digest}",
-    )
-    return json_lines(output)
+    path = f"releases/{release_id}/assets"
+    return list_objects(repository, path, ".[] | {id, name, state, digest}")
 
 
 def compare_assets(
@@ -723,12 +717,16 @@ def publish(
         if release["draft"]:
             check_draft(release, tag, draft_body(notes, commit))
 
-    if target is None:
-        create_tag(repository, tag, commit)
+    # An older tag is read again: it may have moved while the releases were listed.
+    lookup = tag_target(repository, tag) if target else create_tag(repository, tag, commit)
+    if lookup != commit:
+        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
 
+    # A tag GitHub does not see yet must never fall back to the default branch.
+    pinned = {"tag_name": tag, "target_commitish": commit}
     if release is None:
         fields = {
-            "tag_name": tag,
+            **pinned,
             "name": tag,
             "body": draft_body(notes, commit),
             "draft": True,
@@ -742,7 +740,7 @@ def publish(
         repository,
         "PATCH",
         f"releases/{release['id']}",
-        {"tag_name": tag, "body": notes, "draft": False},
+        {**pinned, "body": notes, "draft": False},
     )
     print(published["html_url"])
 
