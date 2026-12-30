@@ -40,7 +40,14 @@ impl LocalOnly {
     /// process takes the result as a parameter.
     pub(crate) fn decide(asked: Asked) -> Result<Self, Failure> {
         #[cfg(unix)]
-        let host = read::host().map_err(|_| rules::policy_invalid());
+        let wished = asked.local_only || asked.require;
+        let host = read::host(wished).map_err(|error| {
+            if read::filesystem_rejected(&error) {
+                rules::policy_filesystem()
+            } else {
+                rules::policy_invalid()
+            }
+        });
         #[cfg(not(unix))]
         let host = Ok(None);
         Self::combine(asked, host, cfg!(windows))

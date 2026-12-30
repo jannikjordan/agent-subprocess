@@ -53,7 +53,7 @@ impl Root {
 
     fn read_as(&self, owner: u32) -> Result<Option<bool>, io::ErrorKind> {
         let root = open_search_root(&self.base).unwrap();
-        read_at(root, PATH, owner).map_err(|error| error.kind())
+        read_at(root, PATH, Walk::new(owner, false)).map_err(|error| error.kind())
     }
 
     fn read(&self) -> Result<Option<bool>, io::ErrorKind> {
@@ -201,7 +201,7 @@ fn read_changed(root: &Root, change: impl FnOnce()) -> Result<Option<bool>, io::
     let held = open_search_root(&root.base).unwrap();
     // SAFETY: getuid takes no arguments.
     let owner = unsafe { libc::getuid() };
-    read_looked(held, PATH, owner, change).map_err(|error| error.kind())
+    read_looked(held, PATH, Walk::new(owner, false), change).map_err(|error| error.kind())
 }
 
 #[test]
@@ -231,12 +231,51 @@ fn a_replaced_folder_does_not_replace_the_verified_one() {
     assert_eq!(read, Ok(Some(true)));
 }
 
+/// Read below a filesystem that is not accepted, with or without a wish.
+fn read_rejected(root: &Root, wished: bool) -> Result<Option<bool>, bool> {
+    let held = open_search_root(&root.base).unwrap();
+    // SAFETY: getuid takes no arguments.
+    let mut walk = Walk::new(unsafe { libc::getuid() }, wished);
+    walk.filesystem = |_| Ok(false);
+    read_at(held, PATH, walk).map_err(|error| filesystem_rejected(&error))
+}
+
+#[test]
+fn a_rejected_filesystem_without_a_file_is_off_until_the_mode_is_asked_for() {
+    for folders in ["", "etc", "etc/agent-subprocess"] {
+        let root = Root::new();
+        if !folders.is_empty() {
+            root.folder(folders);
+        }
+        assert_eq!(read_rejected(&root, false), Ok(None), "{folders}");
+        assert_eq!(read_rejected(&root, true), Err(true), "{folders}");
+    }
+}
+
+#[test]
+fn a_rejected_filesystem_with_a_file_refuses_and_is_named() {
+    for wished in [false, true] {
+        let root = Root::new();
+        root.write("local_only = false\n");
+        assert_eq!(read_rejected(&root, wished), Err(true), "{wished}");
+    }
+    // Another fault on such a filesystem keeps its own reason.
+    let root = Root::new();
+    root.folder("etc");
+    root.chmod("etc", 0o777);
+    assert_eq!(read_rejected(&root, false), Err(false));
+}
+
 /// A pseudo filesystem passes the owner and mode checks and still is not one
 /// that private files accept.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn an_unknown_filesystem_is_refused() {
+fn an_unknown_filesystem_is_recognised() {
     let pseudo = if cfg!(target_os = "linux") { "/proc" } else { "/dev" };
-    let root = open_search_root(std::path::Path::new(pseudo)).unwrap();
-    assert!(read_at(root, PATH, 0).is_err(), "{pseudo}");
+    let read = |wished| {
+        let root = open_search_root(std::path::Path::new(pseudo)).unwrap();
+        read_at(root, PATH, Walk::new(0, wished))
+    };
+    assert_eq!(read(false).unwrap(), None, "{pseudo}");
+    assert!(filesystem_rejected(&read(true).unwrap_err()), "{pseudo}");
 }

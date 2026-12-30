@@ -41,11 +41,16 @@ pub(crate) fn look_entry(parent: &File, name: &OsStr) -> io::Result<libc::stat> 
     os::look_child(parent, name)
 }
 
-/// Refuse a filesystem that private files would not trust either. An overlay
+/// Whether private files would trust the filesystem of `file` too. An overlay
 /// is accepted, as for the folders above a private file.
 #[cfg(unix)]
-pub(crate) fn verify_policy_mount(file: &File) -> io::Result<()> {
-    os::verify_mount(file, Access::Ancestor)
+pub(crate) fn policy_mount_accepted(file: &File) -> io::Result<bool> {
+    match os::verify_mount(file, Access::Ancestor) {
+        Ok(()) => Ok(true),
+        // A refusal of the rule carries no code of the system.
+        Err(error) if error.raw_os_error().is_none() => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// What a private file holds. The messages name neither its content nor its path.

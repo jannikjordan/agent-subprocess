@@ -32,7 +32,7 @@ The policy file and the client add up, and the stricter wins. The file holds exa
 
 The core reads the file at every start. It walks from `/` without following links. Every folder and the file must be owned by root and closed to writes of others, ACLs included.
 
-They must also be on a local filesystem the library trusts: ext4, btrfs, xfs or tmpfs on Linux, APFS or HFS on macOS. An overlay is accepted too. Another filesystem refuses every start, with or without a file.
+With the mode on, the policy location must be on ext4, btrfs, xfs, tmpfs or an overlay on Linux, or on APFS or HFS on macOS. Elsewhere a policy file or a client option gives `policy_invalid`, and a host with neither is not affected.
 
 A file that is there and unreadable, damaged, linked twice, not a plain file, owned by someone else or writable for others refuses every start with `policy_invalid`. Only a file that is verifiably missing in a root-owned folder means that there is no policy.
 
