@@ -11,7 +11,6 @@ use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
-use crate::system::claims::Store;
 use crate::system::platform;
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
 use crate::system::process::{command, restricted_environment};

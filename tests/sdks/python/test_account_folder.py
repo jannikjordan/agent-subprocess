@@ -143,7 +143,7 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         def reporting(scenario):
             """The dialogue's handshake names the folder the CLI was given."""
             named = json.dumps(str(self.root / "home" / ".codex"))
-            usage = json.dumps(str(self.workspace.parent.parent / "home" / ".codex"))
+            usage = json.dumps(str(self.workspace.parent / "home" / ".codex"))
             text = json.dumps(scenario).replace(named, '{"$var": "codex_home"}')
             return json.loads(text.replace(usage, '{"$var": "codex_home"}'))
 
@@ -317,7 +317,7 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                                self.run_request("codex", "user_cli", workspace_trusted=True)))):
             with self.subTest(call=name), self.environment(home, codex=folder):
                 result, rows = await self.recorded("codex", call)
-            error = getattr(result, "error", None) or result
+            error = getattr(result, "failure", None) or getattr(result, "error", None) or result
             self.assertIn("CODEX_HOME must be valid Unicode.", str(getattr(error, "message", error)), name)
             self.assertEqual(rows, [], name)
 
@@ -341,7 +341,7 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual((entry.error.message, entry.auth_status), (expected[1], "unknown"))
 
     async def test_a_cli_that_uses_another_folder_gets_no_prompt(self):
-        home, other = self.account("one"), self.account("two")
+        other, home = self.account("two"), self.account("one")
         different = ("core_error", "The provider reported a different session store.")
         signed_out = {"account": None, "requiresOpenaiAuth": True}
         api_key = {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
