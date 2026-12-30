@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from .._protocol_tables import EXACT_MAX_CONTAINERS, EXACT_MAX_NUMBER_BYTES, EXACT_MAX_VALUES
 from .errors import _bad_request
 from .json_syntax import (
     _DECODER,
