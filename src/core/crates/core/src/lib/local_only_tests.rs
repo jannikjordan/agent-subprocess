@@ -29,7 +29,7 @@ const REQUESTS: [&str; 7] = [
 /// A listing with every launch an SDK can ask for.
 const LISTINGS: [&str; 2] = [
     r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"run","include_usage":true,"include_models":true}"#,
-    r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"auth","operation_facts_v1":true}"#,
+    r#"{"type":"list_providers","deadline_seconds":30.0,"operation":"auth","include_usage":false,"operation_facts_v1":true}"#,
 ];
 
 /// A root of this user that holds a policy file which turns the mode on.
