@@ -176,7 +176,10 @@ internal static class TrustCodes
     public const string Timeout = "timeout";
     public const string Cancelled = "cancelled";
     public const string CoreError = "core_error";
-    public static readonly IReadOnlyList<string> All = [InvalidRequest, UnsupportedSetting, CliMissing, ProviderError, ProtocolError, Timeout, Cancelled, CoreError];
+    public const string LocalOnlyRequired = "local_only_required";
+    public const string LocalOnlyRefused = "local_only_refused";
+    public const string PolicyInvalid = "policy_invalid";
+    public static readonly IReadOnlyList<string> All = [InvalidRequest, UnsupportedSetting, CliMissing, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, LocalOnlyRequired, LocalOnlyRefused, PolicyInvalid];
 }
 
 internal static class TrustReasons
@@ -270,7 +273,10 @@ internal static class ErrorCodes
     public const string SessionNotFound = "session_not_found";
     public const string SessionBusy = "session_busy";
     public const string AgentLimit = "agent_limit";
-    public static readonly IReadOnlyList<string> All = [CliMissing, InvalidRequest, UnsupportedSetting, PermissionDenied, AuthRequired, SubscriptionRequired, AuthCheckFailed, QuotaExceeded, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, SessionNotFound, SessionBusy, AgentLimit];
+    public const string LocalOnlyRequired = "local_only_required";
+    public const string LocalOnlyRefused = "local_only_refused";
+    public const string PolicyInvalid = "policy_invalid";
+    public static readonly IReadOnlyList<string> All = [CliMissing, InvalidRequest, UnsupportedSetting, PermissionDenied, AuthRequired, SubscriptionRequired, AuthCheckFailed, QuotaExceeded, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, SessionNotFound, SessionBusy, AgentLimit, LocalOnlyRequired, LocalOnlyRefused, PolicyInvalid];
 }
 
 internal static class RunOnlyErrorCodes

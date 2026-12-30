@@ -98,7 +98,10 @@
         "core_error",
         "session_not_found",
         "session_busy",
-        "agent_limit"
+        "agent_limit",
+        "local_only_required",
+        "local_only_refused",
+        "policy_invalid"
       ]
     },
     "native_tools": {

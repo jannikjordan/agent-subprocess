@@ -68,7 +68,7 @@
       "x-unique": true,
       "required": ["code", "reason", "message"],
       "properties": {
-        "code": {"enum": ["invalid_request", "unsupported_setting", "cli_missing", "provider_error", "protocol_error", "timeout", "cancelled", "core_error"]},
+        "code": {"enum": ["invalid_request", "unsupported_setting", "cli_missing", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "local_only_required", "local_only_refused", "policy_invalid"]},
         "reason": {"enum": [
           "workspace_trust_invalid", "workspace_trust_path", "workspace_trust_unqualified",
           "workspace_trust_managed", "workspace_trust_drift", "workspace_trust_verification_failed",

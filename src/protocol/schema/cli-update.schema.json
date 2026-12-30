@@ -224,6 +224,15 @@
         },
         {
           "properties": {
+            "action": {"enum": ["check", "update"]},
+            "outcome": {"const": "error"},
+            "error": {"properties": {"code": {"enum": ["local_only_required", "local_only_refused", "policy_invalid"]}}, "not": {"required": ["reason"]}}
+          },
+          "required": ["action", "error"],
+          "maxProperties": 5
+        },
+        {
+          "properties": {
             "outcome": {"const": "error"},
             "error": {"properties": {"code": {"const": "invalid_request"}}, "not": {"required": ["reason"]}}
           },

@@ -1,0 +1,28 @@
+//! What "local only" allows, and how a refusal reads. Messages name the
+//! function and the rule, never anything of the request.
+
+use crate::base::failure::Failure;
+
+/// A function that "local only" does not offer, and the rule that says so.
+pub(crate) fn refused(function: &str, rule: &str) -> Failure {
+    Failure::new(
+        "local_only_refused",
+        format!("{function} is not available with local calls only: {rule}."),
+    )
+}
+
+/// The application requires the host's policy and the host has not set it.
+pub(crate) fn required() -> Failure {
+    Failure::new(
+        "local_only_required",
+        "Local calls only is required, and the host's policy file does not turn it on.",
+    )
+}
+
+/// The policy file is there, or may be, and cannot be trusted or read.
+pub(crate) fn policy_invalid() -> Failure {
+    Failure::new(
+        "policy_invalid",
+        "The local only policy of this host cannot be read or trusted, so every start is refused.",
+    )
+}

@@ -81,7 +81,8 @@
               "enum": [
                 "invalid_request", "cancelled", "timeout", "core_error", "installer_unavailable",
                 "installer_busy", "installer_download_failed", "installer_execution_failed",
-                "installer_verification_failed", "installer_no_change", "installer_selection_mismatch"
+                "installer_verification_failed", "installer_no_change", "installer_selection_mismatch",
+                "local_only_required", "local_only_refused", "policy_invalid"
               ]
             },
             "message": {"type": "string", "minLength": 1, "maxLength": 256},
