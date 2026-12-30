@@ -22,7 +22,7 @@ from _scenarios import install_sidecar, launches, observations, read_observation
 
 from _windows_console import run_consoleless_worker
 
-from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
+from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client, Prompt, RunRequest
 from agent_subprocess._auth import AuthOperation
 from agent_subprocess._codec.errors import WireError
 
@@ -1004,13 +1004,38 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.sign_in_ends_at, result.account_email), (state, None, None))
                 self.assertNotIn(ADDRESS, repr(result))
 
-    async def test_claude_status_with_a_repeated_member_shows_no_address_anywhere(self):
-        text = json.dumps(self.plan_account(email=ADDRESS)["result"])[:-1] + f', "email": "{ADDRESS}"}}'
-        client = Client(executables={"claude": self.install_claude({"raw": text, "report_config_dir": False})})
-        with self.assertNoLogs("agent_subprocess", level="DEBUG"):
-            result = await client.auth_status("claude", include_identity=True)
-        self.assertEqual((result.outcome, result.status, result.account_email), ("failed", "unknown", None))
-        self.assertNotIn(ADDRESS, repr((result, result.error)))
+    def raw_status(self, extra):
+        """A signed-in plan status as text, so a member can be repeated or unreadable."""
+        status = {**self.plan_account()["result"], "configDirectory": str(self.root / "claude-config")}
+        return {"result": status, "raw": json.dumps(status)[:-1] + ", " + extra + "}"}
+
+    async def test_claude_status_drops_a_repeated_or_unreadable_value_only(self):
+        email, end = f'"email": "{ADDRESS}"', '"loginExpiresAt": "2027-01-18T17:00:54Z"'
+        moment = datetime(2027, 1, 18, 17, 0, 54, tzinfo=timezone.utc)
+        for extra, expected in (
+            (f"{email}, {email}, {end}", (moment, None)),
+            (f"{email}, {end}, {end}", (None, ADDRESS)),
+            (f'"email": 1e400, {end}', (moment, None)),
+            (f'{email}, "loginExpiresAt": 1e400', (None, ADDRESS)),
+            (f'{email}, "loginExpiresAt": {{"a": 1, "a": 2}}', (None, ADDRESS)),
+        ):
+            with self.subTest(extra=extra):
+                cli = self.install_claude(self.raw_status(extra))
+                with self.assertNoLogs("agent_subprocess", level="DEBUG"):
+                    result = await Client(executables={"claude": cli}).auth_status("claude", include_identity=True)
+                self.assertEqual((result.outcome, result.status, result.sign_in_ends_at, result.account_email),
+                                 ("succeeded", "signed_in_eligible", *expected))
+
+    async def test_claude_run_admission_ignores_unreadable_new_members(self):
+        session = "01234567-89ab-cdef-0123-456789abcdef"
+        cli = self.install_claude(self.raw_status('"email": 1e400, "loginExpiresAt": 1e400'), run={"steps": [
+            {"read_stdin": {}},
+            {"emit": {"type": "system", "subtype": "init", "session_id": session, "tools": [], "mcp_servers": []}},
+            {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": "OK",
+                      "session_id": session}},
+        ]})
+        result = await Client(executables={"claude": cli}).run(RunRequest("claude", self.root, Prompt.text("Synthetic.")))
+        self.assertEqual((result.status, result.error), ("succeeded", None))
 
     async def test_sign_in_and_sign_out_tell_neither(self):
         told = {"email": ADDRESS, "loginExpiresAt": "2027-01-18T17:00:54Z"}
@@ -1045,6 +1070,25 @@ class HostAuthTest(IsolatedAsyncioTestCase):
     async def test_include_identity_is_a_bool(self):
         with self.assertRaises(TypeError):
             await Client().auth_status("claude", include_identity=1)
+
+    async def test_a_status_without_the_member_gets_the_result_of_before(self):
+        # An SDK that does not know the new members sends no `include_identity`.
+        cli = self.install_claude(self.plan_account(email=ADDRESS, loginExpiresAt="2027-01-18T17:00:54Z"))
+        core = await asyncio.create_subprocess_exec(
+            real_core(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        await core.stdout.readline()
+        core.stdin.write(json.dumps({
+            "type": "auth", "auth_id": "older", "provider": "claude", "action": "status",
+            "deadline_seconds": 10, "executable": [str(cli)],
+        }).encode() + b"\n")
+        while (frame := json.loads(await asyncio.wait_for(core.stdout.readline(), 20)))["type"] != "finished":
+            pass
+        core.stdin.close()
+        await asyncio.wait_for(core.wait(), 20)
+        self.assertEqual(frame["auth"], {
+            "auth_id": "older", "provider": "claude", "action": "status", "outcome": "succeeded",
+            "status": "signed_in_eligible", "plan": "max", "cancellation": None, "error": None,
+        })
 
     async def test_the_core_takes_include_identity_on_a_status_only(self):
         for action, value in (("sign_out", True), ("status", "yes")):
@@ -2139,6 +2183,32 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
             records = read_observations(root / "core.observations.jsonl")
             self.assertTrue(any(row["event"] == "write" for row in records))
             self.assertFalse(any(row["event"] == "read" for row in records))
+
+    def test_the_new_members_are_taken_only_from_a_frame_that_may_carry_them(self):
+        told = {"account_email": ADDRESS}
+        end = {"sign_in_ends_at": "2027-01-18T17:00:54+00:00"}
+        eligible = {"outcome": "succeeded", "status": "signed_in_eligible", "plan": "max", "error": None}
+        failed = {"outcome": "failed", "status": "signed_in_eligible", "plan": "max",
+                  "error": {"code": "auth_busy", "message": "A sentence."}}
+        ineligible = {**eligible, "status": "signed_in_ineligible"}
+        for action, include, result, extra in (
+            ("status", False, eligible, told),
+            ("sign_out", False, {**eligible, "status": "signed_out", "plan": None}, told),
+            ("sign_out", False, {**eligible, "status": "signed_out", "plan": None}, end),
+            ("status", True, failed, told),
+            ("status", True, failed, end),
+            ("status", True, ineligible, told),
+            ("status", True, ineligible, end),
+        ):
+            with self.subTest(action=action, result=result["outcome"], extra=list(extra), include=include):
+                operation = AuthOperation("id", "claude", action, None, 10, None, include)
+                decoder = operation.inbound()
+                decoder.accept(_HELLO)
+                decoder.accept(json.dumps({"type": "auth_event", **operation.identity(), "kind": "started",
+                                           "data": {}, "sequence": 1}).encode())
+                with self.assertRaises(WireError):
+                    decoder.accept(json.dumps({"type": "finished", "auth": {
+                        **operation.identity(), **result, "cancellation": None, **extra}}).encode())
 
     async def test_an_old_core_refuses_an_asked_address_before_the_request(self):
         with workspace_directory() as directory:
