@@ -446,6 +446,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((title["title"], close["type"]), (_PRIVATE, "close"))
 
     async def test_question_and_plan_exit_replies_write_the_exact_core_request_ids(self):
+        self.withhold_credit()
         script = Script()
         script.steps.extend([_READ, _READ])
         script.result("send")
