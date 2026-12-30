@@ -124,13 +124,19 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         write_scenario(self.root / "server.json", server, "server.observations.jsonl")
         return AppToolsConfig(config.command, args=config.args, allowed_tools=("ping",))
 
+    async def inventory(self):
+        """Both providers at once, so both CLIs answer as for a run."""
+        for provider in VARIABLES:
+            self.script(provider, provider_scenario(provider, CASES["clis"]["current"]))
+        return await self.client.list_providers(operation="run")
+
     def calls(self, home):
         """Every way one account calls a CLI: (provider, name, scenario, call)."""
         recorder = SimpleNamespace(workspace=self.workspace, root=home.parent, fake=fake_cli())
         for provider in VARIABLES:
             plain = provider_scenario(provider, CASES["clis"]["current"])
             yield provider, "auth_status", None, lambda provider=provider: self.client.auth_status(provider)
-            yield provider, "inventory", plain, lambda: self.client.list_providers(operation="run")
+            yield provider, "inventory", plain, self.inventory
             for permissions in ("prompt_only", "workspace_read"):
                 request = self.run_request(provider, permissions)
                 yield provider, permissions, plain, lambda request=request: self.run_to_end(request)
