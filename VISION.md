@@ -140,6 +140,7 @@ MCP servers and plugins.
 | 0.19.0 | One naming for both model lists, Codex short names in chats and restricted runs, sub-agent work in chats, SDK checks moved to the core |
 | 0.20.0 | Claude sign-in with a link and a pasted code, new Claude models and short bracketed suffixes of letters and digits without a library update |
 | 0.21.0 | Context use and compactions of chats as events, compaction on request, own context window size |
+| 0.22.0 | Every call uses the account folder the app sets with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` |
 
 ### Verification goals and limits
 
