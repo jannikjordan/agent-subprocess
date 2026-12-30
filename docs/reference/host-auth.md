@@ -62,7 +62,8 @@ status.account_email    # str or None
 | `sign_in_ends_at` | `loginExpiresAt` of `claude auth status --json` | Always `None` | The CLI reports a time with a time zone |
 | `account_email` | `email` of the same status | `account.email` of the same `account/read` | Only with `include_identity=True`; at most 254 characters, no control characters |
 
-- A value that is missing or unusable is `None` and leaves the status as it is.
+- A Claude value that is missing, unreadable or reported twice is `None` and leaves the status as
+  it is. A Codex reply with a repeated member is refused as a whole, as before.
 - API keys, clouds, tokens from the environment and accounts without a supported plan give `None` for both.
 - `sign_in_ends_at` is what the CLI said at that call. It can lie in the past and can change with the next sign-in.
 - The address is personal data. It is in no `repr`, log, error or other result, but it is
