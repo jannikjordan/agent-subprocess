@@ -3,7 +3,8 @@ permission, mode, sign-in method or CLI feature. The decision belongs in src/cor
 
 sdk_rules.json, beside this script, lists the lines that do so today as a count
 per file. The counts may only shrink, down to an empty list. Generated files and
-test code are not read. A line counts when its condition or comparison names one of
+test code are not read. Asking a generated table whether it holds a value of the SDK's own is
+no decision. A line counts when its condition or comparison names one of
 the protocol's own values or asks for a feature. C# and TypeScript are read line
 by line, not parsed. The check guides reviewers and people who cooperate.
 """
@@ -108,6 +109,25 @@ def validation(node: ast.AST, names: dict[str, str]) -> bool:
     return constants().get(name, set()) in [*groups(), *operations]
 
 
+def table_read(node: ast.AST, names: dict[str, str]) -> bool:
+    """Whether `node` is a generated table, or what one holds for a value the SDK has."""
+    if isinstance(node, ast.Subscript):
+        return table_read(node.value, names)
+    if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "get":
+        return table_read(node.func.value, names)
+    return bool(constant_name(node, names))
+
+
+def lookup(node: ast.AST, names: dict[str, str]) -> bool:
+    """A membership test that only generated tables, and None, answer. The table holds the
+    decision; a value written beside it in the SDK still counts."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        return False
+    target = node.comparators[0]
+    parts = target.elts if isinstance(target, ast.Tuple) else [target]
+    return all(table_read(part, names) or isinstance(part, ast.Constant) and part.value is None for part in parts)
+
+
 def reads_frame(node: ast.AST) -> bool:
     """Whether `node` is a frame the core sent, or a member read from one."""
     if isinstance(node, ast.Subscript):
@@ -177,7 +197,8 @@ def python_lines(text: str, words: frozenset) -> set[int]:
             if id(node) in skipped:
                 continue
             if _decides(node, words) or (constant_decision(node, words, local) and not any(
-                validation(parent, local) and node in ast.walk(parent) for parent in ast.walk(condition))):
+                (validation(parent, local) or lookup(parent, local)) and node in ast.walk(parent)
+                for parent in ast.walk(condition))):
                 lines.add(node.lineno)
     return lines
 
