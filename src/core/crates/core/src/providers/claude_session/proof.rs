@@ -71,6 +71,18 @@ impl Proof {
         if met { Ok(()) } else { Err(self.refuse(rule)) }
     }
 
+    /// Claude reports the life of every queued command. A proven run queues one,
+    /// the core's own prompt `own`: a report about another one, or about none,
+    /// means that something else queued work. Returns whether `record` is one.
+    pub(crate) fn lifecycle(&self, record: &Value, own: &str) -> Result<bool, Failure> {
+        let reported = record["type"] == "command_lifecycle";
+        self.require(
+            !reported || record["command_uuid"] == own,
+            "Claude reported a command that the run did not send",
+        )?;
+        Ok(reported)
+    }
+
     /// Check the reply to `initialize`.
     pub(crate) fn initialized(&self, reply: &Value) -> Result<(), Failure> {
         self.require(

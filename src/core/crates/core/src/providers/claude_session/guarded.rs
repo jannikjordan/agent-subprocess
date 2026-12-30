@@ -218,6 +218,7 @@ pub(crate) struct GuardedTurn {
     hold: Option<Hold>,
     proof: Option<Proof>,
     prompt: Vec<u8>,
+    prompt_id: String,
     stage: Stage,
     login: Option<Login>,
     sent: Option<Clock>,
@@ -238,6 +239,7 @@ impl GuardedTurn {
             hold: Some(hold),
             proof,
             prompt: line(&user(&id, true, &json!([{"type":"text","text":prompt}]))),
+            prompt_id: id,
             stage: Stage::Initialize,
             login: None,
             sent: None,
@@ -311,6 +313,9 @@ impl GuardedTurn {
             && changes_the_session(&message)
         {
             return Err(proof.refuse("Claude changed its session before the prompt"));
+        }
+        if let Some(proof) = &self.proof {
+            proof.lifecycle(&message, &self.prompt_id)?;
         }
         if !super::codec::is_activity(&message) {
             return Ok(Reply::Nothing);
@@ -454,6 +459,12 @@ impl GuardedTurn {
             && changes_the_session(&message)
         {
             return Err(proof.refuse("Claude changed its session after the prompt"));
+        }
+        // The decoder's closed list has no such record: it is judged here.
+        if let Some(proof) = &self.proof
+            && proof.lifecycle(&message, &self.prompt_id)?
+        {
+            return Ok(Reply::Nothing);
         }
         if !super::codec::is_activity(&message) {
             return if self.stage == Stage::Finished { Ok(Reply::Nothing) } else { provider_record(record) };

@@ -61,7 +61,7 @@ pub(super) struct Guard<'a> {
     pub(super) calls: Calls,
     phase: Phase,
     /// What "local calls only" asks Claude to show before the inventory.
-    proof: Option<Proof>,
+    pub(super) proof: Option<Proof>,
     /// The settings reply that the proof still waits for has arrived.
     proven: bool,
     /// The turn was interrupted. It accepts no further call.

@@ -107,7 +107,6 @@ fn route(
         images: has("image_input"),
         native_tools: names_native_tools
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
-        tool_inventory: false,
         extra_arguments: false,
     }
 }

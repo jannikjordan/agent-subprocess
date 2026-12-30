@@ -115,6 +115,7 @@ async fn a_looser_answer_ends_the_app_tools_start() {
     }
 }
 
+#[cfg(unix)]
 /// A whole app tools run in the mode, through the dispatcher. `cached` puts
 /// organization settings into the account folder.
 async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, Vec<Value>) {
@@ -149,8 +150,6 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     fs::copy(fake.directory.join("scenario.json"), fake.directory.join("claude.scenario.json"))
         .unwrap();
     fake.request["executable"] = json!([launcher]);
-    // The tool inventory report is not offered in the mode.
-    fake.request.as_object_mut().unwrap().remove("tool_inventory");
     let frame = crate::wire::protocol::parse_frame(fake.request.to_string().as_bytes(), true);
     let writer = Writer::new();
     let wished = Asked { local_only: true, require: false };
@@ -170,10 +169,13 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     (result, fake.observed())
 }
 
+#[cfg(unix)]
 fn prompted(rows: &[Value]) -> bool {
     rows.iter().any(|row| row["received"]["type"] == "user")
 }
 
+// Windows refuses the mode before this route.
+#[cfg(unix)]
 #[tokio::test]
 async fn route_app_tools() {
     let (result, rows) = run_in_mode(|_| (), false).await;
@@ -274,4 +276,17 @@ async fn an_app_tools_chat_is_refused_at_its_own_start() {
     drop((commands, close));
     let result = writer.take_finished_for_test().expect("expected terminal frame");
     assert_eq!(result["session"]["error"]["code"], "local_only_refused", "{result}");
+}
+
+#[tokio::test]
+async fn a_report_about_another_command_ends_a_proven_app_tools_run() {
+    let own = "00000000-0000-4000-8000-0000000000aa";
+    let proof = Proof::for_app_tools(&[]);
+    let reported = |id: Value| json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"});
+    assert!(proof.lifecycle(&reported(json!(own)), own).unwrap());
+    assert!(!proof.lifecycle(&json!({"type":"keep_alive"}), own).unwrap());
+    for foreign in [json!("00000000-0000-4000-8000-0000000000bb"), Value::Null] {
+        let failure = proof.lifecycle(&reported(foreign), own).unwrap_err();
+        assert!(failure.contradicts_the_proof());
+    }
 }

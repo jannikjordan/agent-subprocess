@@ -444,7 +444,11 @@ async fn a_chat_that_could_not_be_kept_answers_and_is_not_resumed() {
 fn edit_turn(fake: &Fake, change: impl FnOnce(&mut Vec<Value>)) {
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    change(scenario["session"]["script"].as_array_mut().unwrap());
+    let script = scenario["session"]["script"].as_array_mut().unwrap();
+    // The change counts steps as `proven` builds them.
+    script.retain(|step| step["send"]["type"] != "command_lifecycle");
+    change(script);
+    super::with_lifecycle(script);
     fs::write(path, scenario.to_string()).unwrap();
 }
 

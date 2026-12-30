@@ -58,7 +58,6 @@ pub(crate) struct Route {
     pub(crate) images: bool,
     /// Provider tools: web search, image generation and the like.
     pub(crate) native_tools: bool,
-    pub(crate) tool_inventory: bool,
     pub(crate) extra_arguments: bool,
 }
 
@@ -129,8 +128,6 @@ pub(super) fn route_rule(route: Route) -> Option<&'static str> {
         Some("image input is not qualified yet")
     } else if route.native_tools {
         Some("provider tools are not qualified")
-    } else if route.tool_inventory {
-        Some("the tool inventory report is not qualified yet")
     } else {
         executable_rule(route.extra_arguments)
     }
