@@ -97,14 +97,15 @@ class Handshake:
 
     def _on_hello(self, hello: Hello) -> None:
         assert self._process is not None
+        if self._wishes and LOCAL_ONLY_FEATURE not in hello.features:
+            # Before `hello_at`: a failed handshake counts only while no hello does.
+            self._fail_handshake(RunError("local_only_refused", OLD_CORE_WITHOUT_LOCAL_ONLY))
+            return
         self._facts.hello_at = self._now()
         if not self._evaluate().greeted or self._greeted or self._settled.done():
             return
         if self._trace is not None:
             self._trace.record("hello")
-        if self._wishes and LOCAL_ONLY_FEATURE not in hello.features:
-            self._fail_handshake(RunError("local_only_refused", OLD_CORE_WITHOUT_LOCAL_ONLY))
-            return
         if not isinstance(self._operation, (SessionOperation, AuthOperation)):
             self._log_hello(hello)
         self._evaluate()  # timer and trace bookkeeping, before the last clock sample

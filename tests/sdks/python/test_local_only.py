@@ -141,6 +141,8 @@ class OlderCore(unittest.IsolatedAsyncioTestCase):
                     client = Client(**options)
                     result = await client.auth_status("claude")
                     self.assertEqual(result.error.code, CODE, options)
+                    run = await client.run(RunRequest("claude", folder, Prompt.text("Hi")))
+                    self.assertEqual(run.error.code, CODE, options)
                     self.assertEqual(seen.read_text() if seen.exists() else "", "")
                     with self.assertRaises(RunSettingError):
                         await client.local_only_status()
