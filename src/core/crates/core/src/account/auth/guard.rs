@@ -307,6 +307,8 @@ struct CodexProbe {
     /// The account and its routing were the same before and after the quota.
     bound: bool,
     step: CodexStep,
+    /// The home that App Server reports.
+    home: Option<String>,
 }
 
 impl CodexProbe {
@@ -444,6 +446,7 @@ impl ControlProbe for CodexProbe {
         }
         match self.step {
             Initialize => {
+                self.home = result["codexHome"].as_str().map(str::to_owned);
                 self.expected = 2;
                 self.step = SignIn;
                 Ok(Reply::Send(rpc(&[
@@ -566,6 +569,7 @@ pub(crate) async fn preflight(
     if !matches!(probe.step, CodexStep::Finished) {
         return Err(probe_failed().into());
     }
+    super::check::verify_codex_home(probe.home.as_deref(), stop, deadline).await?;
     if !probe.bound {
         let now = Clock::now();
         Snapshot::new(now, now, None, Vec::new(), route).admit(guard, &mut Vec::new())?;
@@ -585,8 +589,13 @@ pub(crate) async fn claude_state(
     deadline: Instant,
     cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<std::path::PathBuf> {
-    let path = Provider::Claude.store(&restricted_environment(), cwd).ok_or_else(unverified)?;
-    let state = path.with_file_name(".claude.json");
+    let env = restricted_environment();
+    let path = Provider::Claude.store(&env, cwd).ok_or_else(unverified)?;
+    let configured = Provider::Claude.configured_folder(&env).map(|_| path.as_path());
+    let state = Provider::Claude
+        .state_folder(configured, &path)
+        .ok_or_else(unverified)?
+        .join(".claude.json");
     let store = Store::new(Provider::Claude, Some(path));
     let account = claude_account_with(argv, cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
     claude_subscription_plan(account)?;

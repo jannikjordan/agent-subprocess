@@ -27,7 +27,10 @@ pub(super) async fn prepare(
     start: Instant,
     mode: &mut Mode<'_>,
 ) -> Result<Option<Prepared>> {
-    let request = mode.bind_environment(request?);
+    let mut request = mode.bind_environment(request?);
+    if mode.one_turn().is_none() {
+        crate::account::folder::spell(id.provider, &mut request.environment, false);
+    }
     let startup = deadline_after(request.startup, start);
     let (adapter, claim, modes) = {
         let (cancel, prep_stop) = crate::system::process::stop_channel();

@@ -226,6 +226,7 @@ const CODEX_MESSAGE: Shape = Shape::Object(&[
     (
         "result",
         Shape::Object(&[
+            ("codexHome", Shape::Leaf),
             ("requiresOpenaiAuth", Shape::Leaf),
             (
                 "account",
@@ -463,6 +464,7 @@ mod tests {
             api_key: false,
             plan: None,
             limits: Vec::new(),
+            home: None,
         };
         assert_eq!(probe.initial(), rpc(&[initialize_request(1)]));
         let Ok(Reply::Send(frames)) = probe.handle(br#"{"id":1,"result":{}}"#) else {

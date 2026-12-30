@@ -24,9 +24,17 @@ pub(crate) fn codex_account(context: &Context, scenario: &Value, args: &[String]
 
     let initialize = read_message(&mut input)?;
     expect_field(&initialize, "method", &json!("initialize"))?;
+    // App Server names the home it uses. `codex_home` reports another one.
+    let home = account.get("codex_home").cloned().or_else(|| {
+        std::env::var("CODEX_HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(Value::String)
+    });
+    let result = home.map_or_else(|| json!({}), |home| json!({ "codexHome": home }));
     write_json(
         &mut output,
-        &json!({ "id": initialize["id"], "result": {} }),
+        &json!({ "id": initialize["id"], "result": result }),
     );
     let initialized = read_message(&mut input)?;
     expect_equal(

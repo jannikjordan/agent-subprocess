@@ -8,7 +8,7 @@ use crate::providers::{Provider, claude_session};
 use crate::rules::evidence;
 use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
-use crate::system::process::{Stop, StopReason};
+use crate::system::process::{CHILD_ENVIRONMENT, Stop, StopReason};
 use crate::wire::protocol::InventoryFrame;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -170,17 +170,23 @@ async fn provider_info_with_models(
         return info;
     }
     let help = HelpCache::default();
-    match probe_provider(
-        &mut info,
-        (executable, &help),
-        include_usage,
-        include_models,
-        operation,
-        stop,
-        deadline,
-    )
-    .await
-    {
+    let environment = crate::account::folder::environment(provider, stop, deadline).await;
+    let (probed, environment) = match environment {
+        Ok(environment) => {
+            let probes = probe_provider(
+                &mut info,
+                (executable, &help),
+                include_usage,
+                include_models,
+                operation,
+                stop,
+                deadline,
+            );
+            (CHILD_ENVIRONMENT.scope(environment.clone(), probes).await, Some(environment))
+        }
+        Err(error) => (Err(error), None),
+    };
+    match probed {
         Ok(()) => {}
         Err(Error::Fail(failure)) => {
             info.auth_status = match failure.code {
@@ -208,7 +214,10 @@ async fn provider_info_with_models(
         facts["deferred"] = json!([]);
         info.feature_checks = Some(json!({operation: facts}));
     }
-    app_tools_facts(&mut info, operation, executable, &help, stop, deadline).await;
+    if let Some(environment) = environment {
+        let facts = app_tools_facts(&mut info, operation, executable, &help, stop, deadline);
+        CHILD_ENVIRONMENT.scope(environment, facts).await;
+    }
     info
 }
 

@@ -153,11 +153,7 @@ impl Paths {
             .parent()
             .filter(|path| path.is_absolute())
             .ok_or(UNQUALIFIED)?;
-        let profile = explicit.unwrap_or(if provider == Provider::Codex {
-            &store
-        } else {
-            home
-        });
+        let profile = provider.state_folder(explicit, &store).ok_or(UNQUALIFIED)?;
         if provider == Provider::Codex && explicit.is_some() && !profile.is_dir() {
             return Err(UNQUALIFIED);
         }

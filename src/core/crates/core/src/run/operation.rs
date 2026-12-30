@@ -314,14 +314,17 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     let execution = async {
         check_deadline(deadline)?;
         let image_route = new_admission(&request)?;
+        let environment = crate::account::folder::environment(request.provider, stop, deadline).await?;
         if request.provider != Provider::Claude {
-            return Box::pin(execute(run, &mut state, image_route)).await;
+            let execution = Box::pin(execute(run, &mut state, image_route));
+            return crate::system::process::CHILD_ENVIRONMENT.scope(environment, execution).await;
         }
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
-        let mut env = isolated_claude_environment(profiles);
+        let mut env = crate::system::process::CHILD_ENVIRONMENT
+            .sync_scope(environment, || isolated_claude_environment(profiles));
         if image_route.is_some() {
             let (name, value) = claude_session::images::NO_COMPACTION;
             env.push((name.into(), value.into()));
@@ -1494,7 +1497,7 @@ mod schema_tests {
         };
         let mut scenario = json!({
             "help": {"raw": help},
-            "account": {"result": account},
+            "account": {"result": account, "report_config_dir": true},
             "run": {"steps": steps},
         });
         if let Some(value) = max_turns {
