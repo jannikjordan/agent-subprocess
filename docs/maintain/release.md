@@ -102,7 +102,7 @@ git push origin "$staging_commit:refs/heads/ci/bot-pr-base"
 ```
 
 Keep it available as a temporary destination for draft PRs.
-Creating a bot PR or preparing a sync head requires it.
+Creating a bot PR requires it.
 An existing ready release PR can be reused while it is absent.
 
 1. Run **Open release PR** from the existing release branch.
@@ -124,6 +124,7 @@ An existing ready release PR can be reused while it is absent.
 
 A manual merge starts **Release** on push.
 Pushes and approval runs reconcile the latest main version and sync main into dev, even after a refused approval merge.
+The [sync](ci-and-dependencies.md#sync-main-into-dev) opens no PR and notifies only when it cannot finish.
 
 **Publish release** pins the current first-parent tip of main when it starts.
 

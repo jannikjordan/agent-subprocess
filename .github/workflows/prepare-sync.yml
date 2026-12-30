@@ -5,8 +5,6 @@ on:
     outputs:
       main_sha:
         value: ${{ jobs.prepare.outputs.main_sha }}
-      pr:
-        value: ${{ jobs.prepare.outputs.pr }}
       head_sha:
         value: ${{ jobs.prepare.outputs.head_sha }}
 
@@ -18,30 +16,30 @@ env:
 
 jobs:
   prepare:
-    name: Prepare the reserved branch and its PR
-    # Share the lock with scheduled recovery without competing with publication.
+    name: Fast-forward dev or prepare the merge
+    # Every writer of sync/main waits its turn; none is dropped or cancelled.
     concurrency:
-      group: release-sync-prepare
+      group: release-sync-branch
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       main_sha: ${{ steps.prepare.outputs.main_sha }}
-      pr: ${{ steps.prepare.outputs.pr }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
     permissions:
       actions: read
       checks: read
       contents: write
-      pull-requests: write
+      pull-requests: read
       statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           fetch-depth: 0
-      - name: Reconcile the reserved branch and its PR
+      - name: Sync dev or push the merge commit
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"
+        run: python3 scripts/ci/ci_sync.py prepare --output "$GITHUB_OUTPUT"
