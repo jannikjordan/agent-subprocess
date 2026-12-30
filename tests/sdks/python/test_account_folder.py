@@ -29,6 +29,8 @@ from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest, RunSett
 
 VARIABLES = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 FOLDERS = {"claude": ".claude", "codex": ".codex"}
+# Workspace reads exist on macOS only.
+RESTRICTED = ("prompt_only", "workspace_read") if sys.platform == "darwin" else ("prompt_only",)
 # The core's private folders differ from launch to launch.
 _PRIVATE = re.compile(r"""[^"'=]*provider-cli-[a-z]+-\d+-[0-9a-f]+-\d+[^"',]*""")
 
@@ -77,6 +79,8 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         values.update({VARIABLES[provider]: value for provider, value in folders.items()})
         with patch.dict(os.environ, {
             "HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            # Windows finds folders past HOME.
+            "APPDATA": str(home), "LOCALAPPDATA": str(home),
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
             **{name: value for name, value in values.items() if value is not None},
         }):
@@ -151,7 +155,7 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             plain = provider_scenario(provider, CASES["clis"]["current"])
             yield provider, "auth_status", None, lambda provider=provider: self.client.auth_status(provider)
             yield provider, "inventory", plain, self.inventory
-            for permissions in ("prompt_only", "workspace_read"):
+            for permissions in RESTRICTED:
                 request = self.run_request(provider, permissions)
                 yield provider, permissions, plain, lambda request=request: self.run_to_end(request)
         app = {**_claude(recorder, "manual"),
