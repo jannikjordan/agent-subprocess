@@ -112,7 +112,7 @@ A chat reports how full it is and when the CLI compacts it. Nothing has to be se
 
 | Provider | When it arrives |
 | --- | --- |
-| Codex | During a turn, on each change. After a resume, from the replayed usage |
+| Codex | During a turn, on each change. After a resume, from the replayed usage, but with your own `context_window` only from the first turn on |
 | Claude | After a turn, often after `TurnFinished`. Nothing before the first turn |
 
 - `TurnFinished` never waits for a reading.
@@ -155,12 +155,13 @@ if receipt.outcome == "accepted":
 
 ### Context window
 
-`SessionRequest(context_window=200_000)` makes the CLI work as if the window had that many tokens, so it compacts earlier.
+`SessionRequest(context_window=200_000)` makes the CLI work as if the window had that many tokens. When it compacts by itself follows from that size and is up to the CLI.
 
 - It applies to every start and resume of the chat. `None`, the default, leaves it to the CLI.
 - Claude takes at least 100,000 and receives `--autocompact`. A Claude CLI that does not list the flag is refused.
 - If `CLAUDE_CODE_AUTO_COMPACT_WINDOW` reaches Claude, for example through `env_passthrough`, it wins over `context_window`.
 - Codex receives `model_context_window`.
+- Check `feature_status(operation="interactive", selected=("context_window",))`.
 - The CLI may raise or cap the value. `ContextUpdate.window_tokens` shows what it uses.
 - A value refused by the library ends the chat on its event stream with `invalid_request` or `unsupported_setting`, before the CLI starts a session.
 - If Codex refuses it when the chat opens, the code is `unsupported_setting` when its error names the setting, else `provider_error`. Claude's refusals at start are `provider_error`.

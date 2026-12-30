@@ -63,6 +63,8 @@
     "run_query": {
       "type": "object",
       "x-app-profile": "app_tools",
+      "x-resume-sessions": {"run": ["persistent"], "interactive": ["persistent", null]},
+      "x-discovery-operations": {"run": {"scope": "run", "native_tools": true}, "interactive": {"scope": "chat", "native_tools": false}},
       "required": ["operation", "permissions", "session", "resume", "selected", "approval_mode", "native_tools"],
       "additionalProperties": false,
       "properties": {
@@ -78,6 +80,7 @@
     "legacy_query": {
       "description": "The form without an operation: the static rules of schema, reports and answer deltas.",
       "type": "object",
+      "x-resume-sessions": ["persistent"],
       "required": ["operation", "permissions", "session", "resume", "selected"],
       "additionalProperties": false,
       "properties": {

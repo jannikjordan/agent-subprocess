@@ -10,7 +10,7 @@ from .._auth import AuthEvent, AuthOperation
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import _PROVIDERS
 from .._codec.providers import encode_list_providers
-from .._codec.results import Finished
+from .._codec.results import Finished, OperationFacts
 from .._codec.run_request import prepare_run
 from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
 from .._install import InstallOperation
@@ -30,7 +30,7 @@ _DEADLINE_TOKEN = 1.2345678901234567e300
 _DEADLINE_KEY = b'"deadline_seconds":'
 _TOKEN_TEXT = _DEADLINE_KEY + repr(_DEADLINE_TOKEN).encode()
 @dataclass(frozen=True, slots=True)
-class RunOperation:
+class RunOperation(OperationFacts):
     """One run: its frame, its inbound checks and its synthesized results."""
 
     run_id: str
@@ -167,7 +167,7 @@ def _host_relative(program: str | None, host_cwd: str | OSError | None) -> str |
 
 
 @dataclass(frozen=True, slots=True)
-class InventoryOperation:
+class InventoryOperation(OperationFacts):
     """One provider inventory, always answered with the codex and claude entries."""
 
     include_usage: bool
@@ -198,7 +198,7 @@ class InventoryOperation:
 
 
 @dataclass(frozen=True, slots=True)
-class SessionOperation:
+class SessionOperation(OperationFacts):
     """The session handshake and its distinct terminal result."""
 
     session_ref: str

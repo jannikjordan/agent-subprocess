@@ -15,8 +15,8 @@ A peer advertising `interactive_event_credit` also supports the optional
 1. The core writes `hello`; the SDK checks it and writes `open_session`.
 2. The core starts the provider, attests it and writes a `session` event.
 3. The SDK writes commands (`send`, `approval_reply`, `interrupt`,
-   `set_mode`, `set_title`, `close`) at any time; each gets exactly one
-   `command_result` event.
+   `set_mode`, `set_title`, `compact`, `close`) at any time; each gets exactly
+   one `command_result` event.
 4. The core writes `session_event` frames for the session and its turns.
 5. After `close`, `cancel`, stdin EOF, a startup failure or the provider's
    exit, the core drains, cleans up and writes `finished` with a session
@@ -39,6 +39,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
 | Profile | `permissions` (`user_cli` or `app_tools`), `workspace_trusted`, `approval_mode` |
 | Optional model and history | `model`, `model_literal` ([short names](inventory.md#model-catalog-extensions)), `effort`, `session`, `resume_session_id`, `title` |
 | Optional bounds | `startup_timeout_seconds`, `turn_deadline_seconds`, `approval_timeout_seconds`, `idle_close_seconds` ([effects](flow-control.md#session-bounds)) |
+| Optional context | `context_events` (needs `chat_context`), `context_window` (needs `chat_compact`) ([features](versioning.md#version-negotiation)) |
 | Optional launch | `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
 
 [App-only sessions](app-tools.md#interactive-app-only-sessions) use their own shape.
@@ -46,7 +47,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
 ### Example session
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.20.0","features":["auth","claude_gui_auth","claude_code_sign_in","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","provider_turns","sub_agents","chat_context","chat_compact","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names","settings_check","policy_decision","feature_status"]}
+{"type":"hello","protocol":1,"core_version":"0.21.0","features":["auth","claude_gui_auth","claude_code_sign_in","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","provider_turns","sub_agents","chat_context","chat_compact","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names","settings_check","policy_decision","feature_status"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}

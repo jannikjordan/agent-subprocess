@@ -43,6 +43,39 @@ def gui_progress(load) -> dict:
     return {(event["provider"]["const"], "gui"): event["sequence"]["const"]}
 
 
+def _transport_facts(load) -> list[str]:
+    """How an SDK ends the core of a sign-in operation."""
+    auth = load("auth")
+    facts = auth.get("x-auth-transport")
+    keys = {"kill_core_at_expiry", "trace_frames", "unverifiable_cleanup_routes"}
+    if not isinstance(facts, dict) or facts.keys() != keys:
+        raise ValueError(f"x-auth-transport must contain exactly {sorted(keys)}; got {facts!r}")
+    for key in ("kill_core_at_expiry", "trace_frames"):
+        if not isinstance(facts[key], bool):
+            raise ValueError(f"x-auth-transport {key} must be a boolean")
+    routes = facts["unverifiable_cleanup_routes"]
+    if not isinstance(routes, list) or not routes:
+        raise ValueError("x-auth-transport unverifiable_cleanup_routes must be a nonempty list")
+    providers = load("common")["$defs"]["provider"]["enum"]
+    methods = auth["$defs"]["method"]["enum"]
+    unverifiable = {}
+    for route in routes:
+        if (not isinstance(route, list) or len(route) != 2
+                or route[0] not in providers or route[1] not in methods):
+            raise ValueError(f"x-auth-transport unverifiable_cleanup_routes has an unknown route: {route!r}")
+        pair = tuple(route)
+        if pair in unverifiable:
+            raise ValueError(f"x-auth-transport unverifiable_cleanup_routes has a duplicate route: {route!r}")
+        unverifiable[pair] = True
+    return [
+        "# Whether a sign-in's core is killed at watchdog expiry, and whether its frames may be traced.",
+        f"AUTH_KILL_CORE_AT_EXPIRY = {facts['kill_core_at_expiry']!r}",
+        f"AUTH_TRACE_FRAMES = {facts['trace_frames']!r}",
+        "# (provider, sign-in method) of each route whose cleanup no result of the SDK can verify.",
+        f"AUTH_UNVERIFIABLE_CLEANUP = {unverifiable!r}",
+    ]
+
+
 def addresses(load) -> tuple[dict, dict]:
     """The constraints of the browser and the device sign-in address, from the event frame."""
     frames = {
@@ -145,6 +178,7 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         f"AUTH_TIMEOUT_REQUIRES_GUI = {progress!r}",
         f"AUTH_GUI_PROGRESS = {gui_progress(load)!r}",
+        *_transport_facts(load),
         f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",
         f"AUTH_CODE_UNCONFIRMED = {code_sign_in(load)['code']['unconfirmed']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
