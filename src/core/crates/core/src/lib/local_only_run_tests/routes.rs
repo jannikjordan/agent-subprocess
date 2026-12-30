@@ -189,24 +189,28 @@ fn cut_off(script: &mut Vec<Value>) {
     script.push(json!({"exit":1}));
 }
 
-/// A cutoff surfaces as the turn limit with and without the usage guard.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_turn_cutoff_ends_the_run_as_the_turn_limit() {
-    for guarded in [false, true] {
-        let (fake, _) = proven("max", |script| {
-            if guarded {
-                guard_script(script);
-            }
-            cut_off(script);
-        });
-        let mut extra = json!({"max_turns":2, "permissions":"workspace_read"});
-        if guarded {
-            write_claude_state(&fake, |_| ());
-            extra["max_used_percent"] = json!({"weekly":80});
-        }
+    let (fake, _) = proven("max", cut_off);
+    let extra = json!({"max_turns":2, "permissions":"workspace_read"});
+    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    assert_eq!(result["error"]["code"], "limit_turns", "{result}");
+}
+
+/// The held run judges a guarded turn without the cutoff rule. No run reaches
+/// that: the guard takes prompt_only, a turn limit takes workspace_read.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_turn_limit_never_meets_the_usage_guard() {
+    for permissions in ["prompt_only", "workspace_read"] {
+        let (fake, _) = proven("max", guard_script);
+        write_claude_state(&fake, |_| ());
+        let extra = json!({"max_turns":2, "max_used_percent":{"weekly":80},
+            "permissions":permissions});
         let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
-        assert_eq!(result["error"]["code"], "limit_turns", "guard {guarded}: {result}");
+        assert_eq!(result["error"]["code"], "limit_unsupported", "{permissions}: {result}");
+        assert_eq!(prompts(&fake), 0);
     }
 }
 
