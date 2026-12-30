@@ -397,7 +397,8 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             fresh = home / f"fresh {name}"
             scenario = json.loads(json.dumps(scenario))
             section, key = steps
-            scenario[section][key].insert(0, {"mkdir": str(fresh)})
+            # The fake only makes folders below its own.
+            scenario[section][key].insert(0, {"mkdir": fresh.relative_to(self.root).as_posix()})
             with self.subTest(call=name), self.environment(home, claude=str(fresh)):
                 self.script("claude", scenario)
                 result, rows = await self.recorded("claude", call)
