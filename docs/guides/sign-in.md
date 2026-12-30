@@ -22,10 +22,11 @@ Use the [host authentication API](../reference/host-auth.md#host-authentication)
 
 ## Show when the sign-in ends and whose account it is
 
-`client.auth_status("claude")` fills `sign_in_ends_at` when Claude Code reports the end
-of the sign-in, so an app can ask the person to sign in again in time. Add
-`include_identity=True` to also get `account_email`, for example to show who is signed in.
-Show the address only to that person, and keep it out of logs.
+- `client.auth_status("claude")` fills `sign_in_ends_at` when Claude Code reports the end of
+  the sign-in. An app can then ask the person to sign in again in time.
+- `include_identity=True` also fills `account_email`, for example to show who is signed in.
+  Show the address only to that person, and keep it out of logs.
+
 [Fields and limits](../reference/host-auth.md#sign-in-end-and-account-address)
 
 ## Codex device sign-in from a GUI
