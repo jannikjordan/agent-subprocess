@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/local-only.schema.json",
+  "title": "local_only",
+  "description": "Core to SDK, the answer to a local_only_status frame. It says whether local calls only is on, who turned it on, and one row per function a CLI could use to reach beyond the computer. An error replaces on and source when a start would be refused for the policy.",
+  "type": "object",
+  "x-unique": true,
+  "required": ["type", "id", "on", "source", "error", "functions"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "local_only", "x-check": "is_str"},
+    "id": {"x-check": "is_str", "$ref": "common.schema.json#/$defs/run_id"},
+    "on": {"type": "boolean"},
+    "source": {"enum": ["policy", "client", null]},
+    "error": {"$ref": "common.schema.json#/$defs/optional_error"},
+    "functions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "x-unique": true,
+        "required": ["name", "state", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string"},
+          "state": {"enum": ["closed_by_switch", "closed_no_call", "not_checked"]},
+          "reason": {"type": "string"}
+        }
+      }
+    }
+  }
+}

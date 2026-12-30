@@ -2,12 +2,15 @@
 
 mod check;
 mod inventory;
+mod local;
 mod run;
 mod session;
 mod status;
 
 pub use check::CheckFrame;
 pub use inventory::InventoryFrame;
+pub(crate) use local::local_status_answer;
+pub(in crate::wire) use local::wishes;
 pub(crate) use run::{REMOVED_ATTESTATION, model_choice};
 pub use run::RunFrame;
 pub use status::StatusFrame;
@@ -20,6 +23,7 @@ use crate::wire::fields::is_wire_id;
 use crate::wire::members::{Field, Members, members, plain};
 use check::parse_check_frame;
 use inventory::{INVENTORY, parse_inventory};
+use local::parse_local_status_frame;
 use run::parse_run_frame;
 use serde_json::{Map, Value};
 use session::SESSION_IDENTITY;
@@ -57,6 +61,11 @@ pub struct RunIdentity {
 /// What the stdin reader saw.
 #[derive(Debug)]
 pub enum Inbound {
+    /// What the request that follows asks for under "local only". The reader
+    /// sends it only where the client set one of the options.
+    LocalOnly(crate::system::policy::Asked),
+    /// The `local_only_status` question, by its ID.
+    LocalOnlyStatus(String),
     Check(CheckFrame),
     Status(StatusFrame),
     Run(RunFrame),
@@ -163,6 +172,7 @@ pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> 
         }
         (Some("check"), true) => parse_check_frame(text),
         (Some("feature_status"), true) => parse_status_frame(text),
+        (Some("local_only_status"), true) => parse_local_status_frame(text),
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),

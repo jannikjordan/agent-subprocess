@@ -78,6 +78,11 @@ pub(crate) struct Request {
     action: Action,
     deadline_seconds: f64,
     maintenance_window: bool,
+    /// Read by the stdin reader.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]

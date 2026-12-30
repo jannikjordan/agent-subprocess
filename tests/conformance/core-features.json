@@ -95,5 +95,8 @@
   "debug_only": [
     "x_test_interactive",
     "x_test_interactive_control"
+  ],
+  "optional": [
+    "local_only"
   ]
 }

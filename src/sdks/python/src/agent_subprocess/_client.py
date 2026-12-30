@@ -41,6 +41,7 @@ from ._codec.session import encode_command, offered_decision
 from ._session_queue import SessionQueue
 from ._protocol_tables import SESSION_QUEUE_FRAMES
 from ._install import InstallOperation, InstallResult
+from ._local_only import LocalOnlyStatus, read_status, wishes
 from ._update import CliUpdateCheck, CliUpdateResult, UpdateOperation
 from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._codec.errors import WireError
@@ -77,6 +78,7 @@ class Session:
         *,
         _core: CoreLocation | None = None,
         _ask_first: bool = True,
+        _wishes: tuple[str, ...] = (),
     ):
         request = snapshot(request, RunRequest)  # the caller's object is not read again
         prompt = request.prompt
@@ -134,7 +136,7 @@ class Session:
         self._receipts = None
         self._transport = CoreTransport(
             core, operation, self._on_frame, on_settled=self._publish,
-            session_sink=self._on_control, started=started,
+            session_sink=self._on_control, started=started, wishes=_wishes,
         )
         self._receipts = _ReceiptDispatcher(self._transport)
 
@@ -327,7 +329,12 @@ class Session:
 class Client:
     """Launch local official provider CLIs with a shared session API."""
 
-    def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
+    def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None,
+                 local_only: bool = False, require_local_only: bool = False):
+        """`local_only` keeps every operation of this client on this computer;
+        `require_local_only` refuses them unless the host's policy does. No
+        setting turns either off again."""
+        self._wishes = wishes(local_only, require_local_only)
         self._executables = {}
         refusal = "Use a trusted codex or claude command with an absolute executable path."
         try:
@@ -348,6 +355,16 @@ class Client:
             self._executables[provider] = tuple(map(str, argv))
         self._core = configured_core()
 
+    async def local_only_status(self) -> LocalOnlyStatus:
+        """Read now whether local calls only is on for this client."""
+        return await asyncio.to_thread(read_status, self._core, self._wishes)
+
+    def _carry(self, operation) -> CoreTransport:
+        """One core for an operation that has no event stream of its own."""
+        # Named only when set, so that a client without an option builds it as before.
+        options = {"wishes": self._wishes} if self._wishes else {}
+        return CoreTransport(self._core, operation, lambda frame: None, **options)
+
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15,
         operation: Literal["run", "interactive", "auth"] | None = None, include_models: bool = False,
@@ -365,7 +382,7 @@ class Client:
             raise ValueError("include_models must be a boolean.")
         operation, include_models = model_request(operation, include_models)
         operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation, include_models)
-        transport = CoreTransport(self._core, operation, lambda frame: None)
+        transport = self._carry(operation)
         try:
             finished = await transport.result()
         except asyncio.CancelledError:
@@ -383,7 +400,8 @@ class Client:
             _deadline(seconds)
         except WireError as error:
             raise ValueError(error.message) from None
-        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider))
+        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider),
+                           self._wishes)
 
     @asynccontextmanager
     async def start_sign_in(
@@ -431,7 +449,7 @@ class Client:
 
     async def _maintain(self, operation: InstallOperation | UpdateOperation):
         """Run one installer or update operation and settle its core when cancelled."""
-        transport = CoreTransport(self._core, operation, lambda frame: None)
+        transport = self._carry(operation)
         try:
             return (await transport.result()).result
         except asyncio.CancelledError:
@@ -470,7 +488,7 @@ class Client:
     ) -> WorkspaceTrustResult:
         operation = TrustOperation(provider, folder, action, deadline, maintenance_window,
                                    dry_run, consent, preview_token, self._executables.get(provider))
-        transport = CoreTransport(self._core, operation, lambda frame: None)
+        transport = self._carry(operation)
         cancel_by = None
         loop = asyncio.get_running_loop()
         while True:
@@ -507,7 +525,8 @@ class Client:
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:
         """Start one run and clean it up when leaving the context."""
         request = snapshot(request, RunRequest)
-        session = Session(request, self._launcher_of(request.provider), _core=self._core, _ask_first=False)
+        session = Session(request, self._launcher_of(request.provider), _core=self._core, _ask_first=False,
+                          _wishes=self._wishes)
         await session._asked()
         try:
             yield session
@@ -527,6 +546,6 @@ class Client:
         Worker and provider refusals arrive on the event stream.
         """
         request = snapshot(request, SessionRequest)
-        session = AssistantSession(self._core, request, self._launcher_of(request.provider))
+        session = AssistantSession(self._core, request, self._launcher_of(request.provider), self._wishes)
         await session._open()
         return session

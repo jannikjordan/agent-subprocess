@@ -7,6 +7,8 @@
   "additionalProperties": false,
   "required": ["type", "operation_id", "provider", "deadline_seconds"],
   "properties": {
+    "local_only": {"type": "boolean", "description": "Turn local calls only on for this request. An older core is never sent it."},
+    "require_local_only": {"type": "boolean", "description": "Refuse unless the host's policy file turned local calls only on."},
     "type": {"const": "install_cli"},
     "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
     "provider": {"$ref": "common.schema.json#/$defs/provider"},
