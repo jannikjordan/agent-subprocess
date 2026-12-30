@@ -202,6 +202,7 @@ INPUT_MESSAGES = {
     'approval_mode_selector': 'Invalid approval_mode selector.',
     'auth_provider': 'provider must be codex or claude.',
     'auth_method': 'method must be browser, code, device, gui or terminal.',
+    'include_identity': 'include_identity must be a boolean.',
     'run_id': 'The run ID must be 1 to 128 safe characters.',
     'session_ref': 'The session reference must be 1 to 128 safe characters.',
     'command_id': 'The command ID must be 1 to 128 safe characters.',

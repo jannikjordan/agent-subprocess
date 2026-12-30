@@ -421,7 +421,7 @@ class Client:
         The address is personal data: it is in no `repr`, but your code must keep it safe.
         """
         if not isinstance(include_identity, bool):
-            raise TypeError("include_identity must be a bool.")
+            raise TypeError(_protocol_tables.INPUT_MESSAGES["include_identity"])
         return await self._auth_once(provider, "status", deadline_seconds, include_identity)
 
     async def sign_out(self, provider: Provider, *, deadline_seconds: float = 30) -> AuthResult:
