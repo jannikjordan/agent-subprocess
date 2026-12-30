@@ -129,7 +129,7 @@ impl<'a> Connection<'a> {
     }
 
     /// Close stdin and, on a configured run, read what the CLI still says.
-    async fn finish_close(mut self) -> Result<Next> {
+    async fn finish_close(&mut self) -> Result<Next> {
         self.writer.finish().await?;
         if self.settings.configured.is_some() {
             configured::drain(
@@ -161,15 +161,16 @@ impl<'a> Connection<'a> {
     }
 
     /// End this process so that the next one starts in another mode.
-    async fn reopen(mut self, mode: String, deadline: Instant) -> Result<Next> {
+    async fn reopen(&mut self, mode: String, deadline: Instant) -> Result<Next> {
         // Also a run reported since an accepted plan.
         self.events.ledger(|ledger| ledger.process_ended());
         self.sweep().await?;
-        let id = self.native_id.ok_or_else(codec::invalid)?;
-        let selection = ModelSelection { model: self.model, effort: self.effort };
+        let id = self.native_id.take().ok_or_else(codec::invalid)?;
+        let selection = ModelSelection { model: self.model.take(), effort: self.effort.take() };
         self.prompt = None;
         self.writer.finish().await?;
-        Ok(Next::Reopen { mode, deadline, id, selection, title: self.title })
+        let title = self.title.take();
+        Ok(Next::Reopen { mode, deadline, id, selection, title })
     }
 
     /// Do what one command of the session asks. Returns whether it is closing.
