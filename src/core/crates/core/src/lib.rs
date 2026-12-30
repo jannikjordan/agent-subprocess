@@ -247,6 +247,26 @@ async fn answer_and_end<T>(
     Err(if ended { 0 } else { INVALID_FRAME_EXIT })
 }
 
+/// Turn what follows a one-shot request into its codes and stop.
+fn forward_input(
+    mut frames: mpsc::Receiver<Inbound>,
+    stop_handle: StopHandle,
+) -> account::host_auth::Codes {
+    let codes = account::host_auth::Codes::default();
+    let submitted = codes.clone();
+    tokio::spawn(async move {
+        while let Some(frame) = frames.recv().await {
+            match frame {
+                // Only the reader of a sign-in yields one.
+                Inbound::AuthCode(code) => submitted.push(code),
+                Inbound::Cancel | Inbound::Eof => stop_handle.request(StopReason::Cancel),
+                _ => stop_handle.request(StopReason::Invalid),
+            }
+        }
+    });
+    codes
+}
+
 async fn dispatch(
     writer: &Writer,
     identity: &Mutex<Option<RunIdentity>>,
@@ -300,18 +320,7 @@ async fn dispatch(
     if matches!(&first, Inbound::Auth(..)) {
         writer.monitor_auth_output(stop_handle.clone());
     }
-    let codes = account::host_auth::Codes::default();
-    let submitted = codes.clone();
-    tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            match frame {
-                // Only the reader of a sign-in yields one.
-                Inbound::AuthCode(code) => submitted.push(code),
-                Inbound::Cancel | Inbound::Eof => stop_handle.request(StopReason::Cancel),
-                _ => stop_handle.request(StopReason::Invalid),
-            }
-        }
-    });
+    let codes = forward_input(frames, stop_handle);
     match first {
         Inbound::Run(request) => {
             let deadline = run::operation::deadline_after(request.deadline_seconds, start);
