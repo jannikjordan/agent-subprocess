@@ -13,6 +13,7 @@ from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client
+from agent_subprocess._codec.errors import WireError
 from agent_subprocess._install import availability
 
 _ID = UUID(int=1)
