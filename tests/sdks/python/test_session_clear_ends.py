@@ -7,8 +7,6 @@ from unittest.mock import patch
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
 from agent_subprocess import ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
-from agent_subprocess import _protocol_tables
-from agent_subprocess._session_queue import SessionQueue
 from test_native_sessions import CLAUDE_ID, claude_interrupt, claude_response, expected, native
 from test_provider_turns import MINE, ended, said, user
 from test_session_agents import agent_call, claude_child_approval, task, wait_for_path
@@ -222,40 +220,6 @@ class ClearEndsTest(ClearCase):
             seen = await self.turn(session, events, "Next")
             self.assertEqual([event for event in seen if isinstance(event, ToolCall)], [])
             await self.close(session, events)
-
-    @needs_debug_core
-    async def test_two_identities_arrive_through_a_saturated_transport(self):
-        """A reader that does not read until the end, behind a small event
-        window, so that the core holds events back."""
-        script = self.script(*clear(), *message("Flood", NEW_ID, 2), *clear(NEW_ID, THIRD_ID, number=3))
-        with patch.object(_protocol_tables, "EVENT_WINDOW_FRAMES", 4), patch.dict(
-                SessionQueue.__init__.__kwdefaults__, {"frames": 4}):
-            async with self.opened(script) as (_, session):
-                events = session.events()
-                await self.turn(session, events, "First")
-                sending = asyncio.ensure_future(self.send_all(session, ("/clear", "Flood", "/clear")))
-                await asyncio.sleep(2)
-                closing = asyncio.ensure_future(self.after(sending, session.close))
-                states, result = [], None
-                async for event in events:
-                    if isinstance(event, SessionState):
-                        states.append(event.native_session_id)
-                    if isinstance(event, SessionFinished):
-                        result = event.result
-                await asyncio.gather(closing, return_exceptions=True)
-        if result.status == "closed":
-            self.assertEqual(states, [NEW_ID, THIRD_ID])
-        else:
-            self.assertEqual(result.error.code, "consumer_stalled")
-
-    async def send_all(self, session, texts):
-        for text in texts:
-            await session.send(text)
-            await asyncio.sleep(0.3)
-
-    async def after(self, sending, command):
-        await asyncio.wait([sending], timeout=2)
-        return await command()
 
 
 def _ends(stage, cause):

@@ -140,6 +140,9 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.binary = fake_core()
         self.root = Path(self.enterContext(workspace_directory())).resolve()
+        # The credit follows the pace of the reader, so the fake core, which reads
+        # line by line, gets none. The real core's runs cover it.
+        self.enterContext(patch.object(_session_api._ReceiptDispatcher, "acknowledge", lambda *_: None))
 
     async def open(self, script, *ids, _checked=True, **settings):
         self.case = Path(tempfile.mkdtemp(dir=self.root))
@@ -170,8 +173,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         records = read_observations(self.case / _RECORDS)
         self.assertFalse(any(entry["event"] == "assertion_failed" for entry in records))
         received = b"".join(bytes.fromhex(entry["hex"]) for entry in records if entry["event"] == "read")
-        # The credit follows the pace of the reader, so only the commands are compared.
-        frames = [frame for frame in map(json.loads, received.splitlines()) if frame["type"] != "event_credit"]
+        frames = [json.loads(line) for line in received.splitlines()]
         if frames:
             self.assertEqual(frames.pop(0)["type"], "check")
         return frames
@@ -839,7 +841,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         script.event("approval_request", "t1", request_id="manual", kind="command",
                      decisions=["accept", "decline"], preview_complete=True,
                      action={"command":"synthetic", "cwd":"/synthetic"})
-        script.steps.extend([_READ, _READ, _READ])  # credit, reply, interrupt
+        script.steps.extend([_READ, _READ])  # reply, interrupt
         script.event("answer_snapshot", "t1", text="lossless message 0")
         script.result("reply")
         script.result("interrupt")

@@ -147,6 +147,8 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                 {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)},
                 *checked_steps(RUN, True),
                 {'read_stdin': {'lines': 1}},
+                {'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=0,
+                              ordinary_count=0, close_id=None, status='failed', error_code=code)},
                 {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='failed', text=None,
                     error=dict(code=code, message=message)))},
             ]}, 'observed.jsonl')

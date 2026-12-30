@@ -211,6 +211,18 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                     steps += [
                         {
                             "emit": dict(
+                                type="commands_done",
+                                session_ref=RUN,
+                                provider="codex",
+                                last_sequence=128 + count,
+                                ordinary_count=0,
+                                close_id=None,
+                                status="closed",
+                                error_code=None,
+                            )
+                        },
+                        {
+                            "emit": dict(
                                 type="finished",
                                 result=dict(
                                     run_id=RUN,
