@@ -50,7 +50,8 @@ pub(crate) async fn prepare(
                 Provider::Claude,
                 Route::Session,
                 &request.selection,
-                request.executable.as_deref(),
+                // The dispatcher refuses chats in "local calls only".
+                (request.executable.as_deref(), crate::system::policy::LocalOnly::Off),
                 &config,
                 request.context_window,
                 Path::new(&request.cwd),

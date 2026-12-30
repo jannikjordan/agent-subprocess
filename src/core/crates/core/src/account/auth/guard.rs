@@ -585,20 +585,20 @@ pub(crate) async fn claude_state(
     argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
-    deadline: Instant,
+    (deadline, local_only): (Instant, crate::system::policy::LocalOnly),
     cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<std::path::PathBuf> {
     let env = restricted_environment();
     let path = Provider::Claude.store(&env, cwd).ok_or_else(unverified)?;
     let configured = Provider::Claude.configured_folder(&env).map(|_| path.as_path());
-    let state = Provider::Claude
-        .state_folder(configured, &path)
+    let state = Provider::Claude.state_folder(configured, &path)
         .ok_or_else(unverified)?
         .join(".claude.json");
     let store = crate::account::folder::bound_store(Provider::Claude)
         .unwrap_or_else(|| Store::new(Provider::Claude, Some(path)));
-    let account = claude_account_with(argv, cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
-    claude_subscription_plan(account)?;
+    let checked =
+        claude_account_with(argv, cwd, stop, deadline, Some(&store), local_only, Some(cleanup)).await?;
+    claude_subscription_plan(checked, local_only)?;
     if store.bound_path().is_none_or(|folder| !folder.is_dir()) {
         return Err(unverified().into());
     }

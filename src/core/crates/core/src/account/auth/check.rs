@@ -1,6 +1,9 @@
 //! Whether the signed-in account of a CLI may run: the subscription checks.
 
 use super::*;
+use crate::account::local_only::{admit_start, check_plan};
+use crate::providers::restrict_launch;
+use crate::system::policy::LocalOnly;
 
 /// Read the selected CLI's account status without sending a user prompt.
 pub async fn check_subscription(
@@ -10,11 +13,13 @@ pub async fn check_subscription(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    local_only: LocalOnly,
 ) -> Result<Subscription> {
-    check_account(provider, argv, cwd, stop, deadline, include_usage, &mut None).await
+    check_account(provider, argv, cwd, stop, deadline, include_usage, local_only, &mut None).await
 }
 
 /// Read subscription admission and retain the category even for a refused key.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_account(
     provider: Provider,
     argv: &[OsString],
@@ -22,11 +27,14 @@ pub(crate) async fn check_account(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    local_only: LocalOnly,
     auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
     let checked = match provider {
         Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage, auth_source).await,
-        Provider::Claude => check_claude(argv, cwd, stop, deadline, include_usage, auth_source).await,
+        Provider::Claude => {
+            check_claude(argv, cwd, stop, deadline, include_usage, local_only, auth_source).await
+        }
     };
     if checked.is_ok() {
         *auth_source = Some(AuthSource::Subscription);
@@ -152,8 +160,9 @@ pub(crate) async fn claude_account(
     stop: &Stop,
     deadline: Instant,
     bound_store: Option<&crate::system::claims::Store>,
+    local_only: LocalOnly,
 ) -> Result<ClaudeAccount> {
-    claude_account_with(argv, cwd, stop, deadline, bound_store, None).await
+    claude_account_with(argv, cwd, stop, deadline, bound_store, local_only, None).await
 }
 
 pub(super) async fn claude_account_with(
@@ -162,8 +171,10 @@ pub(super) async fn claude_account_with(
     stop: &Stop,
     deadline: Instant,
     bound_store: Option<&crate::system::claims::Store>,
+    local_only: LocalOnly,
     cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
+    admit_start(local_only, "Claude account status", cwd, stop, deadline).await?;
     let usage_guard = cleanup.is_some();
     // The record handler and the cleanup observer run in sequence, but both
     // need access to the reply before the probe releases process ownership.
@@ -188,6 +199,8 @@ pub(super) async fn claude_account_with(
     };
     #[cfg(not(test))]
     let status_launch = claude_status_launch();
+    let mut status_launch = status_launch;
+    restrict_launch(&mut status_launch, local_only);
     let status_command = command(argv, status_launch.argv());
     let invocation = Invocation {
         argv: &status_command,
@@ -310,16 +323,23 @@ pub(crate) async fn check_app_tools_subscription(
     stop: &Stop,
     deadline: Instant,
     store: &crate::system::claims::Store,
+    local_only: LocalOnly,
 ) -> Result<()> {
-    let account = claude_account(argv, cwd, stop, deadline, Some(store)).await?;
-    claude_subscription_plan(account).map(|_| ())
+    let account = claude_account(argv, cwd, stop, deadline, Some(store), local_only).await?;
+    claude_subscription_plan(account, local_only).map(|_| ())
 }
 
-pub(super) fn claude_subscription_plan(account: ClaudeAccount) -> Result<String> {
+pub(super) fn claude_subscription_plan(
+    account: ClaudeAccount,
+    local_only: LocalOnly,
+) -> Result<String> {
     match account {
         ClaudeAccount::Out => Err(signed_out(Provider::Claude).into()),
         ClaudeAccount::Ineligible(_) => Err(subscription_required().into()),
-        ClaudeAccount::Eligible(plan) => Ok(plan),
+        ClaudeAccount::Eligible(plan) => {
+            check_plan(local_only, &plan)?;
+            Ok(plan)
+        }
     }
 }
 
@@ -329,13 +349,14 @@ async fn check_claude(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    local_only: LocalOnly,
     auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
-    let account = claude_account(argv, cwd, stop, deadline, None).await?;
+    let account = claude_account(argv, cwd, stop, deadline, None, local_only).await?;
     if account.auth_source() == Some(AuthSource::ApiKey) {
         *auth_source = Some(AuthSource::ApiKey);
     }
-    let plan = claude_subscription_plan(account)?;
+    let plan = claude_subscription_plan(account, local_only)?;
     let mut limits = Vec::new();
     if include_usage {
         let mut probe = ClaudeUsageRead {
@@ -343,7 +364,10 @@ async fn check_claude(
             initialized: false,
             limits: Vec::new(),
         };
-        let usage = command(argv, claude_usage_launch().argv());
+        let mut launch = claude_usage_launch();
+        restrict_launch(&mut launch, local_only);
+        let usage = command(argv, launch.argv());
+        admit_start(local_only, "Claude usage", cwd, stop, deadline).await?;
         match run_control_probe(
             &usage,
             cwd,

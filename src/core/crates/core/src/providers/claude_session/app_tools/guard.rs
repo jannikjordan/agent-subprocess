@@ -11,6 +11,7 @@ use super::{
     startup_unattested, status_limit, status_matches,
 };
 use crate::base::failure::{Failure, Result};
+use crate::providers::claude_session::proof::Proof;
 use crate::system::platform;
 use crate::wire::protocol::ModelSelection;
 use crate::rules::tool_inventory::{self, ToolInventory};
@@ -54,6 +55,10 @@ pub(super) struct Guard<'a> {
     relay: Relay<'a>,
     pub(super) calls: Calls,
     phase: Phase,
+    /// What "local calls only" asks Claude to show before the inventory.
+    proof: Option<Proof>,
+    /// The settings reply that the proof still waits for has arrived.
+    proven: bool,
     /// The turn was interrupted. It accepts no further call.
     revoked: bool,
     startup: Instant,
@@ -89,6 +94,8 @@ impl<'a> Guard<'a> {
             relay,
             calls: Calls::default(),
             phase: Phase::Starting,
+            proof: None,
+            proven: false,
             revoked: false,
             startup,
             deadline,
@@ -101,6 +108,12 @@ impl<'a> Guard<'a> {
             session: None,
             prompt: String::new(),
         }
+    }
+
+    /// Ask Claude for this proof before the prompt is released.
+    pub(super) fn proving(mut self, proof: Option<Proof>) -> Self {
+        self.proof = proof;
+        self
     }
 
     /// The first frame for Claude.
@@ -159,6 +172,9 @@ impl<'a> Guard<'a> {
             let by = now + status_limit();
             self.deadline.map_or(by, |deadline| deadline.min(by))
         };
+        if self.proof.is_some() && !self.proven {
+            return Ok(Some(self.control.request("get_settings", by)));
+        }
         self.status_follows_handshake = self.relay.ready();
         Ok(Some(self.control.request("mcp_status", by)))
     }
@@ -295,6 +311,15 @@ impl<'a> Guard<'a> {
                 ),
                 None => None,
             };
+            if let Some(proof) = &self.proof {
+                proof.initialized(body)?;
+            }
+            self.next_status = Some(Instant::now());
+            return Ok(Step::Settled);
+        }
+        if subtype == "get_settings" {
+            self.proof.as_ref().ok_or_else(Proof::unproven)?.settings(body)?;
+            self.proven = true;
             self.next_status = Some(Instant::now());
             return Ok(Step::Settled);
         }

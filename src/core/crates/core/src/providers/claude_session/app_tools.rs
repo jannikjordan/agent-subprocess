@@ -16,9 +16,15 @@ pub(crate) mod session;
 mod tests;
 mod turn;
 
+use crate::account::local_only::admit_start;
+use crate::providers::claude_session::proof::Proof;
+use crate::providers::restrict_launch;
+use crate::system::policy::LocalOnly;
 pub(crate) use calls::ToolEvent;
 pub(crate) use config::{Config, config, session_config};
-pub(crate) use launch::{Needs, Route, discovery, minimum};
+#[cfg(test)]
+pub(crate) use launch::discovery;
+pub(crate) use launch::{Needs, Route, discovery_in, minimum};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -159,7 +165,7 @@ async fn prepare(
     provider: Provider,
     route: Route,
     selection: &ModelSelection,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     config: &Config,
     window: Option<u64>,
     cwd: &Path,
@@ -171,12 +177,13 @@ async fn prepare(
     crate::providers::validate_model_effort(provider, model, effort)?;
     let (mut launch, operand) = launch(config, model, effort);
     super::add_window(&mut launch, window);
+    restrict_launch(&mut launch, local_only);
     let probe = crate::run::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
         provider,
         config.needs(route),
         platform,
-        executable,
+        (executable, local_only),
         (&launch, None),
         probe.path(),
         stop,
@@ -202,6 +209,7 @@ async fn prepare(
         stop,
         deadline,
         &store,
+        local_only,
     )
     .await?;
     let mut command = process::command(&installation.argv, launch.argv());
@@ -359,7 +367,7 @@ pub(crate) async fn run(
         &mut Option<PrivateFile>,
     ),
     writer: &Writer,
-    stop: &Stop,
+    (local_only, stop): (LocalOnly, &Stop),
     deadline: Instant,
 ) -> Result<()> {
     let Prepared {
@@ -370,7 +378,7 @@ pub(crate) async fn run(
         request.provider,
         Route::Run,
         &request.selection,
-        request.executable.as_deref(),
+        (request.executable.as_deref(), local_only),
         config,
         None,
         cwd,
@@ -389,6 +397,7 @@ pub(crate) async fn run(
     let claude = |links| async move {
         let (relay, replies) = connect(config, fence, links, stop, startup).await?;
         verify_store(store, startup).await?;
+        admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
         let mut turn = Turn {
             request,
             writer,
@@ -406,7 +415,8 @@ pub(crate) async fn run(
                 relay,
                 startup,
                 Some(deadline),
-            ),
+            )
+            .proving((local_only != LocalOnly::Off).then(|| Proof::local_only(command))),
             replies,
         };
         let spec = Spec {

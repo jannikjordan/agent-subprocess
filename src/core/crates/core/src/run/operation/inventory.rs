@@ -119,14 +119,14 @@ pub(crate) async fn provider_info_for(
     stop: &Stop,
     deadline: Instant,
 ) -> ProviderInfo {
-    provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
+    let asked = (include_usage, false, LocalOnly::Off);
+    provider_info_with_models(provider, executable, asked, operation, stop, deadline).await
 }
 
 async fn provider_info_with_models(
     provider: Provider,
     executable: Option<&[String]>,
-    include_usage: bool,
-    include_models: bool,
+    (include_usage, include_models, local_only): (bool, bool, LocalOnly),
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -164,6 +164,7 @@ async fn provider_info_with_models(
             operation == Some("auth_with_gui"),
             &mut info,
             executable,
+            local_only,
             stop,
             deadline,
         )
@@ -177,13 +178,13 @@ async fn provider_info_with_models(
             let probes = probe_provider(
                 &mut info,
                 (executable, &help),
-                include_usage,
-                include_models,
+                (include_usage, include_models, local_only),
                 operation,
                 stop,
                 deadline,
             );
-            (CHILD_ENVIRONMENT.scope(folder.environment.clone(), folder.keep(probes)).await, Some(folder))
+            let environment = claude_environment(&folder, provider, local_only);
+            (CHILD_ENVIRONMENT.scope(environment, folder.keep(probes)).await, Some(folder))
         }
         Err(error) => (Err(error), None),
     };
@@ -216,17 +217,30 @@ async fn provider_info_with_models(
         info.feature_checks = Some(json!({operation: facts}));
     }
     if let Some(folder) = folder {
-        let facts = app_tools_facts(&mut info, operation, executable, &help, stop, deadline);
-        CHILD_ENVIRONMENT.scope(folder.environment.clone(), folder.keep(facts)).await;
+        let facts = app_tools_facts(&mut info, operation, (executable, local_only), &help, stop, deadline);
+        CHILD_ENVIRONMENT.scope(claude_environment(&folder, provider, local_only), folder.keep(facts)).await;
     }
     info
+}
+
+/// The bound folder's environment, restricted for Claude in "local only".
+fn claude_environment(
+    folder: &crate::account::folder::Binding,
+    provider: Provider,
+    local_only: LocalOnly,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut environment = folder.environment.clone();
+    if provider == Provider::Claude {
+        crate::providers::restrict_environment(&mut environment, local_only);
+    }
+    environment
 }
 
 /// Facts about the app profile only extend an operation that has its own.
 async fn app_tools_facts(
     info: &mut ProviderInfo,
     operation: Option<&str>,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     help: &HelpCache,
     stop: &Stop,
     deadline: Instant,
@@ -237,17 +251,19 @@ async fn app_tools_facts(
         Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
         _ => None,
     };
+    // App tool sessions are chats, which "local calls only" does not offer.
+    let route = route.filter(|(name, _)| local_only == LocalOnly::Off || *name == "run");
     if let Some((operation, route)) = route
         && let Some(platform) = platform::current()
         && let Some(checks) = &mut info.feature_checks
         && checks[operation].is_object()
     {
         let discover = |named, system_prompt| {
-            Box::pin(claude_session::app_tools::discovery(
+            Box::pin(claude_session::app_tools::discovery_in(
                 provider,
                 claude_session::app_tools::Needs { route, named, system_prompt },
                 platform,
-                executable,
+                (executable, local_only),
                 help.clone(),
                 stop,
                 deadline,
@@ -266,15 +282,14 @@ pub(crate) async fn inventory(
     request: InventoryFrame,
     stop: &Stop,
     start: Instant,
-    _local_only: LocalOnly,
+    local_only: LocalOnly,
 ) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
     let (codex, claude) = tokio::join!(
         provider_info_with_models(
             Provider::Codex,
             request.codex.as_deref(),
-            request.include_usage,
-            request.include_models,
+            (request.include_usage, request.include_models, local_only),
             request.operation.as_deref(),
             stop,
             deadline
@@ -282,8 +297,7 @@ pub(crate) async fn inventory(
         provider_info_with_models(
             Provider::Claude,
             request.claude.as_deref(),
-            request.include_usage,
-            request.include_models,
+            (request.include_usage, request.include_models, local_only),
             if request.operation_facts_v1 {
                 Some("auth_with_gui")
             } else {

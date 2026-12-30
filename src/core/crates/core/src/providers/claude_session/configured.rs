@@ -225,6 +225,8 @@ impl Policy {
             stop,
             deadline,
             false,
+            // The dispatcher refuses configured runs in "local calls only".
+            crate::system::policy::LocalOnly::Off,
         );
         #[cfg(test)]
         let account = crate::account::auth::CONFIGURED_STATUS.scope((), account);

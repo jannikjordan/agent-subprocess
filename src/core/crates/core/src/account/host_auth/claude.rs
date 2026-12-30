@@ -2,6 +2,9 @@
 
 use super::{Action, Codes, Event, Identity, Method, Progress, Request, Snapshot, Status};
 use crate::account::auth::{self, ClaudeAccount};
+use crate::account::local_only::admit_start;
+use crate::providers::{local_only_arguments, restrict_environment};
+use crate::system::policy::LocalOnly;
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
 use crate::run::operation::{self, ProviderInfo};
@@ -92,6 +95,7 @@ struct Context {
     directory: crate::system::platform::TemporaryDirectory,
     store: Store,
     env: Vec<(OsString, OsString)>,
+    local_only: LocalOnly,
 }
 
 struct Bound<'a> {
@@ -102,7 +106,12 @@ struct Bound<'a> {
 }
 
 impl Context {
-    async fn new(action: Action, stop: &Stop, deadline: Instant) -> Result<Self> {
+    async fn new(
+        action: Action,
+        local_only: LocalOnly,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> Result<Self> {
         let directory = operation::probe_directory(Provider::Claude)?;
         let host_cwd = std::env::current_dir()?;
         let mut env = process::restricted_environment();
@@ -143,10 +152,12 @@ impl Context {
         if explicit {
             env.push((STORE.into(), home.as_os_str().into()));
         }
+        restrict_environment(&mut env, local_only);
         Ok(Self {
             directory,
             store,
             env,
+            local_only,
         })
     }
 
@@ -167,7 +178,7 @@ impl Context {
                     self.directory.path(),
                     stop,
                     deadline,
-                    detected,
+                    (detected, self.local_only),
                     async |installation, candidate_deadline| {
                         let commands = installation.declared_commands("auth").await?;
                         let bound = Bound {
@@ -203,6 +214,7 @@ impl Bound<'_> {
             stop,
             deadline,
             Some(&self.context.store),
+            self.context.local_only,
         )
         .await?;
         let auth_source = account.auth_source();
@@ -264,8 +276,10 @@ impl Bound<'_> {
             }
             env
         };
+        let mut arguments = local_only_arguments(self.context.local_only);
+        arguments.extend(["auth", command].map(str::to_owned));
         Spec {
-            argv: process::command(&self.argv, ["auth", command]),
+            argv: process::command(&self.argv, arguments),
             cwd: self.context.directory.path().to_owned(),
             env,
             label,
@@ -279,7 +293,7 @@ pub(super) async fn execute(
     events: &Event<'_>,
     deadline: Instant,
     snapshot: &mut Snapshot,
-    codes: &Codes,
+    (codes, local_only): (&Codes, LocalOnly),
 ) -> Result<()> {
     let gui = request.method == Some(Method::Gui);
     match request.method {
@@ -293,7 +307,7 @@ pub(super) async fn execute(
         _ => {}
     }
     let stop = events.stop;
-    let context = Context::new(id.action, stop, deadline).await?;
+    let context = Context::new(id.action, local_only, stop, deadline).await?;
     let _locks = if id.action != Action::Status {
         Some(claims::auth_mutation(&context.store, stop, deadline).await?)
     } else {
@@ -336,6 +350,8 @@ pub(super) async fn execute(
             } else {
                 AuthProgress::Quiet
             };
+            let directory = bound.context.directory.path();
+            admit_start(local_only, "Claude sign-in", directory, stop, deadline).await?;
             let command = bound.command(id.action, false);
             let result = if request.method == Some(Method::Code) {
                 code::login(command, events, deadline, codes).await
@@ -449,7 +465,7 @@ pub(super) async fn inventory(
     sign_in: bool,
     gui_facts: bool,
     info: &mut ProviderInfo,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     stop: &Stop,
     deadline: Instant,
 ) {
@@ -465,7 +481,7 @@ pub(super) async fn inventory(
         );
     }
     let outcome = async {
-        let context = Context::new(Action::Status, stop, deadline).await?;
+        let context = Context::new(Action::Status, local_only, stop, deadline).await?;
         let selected = context
             .select(
                 executable,

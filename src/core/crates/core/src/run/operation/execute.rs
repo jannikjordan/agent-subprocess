@@ -8,14 +8,22 @@ use crate::providers::{
     config_path, run_launch,
 };
 use crate::rules::evidence::RunOptIn;
+use crate::rules::local_only::refused;
+use crate::system::policy::LocalOnly;
+use crate::providers::claude_session::guarded::Hold;
+use crate::providers::restrict_launch;
 use crate::run::image_input::{self, validator};
 use crate::system::platform::TemporaryDirectory;
-use crate::system::process::{InputGate, Invocation, RecordMode, check_deadline};
+use crate::system::process::{
+    Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline,
+};
+use std::sync::Arc;
+use tokio::time::Instant;
 use crate::wire::protocol::RunEvent;
 use std::path::Path;
 
 use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage, usage_guard};
-use super::held::{send_generation, send_images, send_own_usage};
+use super::held::{admit_prompt, send_generation, send_held, send_images};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
 use super::outcome::{FailureOrder, settle_provider, usable_run_answer};
@@ -43,7 +51,7 @@ pub(super) async fn execute(
     state: &mut RunState<'_>,
     image_route: Option<ImageRoute>,
 ) -> Result<()> {
-    let Run { request, stop, deadline, .. } = run;
+    let Run { request, stop, deadline, local_only, .. } = run;
     // A late frame times out before anything else is checked, so it never
     // reports a settings or path error.
     check_deadline(deadline)?;
@@ -55,12 +63,16 @@ pub(super) async fn execute(
             .map_err(Into::into);
     }
     let mut checked = request::check(request)?;
+    // Images have no held exchange with a proof, so nothing may start one.
+    if local_only != LocalOnly::Off && !request.images.is_empty() {
+        return Err(refused("Image input", "it has no proof before the prompt").into());
+    }
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
         return Box::pin(claude_session::app_tools::run(
             request, config, checked.cwd(),
             (&mut state.decoder, &mut state.auth_source, &mut state.private_file),
-            state.writer, stop, deadline,
+            state.writer, (local_only, stop), deadline,
         )).await;
     }
     let mut prepared = prepare(run, &mut checked, image_route, state).await?;
@@ -76,7 +88,7 @@ async fn prepare<'a>(
     image_route: Option<ImageRoute>,
     state: &mut RunState<'_>,
 ) -> Result<Prepared<'a>> {
-    let Run { request, stop, deadline, cleanup } = run;
+    let Run { request, stop, deadline, cleanup, local_only } = run;
     let selection = match checked.selection() {
         Some(selection) => selection,
         None => match RunLaunch::select(request, false)? {
@@ -100,11 +112,15 @@ async fn prepare<'a>(
         codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
     } else if image_route.is_some() {
         image_launch(request.provider, settings.model, settings.effort, probe.path())?
-    } else if reads_own_usage(request) {
+    } else if reads_own_usage(request) || local_only != LocalOnly::Off {
+        // Only the stream-json input holds the prompt until Claude answered.
         claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
     } else {
         run_launch(settings, checked.cwd(), selection)?
     };
+    if request.provider == Provider::Claude {
+        restrict_launch(&mut launch, local_only);
+    }
     if let Some(max_turns) = request.max_turns {
         crate::rules::turn_limit::add_to_launch(&mut launch, max_turns);
     }
@@ -145,11 +161,21 @@ async fn exchange(
 ) -> Result<()> {
     let (plan, usage) = cleared.into_parts();
     let settled = match usage {
-        Usage::Claude(policy) => {
-            return Box::pin(send_own_usage(run, *policy, checked.cwd(), state)).await;
+        Usage::Claude(own) => {
+            let (command, policy) = own.into_parts();
+            let readings = Arc::clone(&policy.readings);
+            let hold = Hold::Usage(Box::new(policy));
+            let held = (command, hold, readings);
+            return Box::pin(send_held(run, held, checked.cwd(), state)).await;
         }
         Usage::Open(settled) => settled,
     };
+    if run.local_only != LocalOnly::Off && run.request.provider == Provider::Claude {
+        let (command, mut admit, readings) = admit_prompt(run, settled);
+        let gate: InputGate = Box::new(move || admit());
+        let held = (command, Hold::Gate(gate), readings);
+        return Box::pin(send_held(run, held, checked.cwd(), state)).await;
+    }
     let probe = prepared.probe.path();
     match (checked.generation(), prepared.media.as_deref()) {
         (Some(destination), media) => {
@@ -189,18 +215,31 @@ async fn send_plain(
         records: if request.native_web_search { RecordMode::StrictJson } else { RecordMode::Json },
         label: hook_label!("run"),
     };
-    let mut on_record = |record: &[u8]| {
-        if state.schema.is_some() {
-            state.record_schema(record, stop, deadline)
-        } else {
-            state.record(record)
-        }
-    };
+    let mut on_record = |record: &[u8]| run_record(state, record, stop, deadline);
     let exit = crate::system::process::run_child_gated(
         invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
     ).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
-    let exit = exit?;
+    settle_plain(run, state, exit?).await
+}
+
+/// One output record of a run whose prompt is the whole input.
+pub(super) fn run_record(
+    state: &mut RunState<'_>,
+    record: &[u8],
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<Reply, Failure> {
+    if state.schema.is_some() {
+        state.record_schema(record, stop, deadline)
+    } else {
+        state.record(record)
+    }
+}
+
+/// Judge how a CLI that got such a prompt ended.
+pub(super) async fn settle_plain(run: Run<'_>, state: &mut RunState<'_>, exit: Exit) -> Result<()> {
+    let Run { request, stop, deadline, .. } = run;
     let decoder = &state.decoder;
     if let Some(schema) = &mut state.schema {
         state.structured_output = Some(

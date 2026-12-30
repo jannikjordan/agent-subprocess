@@ -292,7 +292,7 @@ pub(crate) async fn run(
     stop: &Stop,
     start: Instant,
     codes: Codes,
-    _local_only: LocalOnly,
+    local_only: LocalOnly,
 ) {
     let events = Event {
         identity: &id,
@@ -328,7 +328,8 @@ pub(crate) async fn run(
                     .await
                 }
                 Provider::Claude => {
-                    claude::execute(&id, request, &events, deadline, &mut snapshot, &codes).await
+                    let given = (&codes, local_only);
+                    claude::execute(&id, request, &events, deadline, &mut snapshot, given).await
                 }
             }
         }
@@ -430,7 +431,7 @@ async fn select<'a, T>(
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
-    detected: &mut Detection,
+    (detected, local_only): (&mut Detection, LocalOnly),
     mut qualify: impl AsyncFnMut(Installation<'a>, Instant) -> Result<T>,
 ) -> Result<T> {
     let platform = operation::check_platform()?;
@@ -475,7 +476,8 @@ async fn select<'a, T>(
                 stop,
                 candidate_deadline,
                 HelpCache::default(),
-            );
+            )
+            .local_only(local_only);
             let (version, failure) = installation.auth_version(minimum(provider)).await?;
             facts.version = version;
             if let Some(failure) = failure {
@@ -556,13 +558,15 @@ pub(crate) async fn inventory(
     gui_facts: bool,
     info: &mut operation::ProviderInfo,
     executable: Option<&[String]>,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
 ) {
     match info.provider {
         Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
         Provider::Claude => {
-            claude::inventory(sign_in, gui_facts, info, executable, stop, deadline).await
+            let given = (executable, local_only);
+            claude::inventory(sign_in, gui_facts, info, given, stop, deadline).await
         }
     }
 }
