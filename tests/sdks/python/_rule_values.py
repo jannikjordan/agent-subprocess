@@ -234,6 +234,8 @@ def scenario(provider: str, cli: dict) -> dict:
         account = CODEX_ACCOUNT if signed_in else {"account": None, "requiresOpenaiAuth": True}
         result["run"] = {"steps": [READ_PROMPT, *ANSWER]}
     result["account"] = {"result": account}
+    if provider == "claude":
+        result["account"]["report_config_dir"] = True
     if cli.get("omit_help"):
         result["help"] = {"raw": "Usage: synthetic\n"}
     return result
@@ -244,16 +246,23 @@ def observations_name(observe: str, provider: str) -> str:
     return f"{observe}.{provider}.observations.jsonl"
 
 
-def executables(root: Path, fake: Path, cli: dict | None, observe: str) -> dict:
+def unreported(provider: str, cli: dict) -> dict:
+    """A CLI that names no account folder, so a run that binds a store ends at its sign-in check."""
+    answers = scenario(provider, cli)
+    answers["account"].pop("report_config_dir", None)
+    return answers
+
+
+def executables(root: Path, fake: Path, cli: dict | None, observe: str, answers=scenario) -> dict:
     """The override pair for one CLI variant; a missing variant names no file."""
     result = {}
     for provider in PROVIDERS:
         if cli is None:
             result[provider] = str(root / f"absent-{provider}")
             continue
-        path = root / f"{observe}.{provider}.json"
+        path = root / f"{observe}.{provider}.{answers.__name__}.json"
         # A file of its own: probes of both providers run at once, and on Windows the
         # fake CLI cannot open observations another fake is replacing.
-        write_scenario(path, scenario(provider, cli), observations_name(observe, provider))
+        write_scenario(path, answers(provider, cli), observations_name(observe, provider))
         result[provider] = (str(fake), str(path))
     return result

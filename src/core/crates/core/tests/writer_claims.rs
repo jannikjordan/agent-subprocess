@@ -222,13 +222,9 @@ fn fresh_interactive_claim_matches_restricted_default_store_through_alias() {
     let claim = fixture.claim_file();
     assert!(lock_held(&claim));
 
-    // Both HOME and XDG_STATE_HOME differ. The restricted launch omits its
+    // Both HOME and XDG_STATE_HOME differ. The restricted launch sets no
     // override and writes to the default store that the alias points to.
-    let restricted = fixture.run(
-        "restricted",
-        false,
-        &[override_store(&fixture.dir("other-store"))],
-    );
+    let restricted = fixture.run("restricted", false, &[]);
     assert_eq!(
         finish(&restricted)["result"]["error"]["code"],
         "session_busy"

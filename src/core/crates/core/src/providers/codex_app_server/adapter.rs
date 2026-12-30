@@ -131,10 +131,7 @@ async fn prepare_with(
             .map_err(Error::into_failure)?;
     }
     let environment = request.environment.clone();
-    let store = Store::new(
-        Provider::Codex,
-        Provider::Codex.store(&environment, Path::new(&request.cwd)),
-    );
+    let store = crate::account::folder::store(Provider::Codex, &environment, Path::new(&request.cwd));
     #[cfg(test)]
     let store = if configured && crate::session::one_turn::fixture_enabled() {
         store.with_fixture_namespace(PathBuf::from(&request.cwd))

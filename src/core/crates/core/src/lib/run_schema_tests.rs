@@ -1938,6 +1938,10 @@ async fn a_guard_without_live_evidence_starts_nothing() {
 
 /// Claude's own record next to the store that its status reports.
 fn write_claude_state(fake: &Fake, change: impl FnOnce(&mut Value)) {
+    write_claude_record(&fake.root.path().join(".claude.json"), change);
+}
+
+fn write_claude_record(path: &std::path::Path, change: impl FnOnce(&mut Value)) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let mut state = json!({
         "projects":{"/synthetic":{"history":[]}},
@@ -1949,7 +1953,6 @@ fn write_claude_state(fake: &Fake, change: impl FnOnce(&mut Value)) {
             "utilization":{"five_hour":null,"seven_day":{"utilization":40,"resets_at":"2031-01-01T00:00:00Z"}}},
     });
     change(&mut state);
-    let path = fake.root.path().join(".claude.json");
     let partial = path.with_extension("partial");
     fs::write(&partial, state.to_string()).unwrap();
     fs::rename(partial, path).unwrap();
@@ -1995,14 +1998,53 @@ async fn drive_guarded_claude<C: Future<Output = ()>>(
     wait: Duration,
     control: impl FnOnce(mpsc::Sender<Inbound>, Writer) -> C,
 ) -> Value {
+    let env = guarded_environment(fake);
+    process::CHILD_ENVIRONMENT.scope(env,
+        crate::providers::claude_session::guarded::TEST_RECORD_WAIT.scope(wait,
+            with_guard_route(drive(request, vec![], control)))).await
+}
+
+fn guarded_environment(fake: &Fake) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env = crate::providers::child_environment();
     env.retain(|(key, _)| key != "HOME" && key != "USERPROFILE");
     for name in ["HOME", "USERPROFILE"] {
         env.push((name.into(), fake.root.path().into()));
     }
+    env
+}
+
+/// The result of a guarded run whose record `write` places, with or without
+/// `CLAUDE_CONFIG_DIR` naming the default folder.
+async fn guarded_with_record(configured: bool, policy: &str, write: impl FnOnce(&std::path::Path)) -> Value {
+    let (fake, mut request) = guarded_claude(|_| ());
+    write(fake.root.path());
+    request.usage_guard = guard(r#"{"weekly":80}"#, policy);
+    let mut env = guarded_environment(&fake);
+    if configured {
+        env.push(("CLAUDE_CONFIG_DIR".into(), fake.root.path().join(".claude").into()));
+    }
     process::CHILD_ENVIRONMENT.scope(env,
-        crate::providers::claude_session::guarded::TEST_RECORD_WAIT.scope(wait,
-            with_guard_route(drive(request, vec![], control)))).await
+        crate::providers::claude_session::guarded::TEST_RECORD_WAIT.scope(Duration::ZERO,
+            with_guard_route(drive(request, vec![], |_, _| ready(()))))).await
+}
+
+#[tokio::test]
+async fn guarded_claude_run_reads_the_record_inside_a_configured_folder() {
+    fn inside(root: &std::path::Path) -> std::path::PathBuf { root.join(".claude/.claude.json") }
+    fn beside(root: &std::path::Path) -> std::path::PathBuf { root.join(".claude.json") }
+    fn unused(state: &mut Value) { state.as_object_mut().unwrap().remove("cachedUsageUtilization"); }
+    let found = guarded_with_record(true, "refuse", |root| write_claude_record(&inside(root), |_| ())).await;
+    assert_eq!(found["status"], "succeeded", "{found}");
+    for policy in ["refuse", "allow"] {
+        // Without a record in the folder the run behaves like that of a new account,
+        // whatever an earlier run left beside it.
+        let fresh = guarded_with_record(false, policy, |_| ()).await;
+        let moved = guarded_with_record(true, policy, |root| write_claude_record(&beside(root), |_| ())).await;
+        assert_eq!(moved["error"], fresh["error"], "{policy}");
+        let fresh = guarded_with_record(false, policy, |root| write_claude_record(&beside(root), unused)).await;
+        let empty = guarded_with_record(true, policy, |root| write_claude_record(&inside(root), unused)).await;
+        assert_eq!(empty["error"], fresh["error"], "{policy}");
+    }
 }
 
 fn prompts(fake: &Fake) -> usize {

@@ -1240,6 +1240,7 @@ fn signed_in(script: &mut Value) {
     script["account"]["result"] = json!({
         "loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max",
     });
+    script["account"]["report_config_dir"] = json!(true);
 }
 
 fn inventory(work: &Workspace, claude: Value) -> Value {

@@ -43,7 +43,8 @@ Every `exec` launch passes `--ignore-rules`. User and project execpolicy `.rules
 ### Restricted profiles
 
 - `prompt_only` disables shell access and other host integrations. Codex
-  runs without the user config. The wrapper refuses workspaces with project
+  runs without the user config of its
+  [account folder](discovery-and-versions.md#account-folder). The wrapper refuses workspaces with project
   `.codex` configuration so it can avoid loading their hooks or tool servers.
 - Both restricted profiles pass `features.image_generation=false`. Only an
   [image generation run](native-tools.md#codex-image-generation) passes `true`, in its own

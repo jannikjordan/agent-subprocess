@@ -11,7 +11,6 @@ use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
-use crate::system::claims::Store;
 use crate::system::platform;
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
 use crate::system::process::{command, restricted_environment};
@@ -243,7 +242,7 @@ async fn command_line(
     if let Session::Resume(id) = prepared.session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
-        let store = Store::new(provider, provider.store(&restricted_environment(), cwd));
+        let store = crate::account::folder::store(provider, &restricted_environment(), cwd);
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let mut command = command(argv, prepared.launch.argv());

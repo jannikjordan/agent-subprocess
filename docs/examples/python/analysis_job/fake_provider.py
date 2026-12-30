@@ -1,6 +1,7 @@
 """Act as either official executable for the offline example."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -9,12 +10,18 @@ SUMMARY = {"action": "display", "summary": ANSWER}
 SESSION = "00000000-0000-4000-8000-000000000001"
 
 
+def account_folder(variable: str, default: str) -> str:
+    """The folder the CLI uses, which the real CLIs report."""
+    return os.environ.get(variable) or str(Path.home() / default)
+
+
 def account_status(provider: str) -> bool:
     """Answer the CLI subscription preflight using synthetic data."""
     if provider == "codex" and sys.argv[2:3] == ["app-server"]:
         initialize = json.loads(sys.stdin.readline())
         assert initialize["params"]["clientInfo"]["name"] == "agent_subprocess"
-        print(json.dumps({"id": initialize["id"], "result": {}}), flush=True)
+        result = {"codexHome": account_folder("CODEX_HOME", ".codex")}
+        print(json.dumps({"id": initialize["id"], "result": result}), flush=True)
         assert json.loads(sys.stdin.readline())["method"] == "initialized"
         request = json.loads(sys.stdin.readline())
         assert request["method"] == "account/read"
@@ -40,6 +47,7 @@ def account_status(provider: str) -> bool:
                     "authMethod": "claude.ai",
                     "apiProvider": "firstParty",
                     "subscriptionType": "max",
+                    "configDirectory": account_folder("CLAUDE_CONFIG_DIR", ".claude"),
                 }
             )
         )

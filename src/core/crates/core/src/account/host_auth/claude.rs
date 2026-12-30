@@ -133,7 +133,7 @@ impl Context {
         process::before_stop(prepare, stop, deadline).await??;
         let home = store.bound_path().unwrap_or(&home);
         if home.to_str().is_none() {
-            return Err(Failure::unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
+            crate::account::folder::require_unicode(Provider::Claude, home.as_os_str())?;
         }
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(STORE));
         // The default store is not exported: on macOS Claude Code keys its keychain

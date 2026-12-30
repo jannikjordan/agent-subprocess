@@ -145,10 +145,7 @@ pub(crate) async fn prepare(
             .await
             .map_err(Error::into_failure)?;
     }
-    let store = Store::new(
-        Provider::Claude,
-        Provider::Claude.store(&request.environment, cwd),
-    );
+    let store = crate::account::folder::store(Provider::Claude, &request.environment, cwd);
     #[cfg(test)]
     let store = if policy.is_some() {
         store.with_fixture_namespace(PathBuf::from(&request.cwd))

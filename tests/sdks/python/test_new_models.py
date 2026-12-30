@@ -34,7 +34,8 @@ def named(launch, flag):
 class NewModelTest(NativeSessionCase):
     def signed_in_claude(self, **sections):
         """A Claude whose account check the runs and lists outside a chat pass."""
-        return {"version": CLAUDE_VERSION, "account": {"result": CLAUDE_ACCOUNT}, **sections}
+        account = {"result": CLAUDE_ACCOUNT, "report_config_dir": True}
+        return {"version": CLAUDE_VERSION, "account": account, **sections}
 
     def claude_run(self, reported):
         steps = [

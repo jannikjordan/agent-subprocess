@@ -86,6 +86,7 @@ Both commands print the expected answer on stdout:
 | stderr (stream mode) | Progress and available answer updates |
 
 The fixtures check that Python passes the prompt file contents to the provider subprocess.
+Like the real CLIs, the fake reports which account folder it uses.
 
 Run the smoke test to check both provider fixtures in both modes.
 

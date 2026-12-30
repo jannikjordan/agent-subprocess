@@ -117,7 +117,11 @@ def main() -> int:
                 for part in os.environ["PYTHONPATH"].split(os.pathsep)
             )
         environment["AGENT_SUBPROCESS_FAKE_CORE"] = str(validator)
-        environment.update(CODEX_HOME=str(root / ".codex"), CLAUDE_CONFIG_DIR=str(root / ".claude"))
+        folders = {"CODEX_HOME": root / ".codex", "CLAUDE_CONFIG_DIR": root / ".claude"}
+        for folder in folders.values():
+            # A run refuses a Codex folder that does not exist.
+            folder.mkdir()
+        environment.update({name: str(folder) for name, folder in folders.items()})
         with patch.dict(os.environ, environment):
             try:
                 suite = load(examples)

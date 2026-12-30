@@ -36,6 +36,8 @@ Screen in this order, deduplicating canonical paths.
 | 3 | Local `.claude/settings.local.json` at workspace, Git root and main checkout |
 
 Relative roots and ambiguous Git/worktree pointers refuse. No Git process starts.
+A configured folder without links reaches the CLI in the
+[spelling of sign-in](discovery-and-versions.md#account-folder).
 
 Claude Code resolves `active_config` and `configs/<profile>.json` in its
 Anthropic configuration directory. The scanner leaves those files unopened and
