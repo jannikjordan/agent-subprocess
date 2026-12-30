@@ -2078,10 +2078,10 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                                     # The deadline passes only now: a core still starting when the
                                     # watchdog expires is a `core_error`, and a slow start is not
                                     # what these cases are about.
-                                    # Later than the hello even within one clock tick: a deadline
-                                    # ordered before it ends the core as a failed handshake.
-                                    facts = sign_in._transport._facts
-                                    facts.deadline = facts.hello_at[0] + 0.1
+                                    # Still ahead, so that the timers run, and later than the hello
+                                    # even within one clock tick: a deadline ordered before it ends
+                                    # the core as a failed handshake.
+                                    sign_in._transport._facts.deadline = asyncio.get_running_loop().time() + 0.1
                                     sign_in._transport._evaluate()
                             result = await sign_in.wait()
                             if mode.endswith("timeout"):
