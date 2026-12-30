@@ -3,8 +3,7 @@
 import asyncio
 import json
 from contextvars import ContextVar
-from dataclasses import asdict, replace
-from contextlib import contextmanager
+from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -22,19 +21,6 @@ COMMANDS = {
 }
 METADATA = {"kind", "session_ref", "provider", "sequence", "turn_id"}
 _command_name = ContextVar("script_command", default=None)
-
-
-@contextmanager
-def legacy_event_stream():
-    """Exercise queue-and-reserve compatibility without selecting event credit."""
-    from agent_subprocess._transport.core_transport import CoreTransport
-    original = CoreTransport._on_hello
-    def legacy_hello(transport, hello):
-        hello = replace(hello, features=tuple(name for name in hello.features
-                                             if name != "interactive_event_credit"))
-        original(transport, hello)
-    with patch.object(CoreTransport, "_on_hello", legacy_hello):
-        yield
 
 
 def scripted_id():

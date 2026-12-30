@@ -144,7 +144,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     def event(sequence, kind, text):
                         return dict(type='event', run_id='d', provider=provider, sequence=sequence, kind=kind, text=text)
                     steps = [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*CURRENT, 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=list(CURRENT))},
                         *checked_steps('d', True),
                         {'read_stdin': {'lines': 1}},
                         {'emit': event(1, 'answer_delta', 'Answer')},

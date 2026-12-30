@@ -156,34 +156,28 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                 self.assertEqual(result.error.code, code)
                 self.assertEqual(result.error.message, message)
 
-    async def test_reply_inside_iteration_requires_only_manual_wire_bit(self):
-        await self.reply_case(False)
-
     async def test_configured_credit_reply_and_barrier(self):
-        await self.reply_case(True, usage=True)
+        await self.reply_case(usage=True)
 
     async def test_configured_tool_only_result_preserves_the_approval_receipt(self):
-        await self.reply_case(True, text='')
+        await self.reply_case(text='')
 
-    async def reply_case(self, credited, text='Answer', usage=False):
+    async def reply_case(self, text='Answer', usage=False):
         for provider in ('claude', 'codex'):
             with self.subTest(provider=provider):
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
-                    features = [*CURRENT, *(['interactive_event_credit'] if credited else [])]
                     steps = [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=features)},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=list(CURRENT))},
                         *checked_steps(RUN, True),
                         {'read_stdin': {'lines': 1}},
                         {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
-                        {'read_stdin': {'lines': 1}},
+                        {'read_stdin': {'lines': 2}},  # the credit and the reply
                         {'emit': control(provider, 2, 'approval_resolved', request_id='a1', reason='answered', decision='allow')},
                         {'emit': control(provider, 3, 'command_result', command_id='reply', outcome='accepted', error=None)},
                     ]
-                    if credited:
-                        steps[5]['read_stdin']['lines'] = 2
-                        steps.append({'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
+                    steps.append({'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
                     if text:
                         steps.append({'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text=text)})
                     summaries = {'usage_summary': {'turns': 1}} if usage else {}

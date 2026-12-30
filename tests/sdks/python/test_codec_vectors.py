@@ -35,8 +35,7 @@ def _decoder(context):
         decoder = InboundFrames(context.get("run_id"), context.get("provider"), opted)
     if context.get("start", "after_open") == "after_open":
         decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT}).encode())
-    if operation == "session" and context.get("event_credit"):
-        decoder.select_credit(True)
+    if operation == "session":
         for command in context.get("sent_commands", []):
             decoder.command_sent(command["command_id"], command["closing"])
     return decoder

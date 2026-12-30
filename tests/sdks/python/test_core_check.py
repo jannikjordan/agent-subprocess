@@ -215,9 +215,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
         base = len(controlled().payload(None)[0])
         opted = base + len(',"run_usage":true') + len(',"tool_inventory":true')
         for name, limit, lane in (("an opt-in", base, False), ("the event window", opted, True)):
-            credit = {"features": [*CURRENT, "interactive_event_credit"]}
-            with self.subTest(name), patch.object(_handshake, "MAX_OUTBOUND_FRAME_BYTES", limit), \
-                    patch.dict(_HELLO, credit):
+            with self.subTest(name), patch.object(_handshake, "MAX_OUTBOUND_FRAME_BYTES", limit):
                 transport = self.transport(_LINE, checked(control_lane=lane), {"sleep_ms": 60000},
                                            run=controlled(), watchdog_seconds=0.5)
                 self.assertEqual((await asyncio.wait_for(transport.result(), BOUND)).result.status, "failed")

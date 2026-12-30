@@ -27,7 +27,7 @@ def frame(executable=None, **settings) -> dict:
     fields = {"provider": "codex", "cwd": WORK, "workspace_trusted": True, **settings}
     operation = SessionOperation("s1", SessionRequest(**fields), executable)
     operation.check_frame()  # reads the settings once, as before every chat
-    return json.loads(operation.frame().legacy)
+    return json.loads(operation.frame())
 
 
 class ChatFrameShapeTest(unittest.TestCase):

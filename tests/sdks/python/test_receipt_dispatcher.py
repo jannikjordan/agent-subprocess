@@ -175,7 +175,6 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess._codec.session import SessionFrames
         from agent_subprocess._protocol_tables import RECEIPT_FRAMES
         decoder = SessionFrames("s", "codex")
-        decoder.select_credit(True)
         self.transport.session_command_sent = decoder.command_sent
         self.transport.writable.set()
         suffix_written = asyncio.Event()
