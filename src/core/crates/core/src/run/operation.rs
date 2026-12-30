@@ -316,7 +316,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         let image_route = new_admission(&request)?;
         let folder = crate::account::folder::environment(request.provider, stop, deadline).await?;
         if request.provider != Provider::Claude {
-            let execution = folder.keep(Box::pin(execute(run, &mut state, image_route)));
+            let execution = folder.keep(execute(run, &mut state, image_route));
             return crate::system::process::CHILD_ENVIRONMENT.scope(folder.environment.clone(), execution).await;
         }
         check_deadline(deadline)?;
@@ -330,7 +330,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             env.push((name.into(), value.into()));
         }
         crate::system::process::CHILD_ENVIRONMENT
-            .scope(env, folder.keep(Box::pin(execute(run, &mut state, image_route))))
+            .scope(env, folder.keep(execute(run, &mut state, image_route)))
             .await
     };
     let outcome = if guarded {

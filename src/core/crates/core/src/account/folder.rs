@@ -27,35 +27,52 @@ pub(crate) fn unbound(provider: Provider) -> Failure {
     })
 }
 
+/// One operation's store, and whether its folder existed when it was bound.
+#[derive(Clone)]
+struct Bound {
+    provider: Provider,
+    store: Store,
+    existed: bool,
+}
+
 tokio::task_local! {
-    static BOUND: (Provider, Store);
+    static BOUND: Bound;
 }
 
 /// The launch environment of one operation and the folder it is bound to.
 pub(crate) struct Binding {
     pub(crate) environment: Vec<(OsString, OsString)>,
-    store: Option<(Provider, Store)>,
+    bound: Option<Bound>,
 }
 
 impl Binding {
-    /// Run an operation with this store for its checks and claims.
-    pub(crate) async fn keep<T>(&self, operation: impl Future<Output = T>) -> T {
-        match &self.store {
-            Some(store) => BOUND.scope(store.clone(), operation).await,
-            None => operation.await,
+    /// Run an operation with this store for its checks and claims. The future is
+    /// boxed at once, so the callers on a small stack do not grow with it.
+    pub(crate) fn keep<T, F: Future<Output = T>>(&self, operation: F) -> impl Future<Output = T> + use<T, F> {
+        let operation = Box::pin(operation);
+        let bound = self.bound.clone();
+        async move {
+            match bound {
+                Some(bound) => BOUND.scope(bound, operation).await,
+                None => operation.await,
+            }
         }
     }
 
     /// Run a chat's preparation: its version and help probes get the folder too,
     /// which the restricted environment leaves out. A scope already set wins.
-    pub(crate) async fn probing<T>(&self, probes: impl Future<Output = T>) -> T {
+    pub(crate) fn probing<T, F: Future<Output = T>>(&self, probes: F) -> impl Future<Output = T> + use<T, F> {
         let set = self.environment.iter().any(|(name, _)| {
             [Provider::Claude, Provider::Codex].iter().any(|provider| provider.is_store_variable(name))
         });
-        if set && CHILD_ENVIRONMENT.try_with(|_| ()).is_err() {
-            CHILD_ENVIRONMENT.scope(self.environment.clone(), self.keep(probes)).await
-        } else {
-            self.keep(probes).await
+        let environment =
+            (set && CHILD_ENVIRONMENT.try_with(|_| ()).is_err()).then(|| self.environment.clone());
+        let kept = self.keep(probes);
+        async move {
+            match environment {
+                Some(environment) => CHILD_ENVIRONMENT.scope(environment, kept).await,
+                None => kept.await,
+            }
         }
     }
 }
@@ -65,16 +82,16 @@ impl Binding {
 /// Claude Code finds its login by it.
 pub(crate) async fn environment(provider: Provider, stop: &Stop, deadline: Instant) -> Result<Binding> {
     let mut environment = restricted_environment();
-    let mut store = None;
+    let mut bound = None;
     if CHILD_ENVIRONMENT.try_with(|_| ()).is_err() {
         let host: Vec<_> = platform::environment().into_iter().collect();
         if let Some(folder) = provider.configured_folder(&host) {
-            let (bound, path) = bind(provider, folder, stop, deadline).await?;
+            let (found, path) = bind(provider, folder, stop, deadline).await?;
             environment.push((provider.store_variable().into(), path));
-            store = Some((provider, bound));
+            bound = Some(found);
         }
     }
-    Ok(Binding { environment, store })
+    Ok(Binding { environment, bound })
 }
 
 /// Resolve a chat's folder once, before its probes, so that they and the session
@@ -86,16 +103,16 @@ pub(crate) async fn chat(
     deadline: Instant,
 ) -> Binding {
     let mut environment = restricted_environment();
-    let mut store = None;
+    let mut bound = None;
     if let Some(mut folder) = provider.configured_folder(session) {
-        if let Ok((bound, path)) = bind(provider, folder.clone(), stop, deadline).await {
+        if let Ok((found, path)) = bind(provider, folder.clone(), stop, deadline).await {
             replace(provider, session, &path);
             folder = path;
-            store = Some((provider, bound));
+            bound = Some(found);
         }
         environment.push((provider.store_variable().into(), folder));
     }
-    Binding { environment, store }
+    Binding { environment, bound }
 }
 
 fn replace(provider: Provider, environment: &mut [(OsString, OsString)], folder: &OsStr) {
@@ -106,25 +123,27 @@ fn replace(provider: Provider, environment: &mut [(OsString, OsString)], folder:
     }
 }
 
+fn current(provider: Provider) -> Option<Bound> {
+    BOUND.try_with(Clone::clone).ok().filter(|bound| bound.provider == provider)
+}
+
 /// The store this operation was bound to when it began.
 pub(crate) fn bound_store(provider: Provider) -> Option<Store> {
-    BOUND
-        .try_with(|(bound, store)| (*bound == provider).then(|| store.clone()))
-        .ok()
-        .flatten()
+    current(provider).map(|bound| bound.store)
 }
 
 /// The store for claims and adapters: the bound one, else the one `environment`
-/// names. A folder that does not exist yet keeps their own first-use rules.
+/// names. A folder that did not exist yet keeps their own first-use rules.
 pub(crate) fn store(provider: Provider, environment: &[(OsString, OsString)], cwd: &Path) -> Store {
-    bound_store(provider)
-        .filter(|store| !store.is_first_use())
+    current(provider)
+        .filter(|bound| bound.existed)
+        .map(|bound| bound.store)
         .unwrap_or_else(|| Store::new(provider, provider.store(environment, cwd)))
 }
 
 /// The folder as sign-in exports it: absolute from the core's working directory,
 /// with links followed. A folder that sign-in refuses is refused.
-async fn bind(provider: Provider, folder: OsString, stop: &Stop, deadline: Instant) -> Result<(Store, OsString)> {
+async fn bind(provider: Provider, folder: OsString, stop: &Stop, deadline: Instant) -> Result<(Bound, OsString)> {
     require_unicode(provider, &folder)?;
     let variable = [(provider.store_variable().into(), folder)];
     let path = provider
@@ -138,13 +157,14 @@ async fn bind(provider: Provider, folder: OsString, stop: &Stop, deadline: Insta
             Provider::Claude => binding.bind_claude_auth(true, true),
             Provider::Codex => binding.bind(false, false),
         }
-        .map_err(|_| unbound(provider))
+        .map_err(|_| unbound(provider))?;
+        Ok::<_, Failure>(binding.bound_path().is_some_and(Path::is_dir))
     });
-    process::before_stop(bind, stop, deadline).await??;
+    let existed = process::before_stop(bind, stop, deadline).await??;
     let folder = store.bound_path().ok_or_else(|| unbound(provider))?;
     require_unicode(provider, folder.as_os_str())?;
     let folder = folder.as_os_str().to_owned();
-    Ok((store, folder))
+    Ok((Bound { provider, store, existed }, folder))
 }
 
 /// The store that the CLI of a restricted launch must report, when the app set one.
