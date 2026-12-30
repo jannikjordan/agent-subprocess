@@ -263,7 +263,10 @@ impl Claude {
 }
 
 /// The hook label of the store check before the next process.
-fn store_stage(probe: &Option<handoff::Probe>, generation: u64) -> &'static str {
+fn store_stage(
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] probe: &Option<handoff::Probe>,
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] generation: u64,
+) -> &'static str {
     hook_label!(if probe.is_some() {
         "claude-store-probe"
     } else if generation == 1 {
