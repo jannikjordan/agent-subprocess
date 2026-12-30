@@ -242,6 +242,10 @@ fn fork_exec(exec: &Exec) -> io::Result<libc::pid_t> {
 
 /// What a forked child leaves the core to watch it with.
 struct Forked {
+    #[cfg(target_os = "macos")]
+    descendants: Option<darwin_descendants::Descendants>,
+    #[cfg(target_os = "macos")]
+    pipe_observation_failed: Option<bool>,
     terminal: Option<controlling_terminal::Console>,
     pid: libc::pid_t,
     slot: usize,
@@ -250,19 +254,12 @@ struct Forked {
     exits: Option<Signal>,
 }
 
-fn tree(spec: &Spec, mode: StdioMode, forked: Forked) -> Tree {
+fn tree(spec: &Spec, forked: Forked) -> Tree {
     Tree {
         #[cfg(target_os = "macos")]
-        descendants: matches!(
-            mode,
-            StdioMode::Terminal
-                | StdioMode::GuiAuth
-                | StdioMode::ObservedPipes
-                | StdioMode::ObservedNull
-        )
-        .then(darwin_descendants::Descendants::default),
+        descendants: forked.descendants,
         #[cfg(target_os = "macos")]
-        pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
+        pipe_observation_failed: forked.pipe_observation_failed,
         terminal: forked.terminal,
         pid: forked.pid,
         slot: Some(forked.slot),
@@ -336,6 +333,17 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child
     // The tree owns the reserved slot from here on.
     std::mem::forget(reservation);
     let forked = Forked {
+        #[cfg(target_os = "macos")]
+        descendants: matches!(
+            mode,
+            StdioMode::Terminal
+                | StdioMode::GuiAuth
+                | StdioMode::ObservedPipes
+                | StdioMode::ObservedNull
+        )
+        .then(darwin_descendants::Descendants::default),
+        #[cfg(target_os = "macos")]
+        pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
         terminal,
         pid,
         slot,
@@ -347,6 +355,6 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child
         stdin,
         stdout,
         stderr,
-        tree: tree(spec, mode, forked),
+        tree: tree(spec, forked),
     })
 }
