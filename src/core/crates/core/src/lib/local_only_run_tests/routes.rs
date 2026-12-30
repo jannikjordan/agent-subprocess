@@ -171,7 +171,7 @@ async fn route_reports() {
 
 /// The guard reads the account from the first answer and asks for the usage
 /// after the proof.
-pub(super) fn guard_script(script: &mut Vec<Value>) {
+fn guard_script(script: &mut Vec<Value>) {
     let ready = script.iter_mut()
         .find(|step| step["send"]["response"]["request_id"] == "initialize")
         .unwrap();

@@ -222,7 +222,6 @@ impl Admitted<'_> {
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,
-                    chat: state.chat.clone(),
                 };
                 Usage::Claude(Box::new(OwnUsage { command, policy }))
             }

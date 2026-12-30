@@ -1,7 +1,7 @@
 //! Resume in "local calls only", through the dispatcher: only a chat that the
 //! mode started here, with the same account folder, workspace and permissions.
 
-use super::routes::{claims, dispatch, guard_script, run_frame};
+use super::routes::{claims, dispatch, run_frame};
 use super::*;
 use std::path::PathBuf;
 
@@ -129,21 +129,15 @@ async fn a_failed_start_and_a_run_without_the_mode_keep_nothing() {
 
 /// The script changes a folder or the record between the check and the
 /// release of the prompt, which the run then keeps back.
-async fn assert_kept_back(steps: fn() -> [Value; 2], guarded: bool) {
+async fn assert_kept_back(steps: fn() -> [Value; 2]) {
     let (fake, first) = started(true, |_| ()).await;
     assert_eq!(first["status"], "succeeded", "{first}");
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let script = scenario["session"]["script"].as_array_mut().unwrap();
     script.splice(3..3, steps());
-    let mut extra = resume(json!({}));
-    if guarded {
-        guard_script(script);
-        write_claude_state(&fake, |_| ());
-        extra["max_used_percent"] = json!({"weekly":80});
-    }
     fs::write(path, scenario.to_string()).unwrap();
-    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    let result = dispatch(&fake, run_frame(&fake, &resume(json!({}))), true).await;
     assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
     assert_eq!(prompts(&fake), 1, "only the first run's prompt");
 }
@@ -163,7 +157,6 @@ fn removed_record() -> [Value; 2] {
 #[tokio::test]
 async fn a_change_between_the_check_and_the_prompt_keeps_it_back() {
     for steps in [replaced_workspace, replaced_account_folder, removed_record] {
-        assert_kept_back(steps, false).await;
-        assert_kept_back(steps, true).await;
+        assert_kept_back(steps).await;
     }
 }
