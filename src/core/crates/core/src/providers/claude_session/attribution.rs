@@ -75,11 +75,20 @@ pub(super) struct Attribution {
     pub(super) init_by: Option<Instant>,
     /// The interrupt before an unassigned user turn fails.
     pub(super) failing: Option<Failing>,
-    /// The runs of background work that ended in the running turn, and whether
-    /// a result of a main tool came since.
-    inside: Vec<(String, bool)>,
+    /// The runs of background work that ended in the running turn.
+    inside: Vec<Inside>,
+    /// How many such ends were noted so far.
+    ends: u64,
     /// The ID of the main agent's last model request.
     requested: Option<String>,
+}
+
+struct Inside {
+    run: String,
+    /// The count of ends with this one.
+    end: u64,
+    /// The turn that got a result of a main tool which arrived since.
+    result_in: Option<u64>,
 }
 
 pub(super) struct Failing {
@@ -135,13 +144,24 @@ impl Attribution {
     /// Background work ended while a turn runs.
     pub(super) fn ended_inside(&mut self, run: &str) {
         if self.inside.len() < CAUSES {
-            self.inside.push((run.to_owned(), false));
+            self.ends += 1;
+            self.inside.push(Inside {
+                run: run.to_owned(),
+                end: self.ends,
+                result_in: None,
+            });
         }
     }
 
-    /// The runs whose end the turn took in: a later model request than the
-    /// main tool result that followed the end shows it.
-    pub(super) fn answered_by(&mut self, frame: &Checked) -> Vec<String> {
+    pub(super) fn ends(&self) -> u64 {
+        self.ends
+    }
+
+    /// The runs whose end this turn took in: a later model request than the
+    /// main tool result that followed the end shows it. Called once the frame
+    /// is that turn's, which a held one is only later: what counts as followed
+    /// is still the order of arrival.
+    pub(super) fn answered_by(&mut self, frame: &Checked, turn: u64) -> Vec<String> {
         if frame.kind() != Kind::Reply {
             return Vec::new();
         }
@@ -150,7 +170,11 @@ impl Attribution {
         if frame["type"] == "user" {
             let mut blocks = blocks.into_iter().flatten();
             if blocks.any(|block| block["type"] == "tool_result") {
-                self.inside.iter_mut().for_each(|(_, result)| *result = true);
+                let before = frame.ends_before();
+                self.inside
+                    .iter_mut()
+                    .filter(|inside| inside.end <= before)
+                    .for_each(|inside| inside.result_in = Some(turn));
             }
             return Vec::new();
         }
@@ -162,9 +186,9 @@ impl Attribution {
         self.requested = Some(id.to_owned());
         let (answered, open) = std::mem::take(&mut self.inside)
             .into_iter()
-            .partition::<Vec<_>, _>(|(_, result)| *result);
+            .partition::<Vec<_>, _>(|inside| inside.result_in == Some(turn));
         self.inside = open;
-        answered.into_iter().map(|(run, _)| run).collect()
+        answered.into_iter().map(|inside| inside.run).collect()
     }
 
     /// Note a task record; `turn` is the open user turn.

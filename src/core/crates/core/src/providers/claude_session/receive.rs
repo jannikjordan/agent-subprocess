@@ -27,8 +27,6 @@ impl<'a> Connection<'a> {
         if frame["type"] == "system" && frame["subtype"] == "status" && !self.failed && !closing {
             self.observe_status(&frame)?;
         }
-        // In the order of arrival: a held frame is acted on later.
-        Box::pin(self.observe_answers(&frame)).await?;
         if self.settings.configured.is_some() {
             if let Some(usage) = configured::UsageAuthority::new(
                 self.attested, self.native_id.as_deref(), self.events,
@@ -56,7 +54,8 @@ impl<'a> Connection<'a> {
         let Some(frame) = self.attribute(frame, closing).await? else {
             return self.finish_turn().await;
         };
-        // After the attribution, which says whose turn a spawning call is.
+        // After the attribution, which says whose turn a record is.
+        Box::pin(self.observe_answers(&frame)).await?;
         if self.tracks_agents() {
             self.observe_spawns(&frame);
         }

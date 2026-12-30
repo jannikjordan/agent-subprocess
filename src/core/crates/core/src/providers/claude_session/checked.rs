@@ -30,6 +30,8 @@ pub(super) struct Checked {
     own: bool,
     /// A question whose ID was reused after an answer was written.
     delivered: bool,
+    /// How many background ends in a turn were noted when it arrived.
+    ends_before: u64,
 }
 
 impl Deref for Checked {
@@ -82,7 +84,7 @@ impl Checked {
             Some("system") if own && super::compaction_records::is_record(&frame) => Kind::Compaction,
             _ => Kind::Other,
         };
-        Some(Self { frame, kind, own, delivered: false })
+        Some(Self { frame, kind, own, delivered: false, ends_before: 0 })
     }
 
     pub(super) fn kind(&self) -> Kind {
@@ -100,6 +102,10 @@ impl Checked {
 
     pub(super) fn delivered(&self) -> bool {
         self.delivered
+    }
+
+    pub(super) fn ends_before(&self) -> u64 {
+        self.ends_before
     }
 
     pub(super) fn into_frame(self) -> Value {
@@ -126,6 +132,7 @@ impl Connection<'_> {
         let Some(mut checked) = Checked::of(frame, native, &self.result_ids, relayed) else {
             return Ok(None);
         };
+        checked.ends_before = self.turns.ends();
         // Without the consent a compaction record is any other record, unless
         // `compact()` waits for its verdict.
         if checked.kind == Kind::Compaction && !self.settings.context_events && !self.compacting_on_request() {

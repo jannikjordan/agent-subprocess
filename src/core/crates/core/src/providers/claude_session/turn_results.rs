@@ -38,8 +38,9 @@ impl Connection<'_> {
         // What an `init` opened ends here, whoever's it was.
         self.turns.fresh = false;
         if self.names_open_turn(frame) {
-            self.turns.result();
+            // Held frames are read before the result closes what they show.
             self.claim(true, closing).await?;
+            self.turns.result();
             let silent = self.open_turn()
                 .filter(|turn| !turn.answered && !turn.refused && turn.requested.is_none());
             if let Some(turn) = silent.map(|turn| turn.id)
@@ -51,8 +52,10 @@ impl Connection<'_> {
             return Ok(false);
         }
         if of_background_work(frame) {
+            // As above: held frames first, so that what they show still counts.
+            Box::pin(self.unplaced(closing)).await?;
             self.turns.result();
-            self.finish_cli(frame, closing).await?;
+            Box::pin(self.finish_cli(frame, closing)).await?;
             return Ok(true);
         }
         let open = self.open_turn();
@@ -65,14 +68,14 @@ impl Connection<'_> {
         if open.is_some() && !self.turns.named && unclear {
             if open.is_some_and(|turn| turn.interrupt.is_some()) && aborted(frame) {
                 // The app's own stop covers every turn.
-                self.turns.result();
                 self.claim(true, closing).await?;
+                self.turns.result();
                 return Ok(false);
             }
             if apart {
+                Box::pin(self.unplaced(closing)).await?;
                 self.turns.result();
-                self.unplaced(closing).await?;
-                self.end_cli(outcome(frame), None, Some(frame)).await?;
+                Box::pin(self.end_cli(outcome(frame), None, Some(frame))).await?;
             } else {
                 // Nobody's: it counts once, what ended stays unexplained and
                 // what was granted for its part grants nothing.
@@ -86,10 +89,24 @@ impl Connection<'_> {
         }
         self.turns.result();
         if matches!(self.turns.lane, Lane::Cli(_)) {
-            self.end_cli(outcome(frame), None, Some(frame)).await?;
+            Box::pin(self.end_cli(outcome(frame), None, Some(frame))).await?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// A result of a run that a reset left. Nothing shows whose it is: it ends
+    /// a turn of the CLI's own as interrupted and is nothing to a user turn,
+    /// which its own result, its deadline or the end of the CLI still ends.
+    pub(super) async fn left_result(&mut self, frame: &Checked) -> Result<()> {
+        if !matches!(self.turns.lane, Lane::Cli(_)) {
+            // Held frames and background evidence stay the current turn's.
+            self.consume(frame);
+            return Ok(());
+        }
+        self.turns.fresh = false;
+        self.turns.result();
+        self.end_cli("interrupted", None, Some(frame)).await
     }
 
     /// A result that background work caused ends a turn of the CLI's own.

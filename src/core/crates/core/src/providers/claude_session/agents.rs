@@ -145,18 +145,19 @@ impl Connection<'_> {
     }
 
     /// Tell the driver of each background end that this record shows the
-    /// running turn took into a model request.
+    /// turn it was given to took into a model request.
     pub(super) async fn observe_answers(&mut self, frame: &Checked) -> Result<()> {
         // A record that names another message is not of the turn that runs. No
         // message of a user is that of a turn of the CLI's own.
-        let prompt = match self.turns.cli_turn() {
-            Some(_) => "",
-            None => self.turn.as_ref().map_or("", |turn| turn.prompt_id.as_str()),
+        let (turn, prompt) = match (self.turns.cli_turn(), &self.turn) {
+            (Some(cli), _) => (cli, ""),
+            (None, Some(turn)) => (turn.id, turn.prompt_id.as_str()),
+            (None, None) => return Ok(()),
         };
         if !frame.own() || !self.tracks_agents() || codec::prompt_match(frame, prompt) == Some(false) {
             return Ok(());
         }
-        for run in self.turns.answered_by(frame) {
+        for run in self.turns.answered_by(frame, turn) {
             if let Some((agent, execution)) = self.events.ledger(|l| l.execution_by_run(&run)) {
                 self.events.send(ProviderEvent::AgentAnswered(agent, execution)).await?;
             }
