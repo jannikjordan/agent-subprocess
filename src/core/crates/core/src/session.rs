@@ -14,6 +14,7 @@ mod gate;
 mod lifecycle;
 pub(crate) mod one_turn;
 mod prepare;
+mod provider_events;
 mod request;
 #[cfg(debug_assertions)]
 mod scripted;
