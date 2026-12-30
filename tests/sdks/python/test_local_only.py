@@ -110,6 +110,15 @@ class Refused(unittest.IsolatedAsyncioTestCase):
                                  {(CODE, result.error.message)})
         self.assert_nothing_started()
 
+    async def test_the_check_before_a_run_answers_as_the_start(self):
+        # Codex takes no turn limit, which raises a setting error where the mode is off.
+        request = RunRequest("codex", self.folder, Prompt.text("Hi"), max_turns=1)
+        with self.assertRaises(RunSettingError):
+            await Client(executables=self.executables).run(request)
+        result = await self.client().run(request)
+        self.assertEqual(result.error.code, CODE)
+        self.assert_nothing_started()
+
     async def test_maintenance_and_trust(self):
         client = self.client()
         for provider in PROVIDERS:
