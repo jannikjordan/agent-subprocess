@@ -1259,7 +1259,7 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
         let (handle, stop) = process::stop_channel();
         let startup = Instant::now() + PATIENCE;
         let running = tokio::sync::Notify::new();
-        let served = process::with_server_child(spec, &stop, startup, |input, output| async {
+        let served = process::with_server_child((spec, crate::system::process::StartGate::outside_local_only()), &stop, startup, |input, output| async {
             let _open = (input, output);
             running.notify_one();
             std::future::pending().await

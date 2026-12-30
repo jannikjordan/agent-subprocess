@@ -5,7 +5,6 @@ use crate::system::process::StartGate;
 use super::*;
 use crate::account::local_only::admit_start;
 use crate::providers::restrict_launch;
-use crate::system::process::gated;
 use crate::system::policy::LocalOnly;
 
 fn control(request_id: &str, request: Value) -> Vec<u8> {

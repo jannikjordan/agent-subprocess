@@ -49,8 +49,7 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let start = (invocation, StartGate::outside_local_only());
-    let exit = run_probe(start, &mut reply, stop, deadline, cleanup, |_| None).await?;
+    let exit = run_probe((invocation, StartGate::outside_local_only()), &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -79,10 +78,9 @@ pub(super) async fn run_probe(
         };
         cleanup.probe_unsettled(failure, Vec::new());
     };
-    let outcome = run_child_with_settlement(
-        (invocation, gate), collect, stop, deadline, None, &report,
-    ).await;
-    let outcome = outcome.and_then(|exit| exit.complete());
+    let start = (invocation, gate);
+    let run = run_child_with_settlement(start, collect, stop, deadline, None, &report);
+    let outcome = run.await.and_then(|exit| exit.complete());
     let primary = match &outcome { Err(Error::Fail(failure)) => Some(failure), _ => None };
     while settle_orphans(deadline.min(Instant::now())).await.is_err() {
         report(primary, outcome.as_ref().ok());

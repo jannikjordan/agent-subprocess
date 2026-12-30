@@ -57,7 +57,7 @@ async fn an_observed_helper_counts_as_settled_when_it_never_started() {
     let helper = Helper::new(serde_json::json!([{"touch":"started"}, {"exit":0}]));
     let (handle, stop) = stop_channel();
     handle.request(StopReason::Cancel);
-    let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async {
+    let (result, settled) = with_observed_child((helper.spec(), crate::system::process::StartGate::outside_local_only()), &stop, Instant::now() + PATIENCE, |_, _| async {
         Ok(())
     })
     .await;
@@ -73,7 +73,7 @@ async fn an_observed_helper_that_fails_after_its_spawn_is_not_settled() {
     spec.argv = vec![helper.directory.path().join("missing").into()];
     let (_handle, stop) = stop_channel();
     let (result, settled) =
-        with_observed_child(spec, &stop, Instant::now() + PATIENCE, |_, _| async { Ok(()) }).await;
+        with_observed_child((spec, crate::system::process::StartGate::outside_local_only()), &stop, Instant::now() + PATIENCE, |_, _| async { Ok(()) }).await;
     assert!(result.is_err());
     // POSIX creates the child before it can report a failed exec.
     assert_eq!(settled, cfg!(windows));
@@ -83,7 +83,7 @@ async fn an_observed_helper_that_fails_after_its_spawn_is_not_settled() {
 async fn an_observed_helper_returns_its_exchange_and_settles() {
     let helper = Helper::new(serde_json::json!([{"exit":0}]));
     let (_handle, stop) = stop_channel();
-    let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, output| async {
+    let (result, settled) = with_observed_child((helper.spec(), crate::system::process::StartGate::outside_local_only()), &stop, Instant::now() + PATIENCE, |_, output| async {
         read_to_end(output).await?;
         Ok(7)
     })
@@ -96,7 +96,7 @@ async fn an_observed_helper_returns_its_exchange_and_settles() {
 async fn a_stop_ends_an_observed_exchange() {
     let helper = Helper::new(serde_json::json!([{"sleep_ms":60000}, {"exit":0}]));
     let (handle, stop) = stop_channel();
-    let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async move {
+    let (result, settled) = with_observed_child((helper.spec(), crate::system::process::StartGate::outside_local_only()), &stop, Instant::now() + PATIENCE, |_, _| async move {
         handle.request(StopReason::Cancel);
         std::future::pending::<Result<()>>().await
     })
@@ -110,7 +110,7 @@ async fn an_auth_exchange_handles_its_own_stop() {
     let helper = Helper::new(serde_json::json!([{"sleep_ms":60000}, {"exit":0}]));
     let (handle, stop) = stop_channel();
     let waited = stop.clone();
-    let result = with_auth_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async move {
+    let result = with_auth_child((helper.spec(), crate::system::process::StartGate::outside_local_only()), &stop, Instant::now() + PATIENCE, |_, _| async move {
         handle.request(StopReason::Cancel);
         waited.wait().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -322,7 +322,7 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
     assert!(!sys::orphan_adoption_available());
     let (_handle, stop) = stop_channel();
     let (entered, exchange_entered) = tokio::sync::oneshot::channel();
-    let abandoned = with_auth_child(spec, &stop, Instant::now() + PATIENCE, |input, output| async move {
+    let abandoned = with_auth_child((spec, crate::system::process::StartGate::outside_local_only()), &stop, Instant::now() + PATIENCE, |input, output| async move {
         let _pipes = (input, output);
         entered.send(()).unwrap();
         std::future::pending::<Result<()>>().await
