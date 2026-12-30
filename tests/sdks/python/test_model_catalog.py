@@ -50,10 +50,11 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual((raised.exception.code, raised.exception.message), ("core_error", OLDER_CORE))
 
     def test_only_a_model_request_asks_for_names(self):
-        asked = json.loads(encode_list_providers(False, 1, include_models=True))
-        self.assertEqual((asked["include_models"], asked["model_names"]), (True, True))
-        self.assertNotIn("model_names", json.loads(encode_list_providers(False, 1)))
         # The client normalizes the pair before the codec writes it.
+        operation, include_models = model_request(None, True)
+        asked = json.loads(encode_list_providers(False, 1, operation=operation, include_models=include_models))
+        self.assertEqual((asked["operation"], asked["include_models"], asked["model_names"]), ("run", True, True))
+        self.assertNotIn("model_names", json.loads(encode_list_providers(False, 1)))
         self.assertEqual(model_request("auth", True), ("auth", False))
 
     def test_inventory_decodes_names(self):
