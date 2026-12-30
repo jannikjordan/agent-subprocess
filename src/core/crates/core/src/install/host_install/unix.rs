@@ -1,3 +1,4 @@
+use crate::system::policy::LocalOnly;
 use super::verify::{
     self, Context, Destination, SHA256SUM, destination_failure, environment, fixture, prerequisite,
 };
@@ -378,8 +379,8 @@ pub(super) async fn check_selected_package(
 
 pub(super) async fn prerequisites(
     _provider: Provider,
-    stop: &Stop,
-    deadline: Instant,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<Account, Failure> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let account = process::before_stop(
@@ -395,7 +396,7 @@ pub(super) async fn prerequisites(
     .await?
     .map_err(|error| error.into_failure())?;
     #[cfg(target_os = "linux")]
-    verify::require_host_curl(Path::new("/"), &account.home, stop, deadline).await?;
+    verify::require_host_curl(Path::new("/"), &account.home, (stop, deadline, local_only)).await?;
     Ok(account)
 }
 
@@ -427,6 +428,7 @@ mod tests {
             env: environment(home.path()),
             stop: &stop,
             deadline: Instant::now() + Duration::from_secs(8),
+            local_only: crate::system::policy::LocalOnly::Off,
         };
         let destination = Destination::new(home.path(), Provider::Claude);
         let empty = destination.fingerprint("destination-inspect", &ctx).await.unwrap();
@@ -484,6 +486,7 @@ mod tests {
             env: environment(scratch.path()),
             stop: &stop,
             deadline: Instant::now() + Duration::from_secs(8),
+            local_only: crate::system::policy::LocalOnly::Off,
         };
         let argv = macos_file_limit(
             [
@@ -566,6 +569,7 @@ wait
                 env: environment(home.path()),
                 stop: &stop,
                 deadline: Instant::now() + Duration::from_secs(2),
+                local_only: crate::system::policy::LocalOnly::Off,
             };
             let (outcome, ()) = tokio::join!(ctx.execute(&recipe, &script), async {
                 if cancel {
@@ -617,6 +621,7 @@ wait
             env: environment(path),
             stop: &stop,
             deadline: Instant::now() + Duration::from_secs(8),
+            local_only: crate::system::policy::LocalOnly::Off,
         };
         let recipe = super::super::recipe(Provider::Codex);
         fs::write(

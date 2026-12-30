@@ -249,7 +249,7 @@ pub(crate) async fn run_auth_command(
 
 #[cfg(debug_assertions)]
 pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
-    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, StartGate::outside_local_only()).await {
+    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, StartGate::not_a_provider()).await {
         stop.wait().await;
         cleanup(&mut child).await;
     }

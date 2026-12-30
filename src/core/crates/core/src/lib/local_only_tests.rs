@@ -1,6 +1,7 @@
 //! The host's policy through the real dispatcher, for frames as an SDK from
 //! before "local only" sends them: without either member.
 
+use crate::system::policy::Asked;
 use super::serve;
 use crate::run_test_hooks::BEFORE_SPAWN;
 use crate::system::platform::TemporaryDirectory;
@@ -108,4 +109,39 @@ async fn a_listing_under_the_host_policy_starts_no_process() {
         let installer = finished.contains(r#""reason":"local_only""#);
         assert_eq!(installer, line.contains("operation_facts_v1"), "{finished}");
     }
+}
+
+/// The frames of one exchange through the dispatcher on a host without a
+/// policy. No start succeeds.
+async fn exchanged(frames: Vec<Inbound>) -> String {
+    let directory = TemporaryDirectory::new().unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    let finished = Rc::new(std::cell::RefCell::new(String::new()));
+    let written = Rc::clone(&finished);
+    let start_io = |_, sender: mpsc::Sender<Inbound>, _, _| {
+        for frame in frames {
+            assert!(sender.try_send(frame).is_ok());
+        }
+        let writer = Writer::new();
+        let output = writer.clone();
+        Ok((writer, move || {
+            drop(sender);
+            let frame = output.take_finished_for_test().expect("nothing finished");
+            *written.borrow_mut() = frame.to_string();
+        }))
+    };
+    let hook = Box::new(|_: &Spec| Err(io::Error::other("no process in this test")));
+    let core = BEFORE_SPAWN.scope(hook, serve(start_io));
+    assert_eq!(TEST_ROOT.scope(root, core).await, 0);
+    finished.take()
+}
+
+#[tokio::test]
+async fn the_wishes_of_an_opening_check_hold_for_the_run_it_opens() {
+    let line = |text: &str| parse_frame(text.as_bytes(), true);
+    let wished = Asked { local_only: true, require: false };
+    let check = line(r#"{"type":"check","id":"c","operation":"run","selection":{}}"#);
+    let finished =
+        exchanged(vec![Inbound::LocalOnly(wished), check, line(REQUESTS[0])]).await;
+    assert!(finished.contains("local_only_refused"), "{finished}");
 }

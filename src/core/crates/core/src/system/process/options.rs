@@ -21,18 +21,24 @@ pub(crate) type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> 
 pub struct StartGate(Option<InputGate>);
 
 impl StartGate {
-    /// A start that "local calls only" never reaches: it is no Claude CLI, or
-    /// the table refuses its operation in the mode. Never for a Claude start
-    /// that the mode offers.
-    pub(crate) fn outside_local_only() -> Self {
+    /// A program that is no provider, such as a system tool or the
+    /// application's own tool server. "Local calls only" does not check it.
+    pub(crate) fn not_a_provider() -> Self {
         Self(None)
     }
 
-    /// A Claude start that the mode has no check for. It is refused in the mode.
+    /// A provider start that the mode has no check for, under the decision of
+    /// this operation: open while the mode is off, refused while it is on.
     pub(crate) fn never_in_local_only(local_only: LocalOnly, function: &'static str) -> Self {
         Self(local_only.is_on().then(|| {
             Box::new(move || Err(refused(function, "this start has no check"))) as InputGate
         }))
+    }
+
+    /// A start in a test that is not about the mode.
+    #[cfg(test)]
+    pub(crate) fn off() -> Self {
+        Self(None)
     }
 
     /// A start that only happens while `gate` agrees.
@@ -171,4 +177,13 @@ pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
         return env;
     }
     crate::providers::child_environment()
+}
+
+/// A program that only leaves a mark where it ran, and the path of the mark.
+/// The shell runs it, so a freshly written file is never executed itself.
+#[cfg(all(test, unix))]
+pub(crate) fn marker_program(root: &std::path::Path) -> (Vec<OsString>, PathBuf) {
+    let script = root.join("program");
+    std::fs::write(&script, ": > \"$0.ran\"\n").unwrap();
+    (vec!["/bin/sh".into(), script.into()], root.join("program.ran"))
 }

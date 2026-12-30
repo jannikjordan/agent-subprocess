@@ -2,6 +2,7 @@
 
 mod codex_probe;
 
+use crate::system::policy::LocalOnly;
 use crate::system::process::StartGate;
 use super::*;
 pub(crate) use codex_probe::first_party_config;
@@ -39,6 +40,7 @@ async fn settle_probe(
     argv: &[OsString],
     cwd: &Path,
     probe: &mut dyn ControlProbe,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::run::operation::RunCleanup<'_>,
@@ -53,7 +55,7 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let exit = run_probe((invocation, StartGate::outside_local_only()), &mut reply, stop, deadline, cleanup, |_| None).await?;
+    let exit = run_probe((invocation, StartGate::never_in_local_only(local_only, "Codex usage")), &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -82,7 +84,7 @@ pub(super) async fn run_probe(
         };
         cleanup.probe_unsettled(failure, Vec::new());
     };
-    let start = (invocation, gate);
+    let start = (invocation, gate, None);
     let run = run_child_with_settlement(start, collect, stop, deadline, None, &report);
     let outcome = run.await.and_then(|exit| exit.complete());
     let primary = match &outcome { Err(Error::Fail(failure)) => Some(failure), _ => None };
@@ -281,8 +283,7 @@ pub(crate) async fn preflight(
     task_cwd: &Path,
     guard: &Guard,
     route: &Route,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
     cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<Snapshot> {
     #[cfg(test)]
@@ -300,7 +301,7 @@ pub(crate) async fn preflight(
         ..Default::default()
     };
     let argv = command(argv, account_launch(provider, probe_cwd)?.argv());
-    settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
+    settle_probe(&argv, probe_cwd, &mut probe, local_only, stop, deadline, cleanup).await?;
     if !matches!(probe.step, CodexStep::Finished) {
         return Err(probe_failed().into());
     }

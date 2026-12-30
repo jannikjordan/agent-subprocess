@@ -519,7 +519,7 @@ impl<'a> Installation<'a> {
                 admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
                 local_only_arguments(self.local_only),
             ),
-            Provider::Codex => (StartGate::outside_local_only(), Vec::new()),
+            Provider::Codex => (StartGate::never_in_local_only(self.local_only, "Codex"), Vec::new()),
         };
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {

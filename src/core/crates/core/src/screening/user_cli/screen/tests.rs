@@ -100,7 +100,7 @@ impl Fixture {
                     interactive: false,
                     records: crate::system::process::RecordMode::Json,
                     label: "run",
-                }, crate::system::process::StartGate::outside_local_only()),
+                }, crate::system::process::StartGate::off()),
                 &mut |_| Ok(Reply::Nothing),
                 &stop,
                 deadline(),

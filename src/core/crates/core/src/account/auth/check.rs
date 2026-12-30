@@ -32,7 +32,7 @@ pub(crate) async fn check_account(
     auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
     let checked = match provider {
-        Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage, auth_source).await,
+        Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage, local_only, auth_source).await,
         Provider::Claude => {
             check_claude(argv, cwd, stop, deadline, include_usage, local_only, auth_source).await
         }
@@ -76,6 +76,7 @@ async fn check_codex(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    local_only: LocalOnly,
     auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
     let mut account = CodexAccountRead {
@@ -90,7 +91,7 @@ async fn check_codex(
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
     let code = run_control_probe(
-        (&probe, StartGate::outside_local_only()),
+        (&probe, StartGate::never_in_local_only(local_only, "Codex account status")),
         cwd,
         &mut account,
         hook_label!("account"),

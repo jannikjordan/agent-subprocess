@@ -79,7 +79,8 @@ impl Turn<'_> {
         let output = transport::Reader::new(BufReader::new(stdout));
         let gate = Arc::new(transport::PromptGate::new(None));
         gate.attest(transport::Attestation::Pending, None);
-        input.as_ref().unwrap().send(self.guard.begin())?;
+        let written = input.as_ref().unwrap().enqueue_for_flush(self.guard.begin())?;
+        self.guard.sent(written);
         self.writer.event(RunEvent::Plain(EventKind::Started, None));
         Ok(Stream {
             receipt: None,
@@ -100,7 +101,8 @@ impl Turn<'_> {
             .into());
         }
         if let Some(request) = self.guard.tick(self.replies.is_closed())? {
-            stream.send(request)?;
+            let written = stream.input.as_ref().unwrap().enqueue_for_flush(request)?;
+            self.guard.sent(written);
         }
         if self.guard.quiet()
             && let Some(mut input) = stream.input.take()

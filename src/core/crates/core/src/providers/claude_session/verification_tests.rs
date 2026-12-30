@@ -549,7 +549,7 @@ async fn configured_stdout_eof_before_close_uses_the_delayed_exit_verdict() {
         let (_control, mut controls) = mpsc::channel(1);
         let (_signal, stop) = process::stop_channel();
         let result = process::with_one_turn_child(
-            (spec, crate::system::process::StartGate::outside_local_only()),
+            (spec, crate::system::process::StartGate::off()),
             &stop,
             Instant::now() + CONTROL_TIMEOUT,
             |input, output| async {

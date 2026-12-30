@@ -97,7 +97,7 @@ async fn prepare<'a>(
     usage_guard(request)?;
     let generation = checked.generation().is_some();
     let media = if image_route.is_some() {
-        Some(validator::validate(&request.images, generation, checked.cwd(), stop, deadline, cleanup).await?)
+        Some(validator::validate(&request.images, generation, checked.cwd(), run.local_only, stop, deadline, cleanup).await?)
     } else {
         None
     };

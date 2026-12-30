@@ -11,6 +11,7 @@ use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
     check_mode, check_provenance, codec, complete_provenance, configured, mismatch, same_names, server, server_error,
     startup_unattested, status_limit, status_matches,
+    turn::continues,
 };
 use crate::base::failure::{Failure, Result};
 use crate::providers::claude_session::proof::Proof;
@@ -231,6 +232,11 @@ impl<'a> Guard<'a> {
         Ok(())
     }
 
+    /// The request made last is queued; `written` answers once Claude has it.
+    pub(super) fn sent(&mut self, written: tokio::sync::oneshot::Receiver<()>) {
+        self.control.written = Some(written);
+    }
+
     /// Return the app server's reply for Claude, unless the call is already over.
     pub(super) fn reply(&mut self, reply: (usize, server::Reply)) -> Option<Value> {
         self.relay.reply(reply, &mut self.calls, self.events)
@@ -278,6 +284,12 @@ impl<'a> Guard<'a> {
         lost: bool,
     ) -> Result<Step> {
         let kind = frame["type"].as_str().ok_or_else(codec::invalid)?;
+        if let Some(proof) = &self.proof
+            && self.ended()
+            && continues(frame)
+        {
+            return Err(proof.refuse("Claude continued after its result").into());
+        }
         if self.relay(frame, replies)? {
             return Ok(Step::Settled);
         }
@@ -321,6 +333,11 @@ impl<'a> Guard<'a> {
             self.proven_or_refused()?;
         }
         self.check_overdue(lost)?;
+        if let Some(proof) = &self.proof
+            && !self.control.delivered()
+        {
+            return Err(proof.refuse("Claude answered before it had the request").into());
+        }
         let reply = self.control.reply(frame);
         if reply.is_err() {
             self.proven_or_refused()?;

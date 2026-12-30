@@ -3,6 +3,7 @@
 //! The [`Guard`] checks every frame first. The ordinary Claude [`Connection`]
 //! then handles prompts, turn events, interrupts and close.
 
+use crate::system::policy::LocalOnly;
 use crate::system::process::StartGate;
 use std::sync::atomic::AtomicBool;
 use crate::base::failure::Error;
@@ -29,6 +30,7 @@ struct AppSession {
     /// Keeps Claude's account profiles out of the session until it ends.
     profiles: ProfileDirectory,
     environment: Vec<(OsString, OsString)>,
+    local_only: LocalOnly,
 }
 
 pub(crate) async fn prepare(
@@ -52,7 +54,7 @@ pub(crate) async fn prepare(
                 Route::Session,
                 &request.selection,
                 // The dispatcher refuses chats in "local calls only".
-                (request.executable.as_deref(), crate::system::policy::LocalOnly::Off),
+                (request.executable.as_deref(), request.local_only),
                 &config,
                 request.context_window,
                 Path::new(&request.cwd),
@@ -67,6 +69,7 @@ pub(crate) async fn prepare(
         prepared,
         profiles,
         environment,
+        local_only: request.local_only,
     })
 }
 
@@ -163,7 +166,7 @@ impl AppSession {
                 label: hook_label!("session"),
             };
             process::with_session_child_diagnostics(
-                (spec, StartGate::outside_local_only()),
+                (spec, StartGate::never_in_local_only(self.local_only, "A Claude chat")),
                 stop,
                 startup,
                 |stdin, stdout| async {

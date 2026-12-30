@@ -1,5 +1,6 @@
 //! The contained probes and destination checks that install and update share.
 
+use crate::system::policy::LocalOnly;
 use crate::system::process::StartGate;
 use super::transport;
 use crate::base::failure::{Error, Failure};
@@ -108,14 +109,14 @@ pub(super) fn prerequisite(reason: &'static str, message: &'static str) -> Failu
 pub(super) async fn require_host_curl(
     cwd: &Path,
     home: &Path,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<(), Failure> {
     let ctx = Context {
         cwd,
         env: environment(home),
         stop,
         deadline,
+        local_only,
     };
     ctx.require_bounded_curl(prerequisite(
         "missing_prerequisite",
@@ -164,14 +165,13 @@ pub(super) async fn bounded<T: Send + 'static>(
 /// Only an unsafe cleanup, a cancel or a timeout keep their own code.
 pub(super) async fn vendor_command(
     spec: Spec,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<(), Failure> {
     #[cfg(target_os = "macos")]
     let progress = process::AuthProgress::QuietObserved;
     #[cfg(not(target_os = "macos"))]
     let progress = process::AuthProgress::Quiet;
-    process::run_auth_command((spec, StartGate::outside_local_only()), stop, deadline, progress)
+    process::run_auth_command((spec, StartGate::never_in_local_only(local_only, "Installation")), stop, deadline, progress)
         .await
         .map_err(|error| safe_error(error, failure("installer_execution_failed")))
 }
@@ -250,6 +250,7 @@ pub(super) struct Context<'a> {
     pub(super) env: Vec<(OsString, OsString)>,
     pub(super) stop: &'a Stop,
     pub(super) deadline: Instant,
+    pub(super) local_only: LocalOnly,
 }
 
 impl Context<'_> {
@@ -279,7 +280,7 @@ impl Context<'_> {
                 interactive: false,
                 records: RecordMode::Text,
                 label,
-            }, StartGate::outside_local_only()),
+            }, StartGate::never_in_local_only(self.local_only, "Installation")),
             &mut |record: &[u8]| {
                 if !keep(record)
                     || line.is_some() && argv.get(2).is_some_and(|arg| arg == "--version")
@@ -363,8 +364,7 @@ impl Context<'_> {
                 env: self.env.clone(),
                 label: hook_label!("installer-script"),
             },
-            self.stop,
-            self.deadline,
+            (self.stop, self.deadline, self.local_only),
         )
         .await
     }

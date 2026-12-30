@@ -43,12 +43,18 @@ pub(super) async fn prepare(
             require_mode_mapping(&request.mode, modes)?;
             let store = adapter.store(id.provider, Path::new(&request.cwd));
             let held = match request.resume.as_deref() {
-                Some(id) => Some(
-                    store
+                Some(id) => {
+                    let claim = store
                         .claim(id, true, &prep_stop, startup)
                         .await
-                        .map_err(crate::base::failure::Error::into_failure)?,
-                ),
+                        .map_err(crate::base::failure::Error::into_failure)?;
+                    // Chats never run in "local calls only".
+                    store
+                        .forget_started(id, &prep_stop, startup)
+                        .await
+                        .map_err(crate::base::failure::Error::into_failure)?;
+                    Some(claim)
+                }
                 None => None,
             };
             Ok::<_, Failure>((adapter, Arc::new(WriterClaim::new(store, held)), modes))

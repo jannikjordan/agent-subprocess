@@ -14,6 +14,7 @@ mod preview;
 mod tests;
 mod transaction;
 
+use crate::system::policy::LocalOnly;
 use crate::rules::run_rules::TRUST_MESSAGE_MALFORMED_TOKEN;
 use crate::screening::user_cli::screen::Screen;
 use crate::{
@@ -327,6 +328,7 @@ pub(crate) async fn run(
     request: Option<Request>,
     stop: &Stop,
     start: Instant,
+    local_only: LocalOnly,
 ) -> Value {
     #[cfg(test)]
     if let Ok(Some(mut fixture)) = tests::ROUTE.try_with(|route| route.borrow_mut().take()) {
@@ -344,7 +346,7 @@ pub(crate) async fn run(
     let mut progress = Progress::new();
     let result = match (validate(&id, request), platform::current()) {
         (Ok(request), Some(platform)) => {
-            native::run(&request, id.provider, platform, stop, start, &mut progress).await
+            native::run(&request, id.provider, platform, (stop, local_only), start, &mut progress).await
         }
         (Err(problem), _) => Err(problem),
         (_, None) => Err(UNQUALIFIED),

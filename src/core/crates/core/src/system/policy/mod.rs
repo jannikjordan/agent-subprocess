@@ -34,6 +34,16 @@ pub struct Asked {
     pub(crate) require: bool,
 }
 
+impl Asked {
+    /// What two frames of one exchange ask for together.
+    pub(crate) fn and(self, other: Self) -> Self {
+        Self {
+            local_only: self.local_only || other.local_only,
+            require: self.require || other.require,
+        }
+    }
+}
+
 impl LocalOnly {
     /// Takes the decision for the operation that is being admitted. The
     /// dispatcher alone calls it, once, and every operation that may start a

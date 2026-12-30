@@ -351,7 +351,7 @@ pub(crate) async fn run(
                         &events,
                         deadline,
                         &mut snapshot,
-                        &mut cancellation,
+                        (&mut cancellation, local_only),
                     )
                     .await
                 }
@@ -592,7 +592,7 @@ pub(crate) async fn inventory(
     deadline: Instant,
 ) {
     match info.provider {
-        Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
+        Provider::Codex => codex::inventory(info, (executable, local_only), stop, deadline).await,
         Provider::Claude => claude::inventory(sign_in, gui_facts, info, (executable, local_only), stop, deadline).await,
     }
 }

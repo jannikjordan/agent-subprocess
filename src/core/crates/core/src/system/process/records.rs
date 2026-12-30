@@ -16,6 +16,8 @@ use super::{
 
 pub(super) enum Input {
     Data(Vec<u8>),
+    /// Everything queued before this is written completely.
+    Written(std::sync::Arc<std::sync::atomic::AtomicBool>),
     Guarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Prepared(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Close,
@@ -156,6 +158,8 @@ pub(super) async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::U
                     break;
                 }
             }
+            // A failed write ended the loop, so this input was written.
+            Input::Written(flag) => flag.store(true, std::sync::atomic::Ordering::Release),
             Input::Guarded(data, mut gate, delivered) => {
                 write_guarded(&mut stdin, &data, &mut gate).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);

@@ -553,7 +553,7 @@ mod tests {
                 interactive: true,
                 records: RecordMode::LongJson(limit),
                 label: "image-held-turn-test",
-            }, crate::system::process::StartGate::outside_local_only()),
+            }, crate::system::process::StartGate::off()),
             &mut on_record,
             &stop,
             deadline,

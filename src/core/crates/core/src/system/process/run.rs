@@ -3,6 +3,7 @@
 use crate::base::failure::{Error, Failure, Result};
 #[cfg(debug_assertions)]
 use crate::base::hooks;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::ffi::OsString;
 #[cfg(test)]
 use tokio::sync::Notify;
@@ -71,7 +72,7 @@ pub async fn run_child(
     on_started: Option<&mut dyn FnMut()>,
 ) -> Result<Exit> {
     Box::pin(run_child_observed(
-        (invocation, gate), on_record, stop, deadline, on_started,
+        (invocation, gate, None), on_record, stop, deadline, on_started,
         restricted_environment(), std::convert::identity, None,
     )).await
 }
@@ -80,7 +81,7 @@ pub(super) type CleanupNotice<'a> = dyn Fn(Option<&Failure>, Option<&Exit>) + Sy
 
 /// Report delayed cleanup while still holding the process tree.
 pub(crate) async fn run_child_with_settlement(
-    (invocation, gate): (Invocation<'_>, StartGate),
+    (invocation, gate, opened): (Invocation<'_>, StartGate, Option<Arc<AtomicBool>>),
     on_record: &mut RecordHandler<'_>,
     stop: &Stop,
     deadline: Instant,
@@ -88,7 +89,7 @@ pub(crate) async fn run_child_with_settlement(
     notice: &CleanupNotice<'_>,
 ) -> Result<Exit> {
     run_child_observed(
-        (invocation, gate), on_record, stop, deadline, on_started,
+        (invocation, gate, opened), on_record, stop, deadline, on_started,
         restricted_environment(), std::convert::identity, Some(notice),
     ).await
 }
@@ -110,11 +111,11 @@ pub(crate) async fn run_child_in<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
 ) -> T {
-    Box::pin(run_child_observed((invocation, gate), on_record, stop, deadline, on_started, env, on_exit, None)).await
+    Box::pin(run_child_observed((invocation, gate, None), on_record, stop, deadline, on_started, env, on_exit, None)).await
 }
 
 async fn run_child_observed<T>(
-    (invocation, gate): (Invocation<'_>, StartGate),
+    (invocation, gate, opened): (Invocation<'_>, StartGate, Option<Arc<AtomicBool>>),
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
@@ -151,7 +152,7 @@ async fn run_child_observed<T>(
     let delayed_cleanup = TEST_UNCONFIRMED_CLEANUP.try_with(|(label, permit)| {
         (*label == invocation.label).then(|| permit.clone())
     }).ok().flatten();
-    let result = interact(&mut child, invocation, on_record, stop, deadline).await;
+    let result = interact(&mut child, (invocation, opened), on_record, stop, deadline).await;
     let primary = result.as_ref().err().map(|error| match error {
         Error::Fail(failure) => failure.clone(),
         Error::Os(error) => crate::base::failure::os_failure(error),

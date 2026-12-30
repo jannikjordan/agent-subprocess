@@ -16,6 +16,7 @@ use crate::system::process::{
     CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
 };
 use crate::wire::protocol::RunEvent;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Mutex;
@@ -30,6 +31,10 @@ use super::outcome::{FailureOrder, generation_run_result, image_run_result, sett
 trait HeldPrompt: Send {
     /// The input that opens the CLI, without the prompt.
     fn start(&self) -> Vec<u8>;
+    /// Set once the opening input is written completely. A proof asks for it.
+    fn opening(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
     fn records(&self) -> RecordMode;
     /// Whether the prompt was sent.
     fn released(&self) -> bool;
@@ -118,6 +123,10 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
         Self::start()
     }
 
+    fn opening(&self) -> Option<Arc<AtomicBool>> {
+        self.opening()
+    }
+
     fn records(&self) -> RecordMode {
         RecordMode::StrictJson
     }
@@ -159,6 +168,7 @@ async fn run_held<H: HeldPrompt>(
         records: held.records(),
         label: hook_label!("run"),
     };
+    let opened = held.opening();
     let turn = Mutex::new((held, state));
     let mut on_record = |line: &[u8]| {
         let mut turn = turn.lock().unwrap();
@@ -171,7 +181,7 @@ async fn run_held<H: HeldPrompt>(
     };
     let (hold, held_stop) = crate::system::process::stop_channel();
     let child = Box::pin(crate::system::process::run_child_with_settlement(
-        (invocation, gate), &mut on_record, &held_stop, deadline, on_started, &settle,
+        (invocation, gate, opened), &mut on_record, &held_stop, deadline, on_started, &settle,
     ));
     image_input::within_acceptance(child, || turn.lock().unwrap().0.expire(), hold, stop).await
 }
@@ -271,7 +281,7 @@ pub(super) async fn send_generation(
         generation_run_result(&state.decoder, held.released(), &exit?)?;
         held.route.outcome(staging.is_some())?;
         let paths = staging.as_ref().map(Staging::paths).unwrap_or_default();
-        validator::validate_outputs(&paths, probe, stop, deadline)
+        validator::validate_outputs(&paths, probe, run.local_only, stop, deadline)
             .await
             .map_err(|failure| match failure.code {
                 "cancelled" | "timeout" => failure,
