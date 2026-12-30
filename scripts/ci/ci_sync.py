@@ -17,7 +17,10 @@ SYNC_RECEIPT_WAIT = 120
 SYNC_POLL = 30
 PUSH_RETRY_DELAY = 5
 SYNC_RUN_TITLE = "Release checks / PR none / dev / sync"
-STOPPED = "sync main (stopped)"
+
+
+class SyncStopped(ValueError):
+    """Nothing is left to try on a sync merge."""
 
 
 def is_ancestor(ancestor: str, tip: str) -> bool:
@@ -135,7 +138,7 @@ def fast_forward_dev(repo: str, main: str) -> bool:
         if not is_ancestor("FETCH_HEAD", main):
             raise ValueError("Dev has commits that main lacks.")
         number, target = release_evidence(repo, main)
-        ci.post_status(repo, main, ci.status_context("dev"), "success", f"Release PR #{number}", target)
+        ci.post_status(repo, main, "dev", "success", f"Release PR #{number}", target)
         push_dev(main)
     except (ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Syncing dev through a merge commit. {error}", flush=True)
@@ -152,8 +155,8 @@ def retract_dev_status(repo: str, main: str) -> None:
     latest = next((item for item in ci.paged(repo, f"commits/{main}/statuses")
                    if item["context"] == ci.status_context("dev")), None)
     if latest and latest["state"] == "success" and (latest.get("creator") or {}).get("login") == ci.BOT:
-        ci.post_status(repo, main, ci.status_context("dev"), "failure",
-                       "Dev was not fast-forwarded to this commit", latest["target_url"])
+        ci.post_status(repo, main, "dev", "failure", "Dev was not fast-forwarded to this commit",
+                       latest["target_url"])
 
 
 def run_url() -> str:
@@ -162,26 +165,19 @@ def run_url() -> str:
     return f"{server}/{repo}/actions/runs/{run}"
 
 
-def report_once(repo: str, main: str, problem: str, text: str) -> None:
+def has_report(repo: str, main: str, mark: str) -> bool:
+    """Find the bot's own comment about this problem. Nobody else's comment counts."""
+    return any(item["user"]["login"] == ci.BOT and f"<!-- release-sync {mark} -->" in item["body"]
+               for item in ci.paged(repo, f"commits/{main}/comments"))
+
+
+def report_once(repo: str, main: str, mark: str, text: str) -> None:
     """Notify the owner of a problem with one comment on the main commit."""
     print(f"::warning::{text}", flush=True)
-    marker = f"<!-- release-sync-{problem} -->"
-    comments = ci.paged(repo, f"commits/{main}/comments")
-    if any(item["user"]["login"] == ci.BOT and marker in item["body"] for item in comments):
+    if has_report(repo, main, mark):
         return
-    body = f"@{ci.OWNER} {text}\n\n{marker}"
+    body = f"@{ci.OWNER} {text} [Run log]({run_url()})\n\n<!-- release-sync {mark} -->"
     ci.api(repo, f"commits/{main}/comments", "--method", "POST", "-f", f"body={body}")
-
-
-def mark_head(repo: str, head: str, state: str, description: str) -> None:
-    """Record on a sync head whether its attempts are used up."""
-    ci.post_status(repo, head, STOPPED, state, description, run_url())
-
-
-def is_stopped(repo: str, head: str) -> bool:
-    """Tell whether an earlier run gave up on this head and nothing restarted it."""
-    latest = next((item for item in ci.paged(repo, f"commits/{head}/statuses") if item["context"] == STOPPED), None)
-    return bool(latest) and latest["state"] == "failure" and (latest.get("creator") or {}).get("login") == ci.BOT
 
 
 def sync_branch_tip() -> str:
@@ -214,24 +210,22 @@ def push_sync_head(repo: str, main: str) -> str | None:
         report_once(repo, main, "conflict", "main conflicts with dev, so dev did not take this release. "
                     "Merge main into dev in a reviewed PR.")
         return None
+    if os.environ["GITHUB_EVENT_NAME"] == "schedule" and has_report(repo, main, f"stopped {head}"):
+        print(f"Sync already stopped at {head}. A new dev or main tip, or a manual run, starts again.")
+        return None
     old = sync_branch_tip()
     if old == head:
-        if is_stopped(repo, head):
-            if os.environ["GITHUB_EVENT_NAME"] == "schedule":
-                print(f"Sync already stopped at {head}. A new dev or main tip, or a manual run, starts again.")
-                return None
-            mark_head(repo, head, "success", "Started again")
         return head
     if old and not replaceable(old, main):
-        report_once(repo, main, f"branch-{old}", f"{ci.SYNC_BRANCH} holds {old}, which sync does not overwrite. "
+        report_once(repo, main, f"branch {old}", f"{ci.SYNC_BRANCH} holds {old}, which sync does not overwrite. "
                     "Delete the branch once its commits are not needed.")
         return None
     try:
         # Each merge replaces the last one, so only the lease protects this bot branch.
         git("push", f"--force-with-lease={ci.SYNC_REF}:{old}", "origin", f"{head}:{ci.SYNC_REF}")
     except subprocess.CalledProcessError:
-        report_once(repo, main, f"push-{head}", f"The merge {head} could not be pushed to {ci.SYNC_BRANCH}; "
-                    f"{run_url()} names the reason. If it persists, merge main into dev in a reviewed PR.")
+        report_once(repo, main, f"push {head}", f"The merge {head} could not be pushed to {ci.SYNC_BRANCH}. "
+                    "If it persists, merge main into dev in a reviewed PR.")
         return None
     return head
 
@@ -302,8 +296,8 @@ def take_merge(main: str, head: str, parent: str) -> str:
     except subprocess.CalledProcessError:
         state = sync_state(main, parent)
         if state == "open":
-            raise ValueError(f"GitHub refused to move dev to the tested merge {head}. "
-                             "The push output above names the rule.") from None
+            raise SyncStopped(f"GitHub refused to move dev to the tested merge {head}. "
+                              "The push output in the run log names the rule.") from None
         return state
     print(f"Fast-forwarded dev to the tested merge {head}.", flush=True)
     return "done"
@@ -360,16 +354,16 @@ def watch_merge(repo: str, main: str, head: str, deadline: float) -> str:
     state = standing(main, head, parent)
     if state != "open":
         return state
-    raise ValueError(f"Sync merge {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
+    raise SyncStopped(f"Sync merge {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
 
 
 def check_merge(repo: str, main: str, head: str, deadline: float) -> str:
-    """Watch one merge and mark its head when nothing is left to try on it."""
+    """Watch one merge and report it when nothing is left to try on it."""
     try:
         return watch_merge(repo, main, head, deadline)
-    except ValueError:
-        mark_head(repo, head, "failure", "Scheduled recovery leaves this merge alone")
-        raise
+    except SyncStopped as error:
+        report_once(repo, main, f"stopped {head}", f"{error} Scheduled recovery leaves this merge alone.")
+        return "stopped"
 
 
 def finish(repo: str, main: str, head: str) -> None:
@@ -387,7 +381,7 @@ def finish(repo: str, main: str, head: str) -> None:
         if head is None:
             return
         outcome = check_merge(repo, main, head, deadline)
-    if outcome != "done":
+    if outcome not in ("done", "stopped"):
         print(f"Leaving the merge to a later start: it is {outcome}.", flush=True)
 
 

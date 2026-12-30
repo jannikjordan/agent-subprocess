@@ -192,26 +192,28 @@ The finishing job observes for at most three hours in total.
 | --- | --- |
 | Verified pass | Fast-forward dev |
 | Active for the same head | Wait, even if a newer dispatch was cancelled |
-| Refused dispatch, terminal failure or passing dispatch without status | Retry once, then fail the run |
+| Refused dispatch, terminal failure or passing dispatch without status | Retry once, then stop |
 | Still active at the time limit | End the job and leave the run to the next start |
 
 Preparation and finishing share one concurrency group, so only one of them writes `sync/main` at a time.
 
 ### When sync stops
 
-Each problem notifies once.
+Each problem gets one comment on the main commit. It names the owner, links the run, and the run ends green.
 
-| Situation | What happens | Action |
-| --- | --- | --- |
-| main conflicts with dev | One comment on the main commit | Merge main into dev in a reviewed PR |
-| Both attempts failed | One failed run | Fix dev, or start **Release** by hand for the same merge |
-| GitHub refuses the dev push | One failed run that names the merge | Resolve the rule named in the log |
-| The push to `sync/main` fails | One comment on the main commit | Read the linked log |
-| `sync/main` holds other work | One comment on the main commit | Delete the branch once its commits are not needed |
+| Situation | Action |
+| --- | --- |
+| main conflicts with dev | Merge main into dev in a reviewed PR |
+| Both attempts failed | Fix dev, or start **Release** by hand for the same merge |
+| GitHub refuses the dev push | Resolve the rule named in the run log |
+| The push to `sync/main` fails | Read the run log |
+| `sync/main` holds other work | Delete the branch once its commits are not needed |
 
-A failed run also puts the status `sync main (stopped)` on the merge commit.
-Scheduled recovery then leaves that merge alone.
-A new dev or main tip, or a manual **Release** run, starts again.
+The bot's comment carries the merge commit and the reason in a hidden marker.
+
+- After two failed attempts or a refused dev push, scheduled recovery leaves that merge alone.
+- A new dev or main tip, or a manual **Release** run, starts again.
+- Comments by others have no effect.
 
 ```sh
 gh workflow run release.yml --ref main

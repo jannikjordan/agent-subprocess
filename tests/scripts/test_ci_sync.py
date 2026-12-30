@@ -176,9 +176,14 @@ class SyncTest(SyncRepository):
         self.run_git("checkout", "-q", "main")
         return sha
 
-    def assert_one_comment(self, fake):
-        self.assertEqual(len(fake.comments[self.main]), 1)
-        self.assertIn(f"@{ci.OWNER}", fake.comments[self.main][0]["body"])
+    def assert_comments(self, fake, *marks):
+        """One comment per mark, each naming the owner and linking its run."""
+        bodies = [item["body"] for item in fake.comments.get(self.main, [])]
+        self.assertEqual(len(bodies), len(marks))
+        for body, mark in zip(bodies, marks):
+            self.assertTrue(body.startswith(f"@{ci.OWNER} "))
+            self.assertIn(f"[Run log](https://github.com/{REPO}/actions/runs/900)", body)
+            self.assertTrue(body.endswith(f"<!-- release-sync {mark} -->"))
 
     def test_tested_merge_reaches_dev_without_a_pull_request(self):
         dev = self.ref("dev")
@@ -253,48 +258,52 @@ class SyncTest(SyncRepository):
         self.assertEqual(len(fake.dispatched), 2)
         self.assertLessEqual(clock[0], sync.SYNC_DEADLINE)
 
-    def test_red_checks_fail_once_and_scheduled_starts_stay_quiet(self):
+    def test_red_checks_get_one_comment_and_scheduled_starts_stay_quiet(self):
         dev = self.ref("dev")
         fake = FakeGitHub(self, ["failure"])
-        with self.assertRaisesRegex(ValueError, "after two attempts"):
-            self.start(fake)
+        self.start(fake)
         head = fake.dispatched[0]
-        self.assertEqual(len(fake.dispatched), 2)
-        self.assertEqual((self.ref("dev"), fake.statuses[head][0]["context"]), (dev, sync.STOPPED))
+        self.assertEqual((self.ref("dev"), len(fake.dispatched), fake.statuses), (dev, 2, {}))
+        self.assert_comments(fake, f"stopped {head}")
         for _ in range(2):
             self.start(fake, "schedule")
-        self.assertEqual((len(fake.dispatched), fake.comments), (2, {}))
+        self.assertEqual(len(fake.dispatched), 2)
+        # A manual run tries the stopped merge again, twice, without a second comment.
+        self.start(fake)
+        self.assertEqual(len(fake.dispatched), 4)
+        self.assert_comments(fake, f"stopped {head}")
         # A new dev tip is a new candidate.
         self.move_dev("repair")
-        with self.assertRaisesRegex(ValueError, "after two attempts"):
-            self.start(fake, "schedule")
-        self.assertEqual(len(fake.dispatched), 4)
-        # A manual run tries the stopped merge again, twice.
-        with self.assertRaisesRegex(ValueError, "after two attempts"):
-            self.start(fake)
+        self.start(fake, "schedule")
+        second = fake.dispatched[-1]
         self.assertEqual(len(fake.dispatched), 6)
+        self.assert_comments(fake, f"stopped {head}", f"stopped {second}")
         fake.outcomes = ["success"]
         self.start(fake)
         self.assertEqual(self.ref("dev"), fake.dispatched[-1])
 
-    def test_a_manual_start_lifts_the_mark_for_the_scheduled_ones(self):
-        fake = FakeGitHub(self, ["failure", "failure", "active"])
-        with self.assertRaisesRegex(ValueError, "after two attempts"):
-            self.start(fake)
-        with patch.object(sync, "SYNC_DEADLINE", 0):
-            self.start(fake)
-        head = fake.dispatched[0]
-        with patch.object(ci, "api", fake.api):
-            fake.complete(fake.runs[-1], "success")
+    def test_only_the_bots_comment_silences_a_scheduled_start(self):
+        fake = FakeGitHub(self, ["failure"])
+        head = sync.merge_commit(self.ref("dev"), self.main)
+        fake.comments[self.main] = [{"body": f"<!-- release-sync stopped {head} -->", "user": {"login": "human"}}]
         self.start(fake, "schedule")
-        self.assertEqual(self.ref("dev"), head)
+        self.assertEqual(len(fake.dispatched), 2)
+        self.assertEqual([item["user"]["login"] for item in fake.comments[self.main]], ["human", ci.BOT])
 
     def test_a_refused_dispatch_stops_the_candidate(self):
         fake = FakeGitHub(self, ["error"])
-        with self.assertRaisesRegex(ValueError, "after two attempts"):
-            self.start(fake)
+        self.start(fake)
         self.start(fake, "schedule")
         self.assertEqual(len(fake.dispatched), 2)
+        self.assert_comments(fake, f"stopped {fake.dispatched[0]}")
+
+    def test_a_comment_that_cannot_be_posted_fails_the_run(self):
+        fake = FakeGitHub(self, ["failure"])
+        with (
+            patch.object(sync, "report_once", side_effect=subprocess.CalledProcessError(1, "gh")),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            self.start(fake)
 
     def test_a_second_start_resumes_an_active_run(self):
         fake = FakeGitHub(self, ["active"])
@@ -313,27 +322,28 @@ class SyncTest(SyncRepository):
         self.start(fake)
         self.assertEqual((self.ref("dev"), len(fake.dispatched)), (fake.dispatched[0], 1))
 
-    def test_a_refused_dev_push_fails_once(self):
+    def test_a_refused_dev_push_gets_one_comment(self):
         self.reject_pushes("dev")
         dev = self.ref("dev")
         fake = FakeGitHub(self)
-        with self.assertRaisesRegex(ValueError, "refused to move dev"):
-            self.start(fake)
+        self.start(fake)
         self.start(fake, "schedule")
         self.assertEqual((self.ref("dev"), len(fake.dispatched)), (dev, 1))
+        self.assert_comments(fake, f"stopped {fake.dispatched[0]}")
+        self.assertIn("refused to move dev", fake.comments[self.main][0]["body"])
 
     def test_a_refused_branch_push_gets_one_comment(self):
         self.reject_pushes(ci.SYNC_BRANCH)
         fake = self.start()
         self.start(fake, "schedule")
-        self.assert_one_comment(fake)
+        self.assert_comments(fake, f"push {sync.merge_commit(self.ref('dev'), self.main)}")
         self.assertEqual(fake.dispatched, [])
 
     def test_a_conflict_gets_one_comment_and_no_run(self):
         dev = self.move_dev("release", "other\n")
         fake = self.start()
         self.start(fake, "schedule")
-        self.assert_one_comment(fake)
+        self.assert_comments(fake, "conflict")
         self.assertEqual((self.ref("dev"), fake.dispatched), (dev, []))
 
     def test_a_branch_with_its_own_work_is_left_alone_with_one_comment(self):
@@ -344,7 +354,7 @@ class SyncTest(SyncRepository):
                 self.put_branch(foreign)
                 fake = self.start()
                 self.start(fake, "schedule")
-                self.assert_one_comment(fake)
+                self.assert_comments(fake, f"branch {foreign}")
                 self.assertEqual((self.ref(ci.SYNC_BRANCH), fake.dispatched), (foreign, []))
 
     def test_an_old_sync_pr_head_that_dev_holds_is_replaced(self):
@@ -469,7 +479,7 @@ class DispatchStateTest(unittest.TestCase):
             patch.object(sync, "github") as gh,
             patch.object(sync, "SYNC_RECEIPT_WAIT", 0),
         ):
-            with self.assertRaisesRegex(ValueError, "after two attempts"):
+            with self.assertRaisesRegex(sync.SyncStopped, "after two attempts"):
                 sync.watch_merge(REPO, "a" * 40, self.HEAD, float("inf"))
         gh.assert_called_once()
 
@@ -634,7 +644,7 @@ class SyncWorkflowTest(unittest.TestCase):
         self.assertEqual(prepare["steps"][0]["with"]["ref"], "refs/heads/main")
         self.assertEqual(self.steps(prepare), ['python3 scripts/ci/ci_sync.py prepare --output "$GITHUB_OUTPUT"'])
         finish = self.finish["jobs"]["finish"]
-        rights = {"actions": "write", "statuses": "write", "contents": "write"}
+        rights = {"actions": "write", "statuses": "read", "contents": "write"}
         for job in (jobs["recover-sync"], self.release["jobs"]["finish-sync"], finish):
             self.assertEqual(job["permissions"], rights)
         for job in (jobs["recover-sync"], self.release["jobs"]["finish-sync"]):
