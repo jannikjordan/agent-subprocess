@@ -2,11 +2,5 @@
   "files": {
     "src/core/crates/core/src/session/authority.rs": [951]
   },
-  "functions": {
-    "apply": [142],
-    "budget": [104],
-    "handle": [116],
-    "run_auth_command": [145],
-    "spawn": [153, 119]
-  }
+  "functions": {}
 }
