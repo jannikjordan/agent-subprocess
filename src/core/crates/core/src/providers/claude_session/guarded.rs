@@ -9,6 +9,7 @@
 
 use super::images::{line, user};
 use super::proof::Proof;
+use crate::providers::decode::starts_background_work;
 use crate::account::auth::Window;
 use crate::account::auth::guard::{claude_readings, probe_failed, strict_record};
 use crate::account::auth::unverified;
@@ -224,6 +225,8 @@ pub(crate) struct GuardedTurn {
     phase: Arc<AtomicU8>,
     verified: Arc<AtomicBool>,
     delivered: Arc<AtomicBool>,
+    /// Whether the open request of a proof was written completely.
+    asked: Arc<AtomicBool>,
 }
 
 impl GuardedTurn {
@@ -239,6 +242,8 @@ impl GuardedTurn {
             phase: Arc::new(AtomicU8::new(HELD)),
             verified: Arc::default(),
             delivered: Arc::default(),
+            // The opening request is the process's first input.
+            asked: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -264,8 +269,12 @@ impl GuardedTurn {
         self.phase.load(Ordering::Acquire) == EXPIRED
     }
 
-    /// Give up on a prompt that is still held. Returns whether it was.
+    /// Give up on a prompt that is still held. Returns whether it was. A proven
+    /// release can be taken back until the last byte is handed over.
     pub(crate) fn expire(&self) -> bool {
+        if self.proof.is_some() {
+            return !self.released() && self.phase.swap(EXPIRED, Ordering::AcqRel) != EXPIRED;
+        }
         self.phase.compare_exchange(HELD, EXPIRED, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
@@ -279,9 +288,29 @@ impl GuardedTurn {
         if self.delivered.load(Ordering::Acquire) {
             return self.released_record(record, provider_record);
         }
+        let reply = self.held_record(record, on_delivery);
+        if reply.is_err() && self.proof.is_some() {
+            self.phase.store(EXPIRED, Ordering::Release);
+        }
+        reply
+    }
+
+    fn held_record(
+        &mut self,
+        record: &[u8],
+        on_delivery: impl FnOnce() + Send + 'static,
+    ) -> Result<Reply, Failure> {
         let message = strict_record(record, MAX_RECORD).map_err(|_| self.broken())?;
+        if let Some(proof) = &self.proof
+            && changes_the_session(&message)
+        {
+            return Err(proof.refuse("Claude changed its session before the prompt"));
+        }
         if !super::codec::is_activity(&message) {
             return Ok(Reply::Nothing);
+        }
+        if !self.asked.load(Ordering::Acquire) {
+            return Err(self.broken());
         }
         let reply = &message["response"];
         let result = &reply["response"];
@@ -313,7 +342,8 @@ impl GuardedTurn {
             (Stage::Usage, Some("usage")) => {
                 let reported = claude_readings(result)?;
                 self.stage = Stage::Admission;
-                Ok(Reply::Prepare(self.release(reported, on_delivery)?, Arc::clone(&self.delivered)))
+                let release = self.release(reported, on_delivery)?;
+                Ok(Reply::Prepare(self.revocable(release), Arc::clone(&self.delivered)))
             }
             _ => Err(self.broken()),
         }
@@ -321,14 +351,40 @@ impl GuardedTurn {
 
     /// What an answer that does not fit the exchange means.
     fn broken(&self) -> Failure {
-        if self.proof.is_some() { Proof::unproven() } else { probe_failed() }
+        self.proof.as_ref().map_or_else(probe_failed, Proof::unproven)
+    }
+
+    /// The release of a proven prompt asks at every write whether it still holds.
+    fn revocable(&self, release: Prepared) -> Prepared {
+        if self.proof.is_none() {
+            return release;
+        }
+        let phase = Arc::clone(&self.phase);
+        let revoked = self.broken();
+        Box::pin(async move {
+            let mut released = release.await?;
+            let mut gate = released.gate;
+            released.gate = Box::new(move || {
+                if phase.load(Ordering::Acquire) != RELEASED {
+                    return Err(revoked.clone());
+                }
+                gate()
+            });
+            Ok(released)
+        })
     }
 
     fn ask(&mut self, stage: Stage, id: &str, request: Value) -> Reply {
         self.stage = stage;
-        Reply::Send(line(&json!({
+        let frame = line(&json!({
             "type":"control_request", "request_id":id, "request":request,
-        })))
+        }));
+        if self.proof.is_none() {
+            return Reply::Send(frame);
+        }
+        // An answer counts only after its own request was written.
+        self.asked = Arc::default();
+        Reply::SendGuarded(frame, Box::new(|| Ok(())), Arc::clone(&self.asked))
     }
 
     /// Ask for the usage, or release a prompt that only the proof held.
@@ -352,7 +408,7 @@ impl GuardedTurn {
                 .map_err(|_| probe_failed())?;
             Ok(crate::system::process::Released { data: prompt, gate, delivered: Box::new(on_delivery) })
         });
-        Ok(Reply::Prepare(release, Arc::clone(&self.delivered)))
+        Ok(Reply::Prepare(self.revocable(release), Arc::clone(&self.delivered)))
     }
 
     fn release(
@@ -382,8 +438,12 @@ impl GuardedTurn {
         record: &[u8],
         provider_record: impl FnOnce(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
-        let message: Value = serde_json::from_slice(record)
-            .map_err(|_| Failure::protocol("Claude returned an invalid record."))?;
+        let invalid = || Failure::protocol("Claude returned an invalid record.");
+        // A proven run takes no repeated member.
+        let message: Value = match self.proof {
+            Some(_) => strict_record(record, MAX_RECORD).map_err(|_| invalid())?,
+            None => serde_json::from_slice(record).map_err(|_| invalid())?,
+        };
         if !super::codec::is_activity(&message) {
             return if self.stage == Stage::Finished { Ok(Reply::Nothing) } else { provider_record(record) };
         }
@@ -401,6 +461,17 @@ impl GuardedTurn {
             }
             self.stage = Stage::Attested;
         }
+        // Nothing of a turn is passed on before its report was checked.
+        let turn = matches!(
+            message["type"].as_str(),
+            Some("assistant" | "user" | "stream_event" | "tool_progress")
+        );
+        if let Some(proof) = &self.proof
+            && turn
+            && self.stage != Stage::Attested
+        {
+            return Err(proof.refuse("Claude sent turn data before its report"));
+        }
         let answers = message["type"] == "assistant"
             || message["type"] == "result" && message["is_error"] == false;
         if answers && self.stage != Stage::Attested {
@@ -413,6 +484,13 @@ impl GuardedTurn {
         self.stage = Stage::Finished;
         Ok(Reply::Close)
     }
+}
+
+/// A record that says the session is no longer the one that was asked for.
+fn changes_the_session(message: &Value) -> bool {
+    message["type"] == "system"
+        && (message.get("permissionMode").is_some_and(|mode| mode != "dontAsk")
+            || message.as_object().is_some_and(starts_background_work))
 }
 
 #[cfg(test)]

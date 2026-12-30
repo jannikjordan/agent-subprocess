@@ -61,7 +61,7 @@ use relay::Relay;
 #[cfg(test)]
 use turn::count_informational;
 use turn::{
-    Control, Turn, carries_turn, check_mode, check_provenance, contradicts_account, observe_account,
+    Control, Turn, carries_turn, check_mode, check_provenance, complete_provenance, contradicts_account, observe_account,
     status_matches,
 };
 
@@ -397,7 +397,7 @@ pub(crate) async fn run(
     let claude = |links| async move {
         let (relay, replies) = connect(config, fence, links, stop, startup).await?;
         verify_store(store, startup).await?;
-        admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
+        let admitted = admit_start(local_only, "This app tools run", cwd, stop, deadline).await?;
         let mut turn = Turn {
             request,
             writer,
@@ -416,7 +416,7 @@ pub(crate) async fn run(
                 startup,
                 Some(deadline),
             )
-            .proving((local_only != LocalOnly::Off).then(|| Proof::local_only(command))),
+            .proving((local_only != LocalOnly::Off).then(|| Proof::for_app_tools(command))),
             replies,
         };
         let spec = Spec {
@@ -425,7 +425,7 @@ pub(crate) async fn run(
             env: process::restricted_environment(),
             label: hook_label!("run"),
         };
-        process::with_one_turn_child_diagnostics(
+        let run = process::with_one_turn_child_diagnostics(
             spec,
             stop,
             deadline,
@@ -435,8 +435,8 @@ pub(crate) async fn run(
                 outcome
             },
             classify_policy_conflict,
-        )
-        .await
+        );
+        process::gated(admitted, run).await
     };
     let ended = beside_servers(config, cwd, fence, writer, startup, claude).await;
     *auth_source = account.source();

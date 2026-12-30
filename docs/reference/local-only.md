@@ -62,3 +62,8 @@ Give the application's users separate system accounts and no shell, if they must
 - On macOS, a helper process that detaches completely cannot be proven ended.
 - The guarantee covers the functions listed here as they were qualified. A newer CLI that does not give the proof the mode needs is refused.
 - A core that predates the mode refuses a client that sets one of the options.
+- Before each start of Claude Code the library reads the organization cache and the managed settings, and checks them again.
+- A write by the same user between that check and the CLI's own read is not detected.
+- Claude Code reports its built-in tools only after the prompt. An unasked tool ends the run before any answer is passed on.
+- The administrator's managed settings pass only where they repeat a switch, are stricter or are harmless.
+- A `managed-mcp.json` is refused, because Claude Code does not combine it with this mode.

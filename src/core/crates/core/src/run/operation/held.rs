@@ -295,8 +295,8 @@ pub(super) async fn send_held(
     let usage = matches!(hold, Hold::Usage(_));
     let proof = (local_only != LocalOnly::Off).then(|| Proof::local_only(&command));
     let proving = proof.is_some();
-    let unsent = move || if proving { Proof::unproven() } else { probe_failed() };
-    admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
+    let unproven = proof.as_ref().map(Proof::unproven);
+    let start = admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
     let mut held = claude_session::guarded::GuardedTurn::new(hold, proof, &run.request.prompt);
     let env = if usage {
         claude_session::guarded::environment(restricted_environment())
@@ -317,24 +317,44 @@ pub(super) async fn send_held(
             |line| run_record(state, line, stop, deadline),
         )
     });
-    let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
+    let exit = CHILD_ENVIRONMENT.scope(env, gated(start, turn)).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     if held.verified() {
         state.auth_source = Some(AuthSource::Subscription);
     }
     if held.expired() {
-        return Err(unsent().into());
+        return Err(unproven.unwrap_or_else(probe_failed).into());
     }
     let exit = exit?;
     if !held.released() {
-        return Err(unsent().into());
+        return Err(unproven.unwrap_or_else(probe_failed).into());
+    }
+    if let Some(failure) = cut_short(&exit, usage || proving) {
+        return Err(failure.into());
     }
     if !usage {
         return settle_plain(run, state, exit).await;
     }
-    if let Some(failure) = exit.incomplete() {
-        return Err(failure.into());
-    }
     settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
         .map_err(Into::into)
+}
+
+/// A monitored or proven run needs complete output: a later record can contradict.
+fn cut_short(exit: &Exit, monitored: bool) -> Option<crate::base::failure::Failure> {
+    exit.incomplete().filter(|_| monitored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::process::Output;
+
+    #[test]
+    fn a_monitored_run_takes_no_incomplete_output() {
+        for (output, complete) in [(Output::Complete, true), (Output::CutOff, false), (Output::LeftOpen, false)] {
+            let exit = Exit { code: 0, stderr: String::new(), output };
+            assert_eq!(cut_short(&exit, true).is_none(), complete, "{output:?}");
+            assert!(cut_short(&exit, false).is_none(), "{output:?}");
+        }
+    }
 }

@@ -420,7 +420,8 @@ pub(crate) mod native {
 
     pub(crate) fn init() -> Value {
         json!({"type":"system","subtype":"init","session_id":SESSION,"model":MODEL,"tools":[],
-            "mcp_servers":[],"apiKeySource":"none","permissionMode":"dontAsk"})
+            "mcp_servers":[],"apiKeySource":"none","permissionMode":"dontAsk",
+            "slash_commands":[],"skills":[],"agents":["general-purpose"],"plugins":[]})
     }
 
     pub(crate) fn replay(id: Value, content: Value) -> Value {

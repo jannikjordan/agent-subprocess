@@ -4,6 +4,7 @@
 use super::*;
 use crate::account::local_only::admit_start;
 use crate::providers::restrict_launch;
+use crate::system::process::gated;
 use crate::system::policy::LocalOnly;
 
 fn control(request_id: &str, request: Value) -> Vec<u8> {
@@ -340,13 +341,12 @@ async fn read_catalog(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<CatalogProbe> {
-    let launch = match provider {
-        Provider::Codex => account_launch(provider, cwd)?,
+    let (launch, start) = match provider {
+        Provider::Codex => (account_launch(provider, cwd)?, None),
         Provider::Claude => {
             let mut launch = claude_usage_launch();
             restrict_launch(&mut launch, local_only);
-            admit_start(local_only, "Claude models", cwd, stop, deadline).await?;
-            launch
+            (launch, admit_start(local_only, "Claude models", cwd, stop, deadline).await?)
         }
     };
     let argv = command(argv, launch.argv());
@@ -354,7 +354,8 @@ async fn read_catalog(
         provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None, complete: false,
     };
     let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
-    match run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget).await {
+    let read = run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget);
+    match gated(start, read).await {
         Ok(0) if probe.complete => Ok(probe),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
         _ => Err(crate::rules::model_catalog::unavailable().into()),

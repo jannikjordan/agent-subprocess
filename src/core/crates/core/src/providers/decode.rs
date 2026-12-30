@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use shape::*;
 
 mod claude;
+pub(crate) use claude::starts_background_work;
 mod claude_result;
 mod codex;
 pub(super) mod codex_items;
@@ -64,6 +65,8 @@ pub struct Decoder {
     pub(crate) turn_cutoff: bool,
     app_tools: bool,
     native_web_search: bool,
+    /// "Local calls only": the checks of a native tool run hold for the whole run.
+    closed: bool,
     output_schema: bool,
     /// Claude refused the prompt as a command, so the run has no answer.
     refused: bool,
@@ -162,6 +165,7 @@ impl Decoder {
             turn_cutoff: false,
             app_tools: false,
             native_web_search: false,
+            closed: false,
             output_schema: false,
             refused: false,
             codex_authority: None,
@@ -281,6 +285,15 @@ impl Decoder {
         self.native_web_search = true;
     }
 
+    pub(crate) fn require_closed(&mut self) {
+        self.closed = true;
+    }
+
+    /// Whether every record is held to the requested profile.
+    fn strict_profile(&self) -> bool {
+        self.native_web_search || self.closed
+    }
+
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
         self.decode_record(record, crate::run::operation::MAX_ANSWER_BYTES)
     }
@@ -299,6 +312,7 @@ impl Decoder {
         let native_tools = self.provider == Provider::Claude && self.native_web_search;
         let shape = match self.provider {
             _ if native_tools => &NATIVE_CLAUDE_EVENT,
+            Provider::Claude if self.closed => &CLOSED_CLAUDE_EVENT,
             _ if self.capped_answer.is_some() => &CAPPED_CLAUDE_EVENT,
             Provider::Codex if self.reports.is_some() || self.output_schema => &IDENTIFIED_CODEX_EVENT,
             Provider::Codex => &CODEX_EVENT,
@@ -320,7 +334,7 @@ impl Decoder {
                 ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
             ],
         };
-        let strict = native_tools || self.max_turns.is_some();
+        let strict = native_tools || self.closed || self.max_turns.is_some();
         let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
@@ -328,7 +342,7 @@ impl Decoder {
         let Some(kind) = event.str_at("type").map(str::to_owned) else {
             return Err(invalid_record());
         };
-        if native_tools
+        if (native_tools || self.closed)
             && !matches!(
                 kind.as_str(),
                 "system"

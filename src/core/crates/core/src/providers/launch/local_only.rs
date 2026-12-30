@@ -51,6 +51,26 @@ pub(crate) fn restrict_launch(launch: &mut Launch, local_only: LocalOnly) {
     }
 }
 
+/// Sign-in, sign-out and account status also read no ordinary settings source.
+pub(crate) fn close_sources(launch: &mut Launch, local_only: LocalOnly) {
+    if local_only == LocalOnly::Off {
+        return;
+    }
+    for flag in ["--restricted", "--setting-sources="] {
+        if !launch.globals.iter().chain(&launch.args).any(|arg| arg == flag) {
+            launch.globals.push(flag.to_owned());
+        }
+    }
+}
+
+/// The options of an account command that is not built as a `Launch`.
+pub(crate) fn local_only_account_arguments(local_only: LocalOnly) -> Vec<String> {
+    let mut launch = Launch::new(&[], Vec::new());
+    restrict_launch(&mut launch, local_only);
+    close_sources(&mut launch, local_only);
+    launch.globals
+}
+
 /// The settings option of a command that is not built as a `Launch`.
 pub(crate) fn local_only_arguments(local_only: LocalOnly) -> Vec<String> {
     let mut launch = Launch::new(&[], Vec::new());

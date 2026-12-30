@@ -9,6 +9,7 @@ use crate::rules::evidence;
 use crate::rules::local_only::{Operation, check};
 use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{CHILD_ENVIRONMENT, Stop, StopReason};
 use crate::wire::protocol::InventoryFrame;
@@ -178,7 +179,13 @@ async fn provider_info_with_models(
         return info;
     }
     let help = HelpCache::default();
-    let folder = crate::account::folder::environment(provider, stop, deadline).await;
+    let isolated = provider == Provider::Claude && local_only != LocalOnly::Off;
+    let profiles = isolated.then(ProfileDirectory::new).transpose();
+    let folder = match &profiles {
+        Ok(_) => crate::account::folder::environment(provider, stop, deadline).await,
+        Err(failure) => Err(failure.clone().into()),
+    };
+    let profiles = profiles.ok().flatten();
     let (probed, folder) = match folder {
         Ok(folder) => {
             let probes = probe_provider(
@@ -189,7 +196,7 @@ async fn provider_info_with_models(
                 stop,
                 deadline,
             );
-            let environment = claude_environment(&folder, provider, local_only);
+            let environment = claude_environment(&folder, profiles.as_ref(), local_only);
             (CHILD_ENVIRONMENT.scope(environment, folder.keep(probes)).await, Some(folder))
         }
         Err(error) => (Err(error), None),
@@ -224,7 +231,8 @@ async fn provider_info_with_models(
     }
     if let Some(folder) = folder {
         let facts = app_tools_facts(&mut info, operation, (executable, local_only), &help, stop, deadline);
-        CHILD_ENVIRONMENT.scope(claude_environment(&folder, provider, local_only), folder.keep(facts)).await;
+        let environment = claude_environment(&folder, profiles.as_ref(), local_only);
+        CHILD_ENVIRONMENT.scope(environment, folder.keep(facts)).await;
     }
     info
 }
@@ -232,12 +240,14 @@ async fn provider_info_with_models(
 /// The bound folder's environment, restricted for Claude in "local only".
 fn claude_environment(
     folder: &crate::account::folder::Binding,
-    provider: Provider,
+    profiles: Option<&ProfileDirectory>,
     local_only: LocalOnly,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut environment = folder.environment.clone();
-    if provider == Provider::Claude {
+    // Present exactly for a Claude entry in the mode.
+    if let Some(profiles) = profiles {
         crate::providers::restrict_environment(&mut environment, local_only);
+        super::isolate_profile(&mut environment, profiles);
     }
     environment
 }

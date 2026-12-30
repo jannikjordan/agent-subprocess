@@ -3,11 +3,12 @@
 //! A one-shot run and a session feed the guard every stdout frame in order and
 //! send what it returns. They keep their own prompt release, events and exit.
 
+use crate::providers::decode::starts_background_work;
 use super::calls::{Calls, stream_continuation};
 use super::relay::Relay;
 use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
-    check_mode, check_provenance, codec, configured, mismatch, same_names, server, server_error,
+    check_mode, check_provenance, codec, complete_provenance, configured, mismatch, same_names, server, server_error,
     startup_unattested, status_limit, status_matches,
 };
 use crate::base::failure::{Failure, Result};
@@ -150,6 +151,7 @@ impl<'a> Guard<'a> {
         let now = Instant::now();
         match self.phase {
             Phase::Starting if now >= self.startup => {
+                self.proven_or_refused()?;
                 return Err(startup_unattested()
                 .into());
             }
@@ -160,6 +162,9 @@ impl<'a> Guard<'a> {
                 .into());
             }
             _ => {}
+        }
+        if self.control.overdue() {
+            self.proven_or_refused()?;
         }
         self.check_overdue(lost)?;
         if self.next_status.is_none_or(|at| now < at) {
@@ -177,6 +182,14 @@ impl<'a> Guard<'a> {
         }
         self.status_follows_handshake = self.relay.ready();
         Ok(Some(self.control.request("mcp_status", by)))
+    }
+
+    /// While the proof is open, what is missing or wrong is its refusal.
+    pub(super) fn proven_or_refused(&self) -> Result<()> {
+        match &self.proof {
+            Some(proof) if !self.proven => Err(proof.unproven().into()),
+            _ => Ok(()),
+        }
     }
 
     /// A missing reply alone says nothing about the app servers. The core
@@ -275,6 +288,11 @@ impl<'a> Guard<'a> {
             return self.control_reply(frame, lost);
         }
         check_mode(frame)?;
+        if let Some(proof) = &self.proof
+            && frame.as_object().is_some_and(starts_background_work)
+        {
+            return Err(proof.refuse("Claude started background work").into());
+        }
         if kind == "stream_event"
             && frame["event"]["type"]
                 .as_str()
@@ -299,8 +317,15 @@ impl<'a> Guard<'a> {
     }
 
     fn control_reply(&mut self, frame: &Value, lost: bool) -> Result<Step> {
+        if self.control.overdue() {
+            self.proven_or_refused()?;
+        }
         self.check_overdue(lost)?;
-        let (subtype, body) = self.control.reply(frame)?;
+        let reply = self.control.reply(frame);
+        if reply.is_err() {
+            self.proven_or_refused()?;
+        }
+        let (subtype, body) = reply?;
         check_mode(body)?;
         if subtype == "initialize" {
             self.initial_model = match body.get("model") {
@@ -318,7 +343,7 @@ impl<'a> Guard<'a> {
             return Ok(Step::Settled);
         }
         if subtype == "get_settings" {
-            self.proof.as_ref().ok_or_else(Proof::unproven)?.settings(body)?;
+            self.proof.as_ref().ok_or_else(codec::invalid)?.settings(body)?;
             self.proven = true;
             self.next_status = Some(Instant::now());
             return Ok(Step::Settled);
@@ -332,6 +357,7 @@ impl<'a> Guard<'a> {
             let records = body["mcpServers"].as_array().into_iter().flatten();
             for (record, server) in records.zip(&inventory.mcp_servers) {
                 check_provenance(record, &server.name)?;
+                self.whole_origin(complete_provenance(record))?;
             }
         }
         // Claude's own report does not replace the observed handshake.
@@ -357,7 +383,12 @@ impl<'a> Guard<'a> {
             return Ok(Step::Late);
         }
         self.check_prompt(frame)?;
+        if let Some(proof) = &self.proof {
+            proof.own_setup(frame)?;
+        }
         let inventory = self.attest_init(frame)?;
+        let sourced = inventory.mcp_servers.iter().all(|server| server.source.is_some());
+        self.whole_origin(sourced)?;
         self.calls.finish_record(frame)?;
         self.phase = Phase::Open;
         if self.revoked {
@@ -417,6 +448,15 @@ impl<'a> Guard<'a> {
             self.next_status = None;
         }
         Ok(Step::Record)
+    }
+
+    fn whole_origin(&self, complete: bool) -> Result<()> {
+        match &self.proof {
+            Some(proof) if !complete => Err(proof
+                .refuse("Claude did not report the whole origin of an app server")
+                .into()),
+            _ => Ok(()),
+        }
     }
 
     fn check_prompt(&self, frame: &Value) -> Result<()> {

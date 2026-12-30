@@ -221,6 +221,7 @@ impl Turn<'_> {
 
     fn stdout_closed(&self) -> Result<()> {
         if !self.guard.prompt_sent() {
+            self.guard.proven_or_refused()?;
             return Err(server_error(false).into());
         }
         if self.guard.calls.pending() {

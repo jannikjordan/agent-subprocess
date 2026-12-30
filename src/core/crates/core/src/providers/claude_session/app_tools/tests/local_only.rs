@@ -5,6 +5,7 @@ use super::super::relay::Relay;
 use super::super::server::Catalog;
 use super::relay::{config, fence};
 use super::*;
+use crate::providers::claude_session::app_tools::complete_provenance;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
 use crate::system::policy::Asked;
@@ -77,8 +78,8 @@ async fn a_looser_answer_ends_the_app_tools_start() {
     }
 }
 
-/// A whole app tools run in the mode, through the dispatcher. The script ends
-/// once the prompt arrived.
+/// A whole app tools run in the mode, through the dispatcher. `cached` puts
+/// organization settings into the account folder.
 async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, Vec<Value>) {
     let mut settings = settings_reply();
     let mut flags = settings["effective"].clone();
@@ -98,6 +99,7 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
         let script = &mut scenario["session"]["script"];
         *script = with_notices(script.as_array().unwrap()).into();
     });
+    play(&fake, [init(&fake, &[]), result()]);
     if cached {
         fs::write(fake.store.join("remote-settings.json"), r#"{"hooks":{}}"#).unwrap();
     }
@@ -137,6 +139,7 @@ fn prompted(rows: &[Value]) -> bool {
 async fn route_app_tools() {
     let (result, rows) = run_in_mode(|_| (), false).await;
     assert!(prompted(&rows), "{result}");
+    assert_eq!(result["status"], "succeeded", "{result}");
     for (field, value) in [
         ("served_settings_state", json!("pending")),
         ("sources", json!([])),
@@ -149,4 +152,14 @@ async fn route_app_tools() {
     let (result, rows) = run_in_mode(|_| (), true).await;
     assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
     assert!(!rows.iter().any(|row| row["argv"].is_array()), "no process may start: {rows:?}");
+}
+
+#[test]
+fn an_app_server_without_its_whole_origin_is_refused() {
+    for field in ["transport", "scope", "source"] {
+        let mut incomplete = server("connected");
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(!complete_provenance(&incomplete), "{field}");
+    }
+    assert!(complete_provenance(&server("connected")));
 }
