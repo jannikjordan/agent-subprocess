@@ -556,6 +556,13 @@ async fn app_tools_session_accepts_both_orders_of_result_and_interrupt_reply() {
             let mut script = vec![
                 prompt("first"),
                 init(fake, &[]),
+                // The core answers this after it took the init. A stop before
+                // that would rightly be sent a second time.
+                message(
+                    "started",
+                    json!({"jsonrpc":"2.0", "id":98, "method":"ping"}),
+                ),
+                answer("started", json!({"id":98, "result":{}})),
                 json!({"touch":"prompt-read"}),
                 interrupted(),
                 end[0].clone(),
