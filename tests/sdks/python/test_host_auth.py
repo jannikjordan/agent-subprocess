@@ -2065,15 +2065,21 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                     patch.object(_core_transport, "CoreTransport",
                                  side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=0.15, **kw)),
                 ):
-                    async with Client().start_sign_in(
-                        "claude", method="gui", deadline_seconds=1.5 if mode.endswith("timeout") else 10,
-                    ) as sign_in:
+                    async with Client().start_sign_in("claude", method="gui", deadline_seconds=10) as sign_in:
                         try:
-                            if mode == "launched_cancel":
+                            if mode != "forged_challenge":
                                 events = sign_in.events()
                                 self.assertIsInstance(await anext(events), AuthStarted)
-                                self.assertIsInstance(await anext(events), AuthGuiStarted)
-                                await sign_in.cancel()
+                                if mode.startswith("launched"):
+                                    self.assertIsInstance(await anext(events), AuthGuiStarted)
+                                if mode == "launched_cancel":
+                                    await sign_in.cancel()
+                                else:
+                                    # The deadline passes only now: a core still starting when the
+                                    # watchdog expires is a `core_error`, and a slow start is not
+                                    # what these cases are about.
+                                    sign_in._transport._facts.deadline = asyncio.get_running_loop().time()
+                                    sign_in._transport._evaluate()
                             result = await sign_in.wait()
                         finally:
                             (root / "release").touch()
