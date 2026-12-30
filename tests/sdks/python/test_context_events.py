@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _session_cases import older_sdk_request
 from _scenarios import observations
 from agent_subprocess import CompactionUpdate, ContextUpdate, SessionFinished, TurnFinished, TurnStarted
-from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, claude_control, claude_input, claude_interrupt, claude_response,
     claude_scenario, codex_completed, codex_config, codex_loaded, codex_notification, codex_open, codex_opened, codex_thread,
@@ -281,7 +281,7 @@ class ClaudeContextTest(ContextCase):
     @needs_debug_core
     async def test_without_the_consent_a_record_starts_no_turn_of_claudes_own(self):
         script = self.script(answered(1), native("claude.system_init"), compacting(), {"touch": "sent"})
-        with patch.object(_handshake, "CHAT_CONTEXT_FEATURE", "absent"):
+        with older_sdk_request("context_events"):
             async with self.client("claude", script) as client:
                 async with await self.open(client, "claude") as session:
                     events = session.events()
@@ -349,7 +349,7 @@ class ClaudeContextTest(ContextCase):
     async def test_an_sdk_without_the_consent_sees_nothing_new(self):
         script = self.script(compacting(), verdict("success"), boundary("auto"), answered(1),
                              claude_input("Second", CLAUDE_ID), answered(2))
-        with patch.object(_handshake, "CHAT_CONTEXT_FEATURE", "absent"):
+        with older_sdk_request("context_events"):
             seen = await self.chat("claude", script, [("First", 1, 0), ("Second", 1, 0)])
         self.assertEqual(shown(seen), [("turn", "completed")] * 2)
         self.assertEqual(self.requests(), [])

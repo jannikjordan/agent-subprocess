@@ -166,7 +166,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             await asyncio.gather(*session._policy_tasks)
                         expected = ('allow' if provider == 'claude' else 'accept') if choice == 'auto_approve' else ('deny' if provider == 'claude' else 'decline')
                         self.assertEqual([x['decision'] for x in transport.frames], [expected])
-                        self.assertFalse(session._receipts)
+                        self.assertFalse(session._receipts._pending)
                         with self.assertRaises(SessionError):
                             await session.reply('a1', expected)
                         await session._on_control(control(provider, 3, 'approval_resolved', request_id='a1',
@@ -302,7 +302,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             session._publish(Finished(RunResult(session.run_id, provider, 'failed',
                                 error=RunError('core_error', 'Synthetic EOF without receipts.'))))
                             await asyncio.gather(*tasks, return_exceptions=True)
-                            self.assertFalse(session._receipts)
+                            self.assertFalse(session._receipts._pending)
                             self.assertFalse(session._policy_tasks)
                             self.assertFalse(session._approvals)
                             self.assertEqual(transport.frames, frames)

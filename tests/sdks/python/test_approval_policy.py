@@ -245,7 +245,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                                 await asyncio.gather(*session._policy_tasks)
                                 self.assertEqual(len(transport.frames), 1)
                                 self.assertEqual(transport.frames[0]["decision"], data["policy_decision"])
-                                self.assertFalse(session._receipts)
+                                self.assertFalse(session._receipts._pending)
                                 self.assertFalse(transport.session_cancelled)
                                 with self.assertRaises(SessionError):
                                     await session.reply("a1", "accept")
@@ -265,7 +265,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*session._policy_tasks)
                 self.assertEqual([x["type"] for x in transport.frames], ["approval_reply", "interrupt"])
                 self.assertTrue(transport.session_cancelled)
-                self.assertFalse(session._receipts)
+                self.assertFalse(session._receipts._pending)
             session._fail_pending(_CLOSING)
 
     async def test_a_card_without_an_offered_answer_interrupts_the_turn(self):
@@ -340,7 +340,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                         for frame in transport.frames:
                             await transport.receipt(frame)
                     await asyncio.gather(*tasks, return_exceptions=lost)
-                    self.assertFalse(session._receipts)
+                    self.assertFalse(session._receipts._pending)
                     self.assertEqual(len({x["command_id"] for x in transport.frames}), 4)
                 session._fail_pending(_CLOSING)
 
@@ -351,9 +351,10 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess._transport.core_transport import CoreTransport
         from test_session_conformance import CloseWithoutConsumerTest
         from _binaries import debug_core
-        from _session_cases import ADAPTER_HOOK, adapter_handoff
+        from _session_cases import ADAPTER_HOOK, adapter_handoff, small_window
         from _scenarios import wait_for_path
         from agent_subprocess import Client, _session_api
+        full = small_window(self, 8)
         for choice in ("auto_approve", "auto_deny"):
             owner = CloseWithoutConsumerTest()
             case, root, workspace, executable, environment = owner.fixture()
@@ -363,11 +364,12 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
             adapter = case["adapter"]
             adapter["turns"] = [[{"approval": card("tool", decisions=["deny"]), "as": "pending"},
                 {"await_reply": "pending"}, {"touch": "replied"},
-                {"snapshots": {"count": 4, "text_bytes": 1024}},
+                {"snapshots": {"count": 16, "text_bytes": 1024}},
                 {"touch": "filled"}, {"await_interrupt_request": {}},
                 {"touch": "interrupt-observed"}, {"stop_reading": {}}]]
             adapter["turns"][0][0]["approval"].pop("request_id")
             environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
+            full.clear()
             session = None
             try:
                 with patch.dict(os.environ, environment, clear=True), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET)):
@@ -377,6 +379,7 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
                         await session.send("Synthetic task.")
                         self.assertTrue(await wait_for_path(root / "replied", _BUDGET))
                         self.assertTrue(await wait_for_path(root / "filled", _BUDGET))
+                        await full.wait()  # nothing is read: the window is used up
                         await session.close()
                         events = [event async for event in session.events()]
                         self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
@@ -384,7 +387,7 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
                         self.assertGreaterEqual(len(receipts), 2)
                         observed = json.loads((root / "adapter-observed.json").read_text())
                         self.assertEqual([x["decision"] for x in observed["replies"]], ["deny"])
-                        self.assertFalse(session._receipts)
+                        self.assertFalse(session._receipts._pending)
                         self.assertEqual(events[-1].result.status, "closed")
             finally:
                 (root / "release-provider").touch()

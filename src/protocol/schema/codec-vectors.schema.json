@@ -31,6 +31,18 @@
     "vectors": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/vector"}}
   },
   "$defs": {
+    "barrier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["last_sequence", "ordinary_count", "close_id", "status", "error_code"],
+      "properties": {
+        "last_sequence": {"type": "integer", "minimum": 0},
+        "ordinary_count": {"type": "integer", "minimum": 0},
+        "close_id": {"type": ["string", "null"]},
+        "status": {"type": "string"},
+        "error_code": {"type": ["string", "null"]}
+      }
+    },
     "expect": {
       "type": "object",
       "additionalProperties": false,
@@ -76,6 +88,17 @@
           }
         },
         "expect": {"$ref": "#/$defs/expect"},
+        "credit": {
+          "description": "What an SDK with event credit has sent before it reads a vector recorded without credit; a codec without credit ignores it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sent_commands"],
+          "properties": {"sent_commands": {"$ref": "#/properties/context/properties/sent_commands"}}
+        },
+        "barrier": {
+          "description": "The commands_done barrier an SDK with event credit reads before this frame; a codec without credit ignores it.",
+          "$ref": "#/$defs/barrier"
+        },
         "frames": {
           "description": "An ordered list of inputs fed to one decoder, each with its own expectation. A frame after finished is fed too and must be rejected by the codec: these vectors test the decoder, while a transport that stops reading after finished never passes it later bytes. A rejected frame ends the list.",
           "type": "array",
@@ -99,7 +122,8 @@
                   "suffix": {"type": "string"}
                 }
               },
-              "expect": {"$ref": "#/$defs/expect"}
+              "expect": {"$ref": "#/$defs/expect"},
+              "barrier": {"$ref": "#/$defs/barrier"}
             },
             "oneOf": [{"required": ["input"]}, {"required": ["input_base64"]}, {"required": ["generate"]}]
           }

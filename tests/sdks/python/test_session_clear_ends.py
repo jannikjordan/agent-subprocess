@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _session_cases import small_window
 from agent_subprocess import ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
 from test_native_sessions import CLAUDE_ID, claude_interrupt, claude_response, expected, native
 from test_provider_turns import MINE, ended, said, user
@@ -174,6 +175,35 @@ class ClearEndsTest(ClearCase):
     @needs_debug_core
     async def test_a_persistent_chat_goes_on_after_clear(self):
         await self.goes_on()
+
+    @needs_debug_core
+    async def test_two_identities_arrive_through_a_saturated_transport(self):
+        """Nothing is read until the window is used up, so the second identity
+        leaves the core only for the credit of what is read."""
+        full = small_window(self, 4)
+        script = self.script(*clear(), *message("Flood", NEW_ID, 2), *clear(NEW_ID, THIRD_ID, number=3))
+        async with self.opened(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            sending = asyncio.ensure_future(self.send_all(session, ("/clear", "Flood", "/clear")))
+            await asyncio.wait_for(full.wait(), BOUND)
+            states, turns = [], 0
+            async with asyncio.timeout(BOUND):
+                async for event in events:
+                    if isinstance(event, SessionState):
+                        states.append(event.native_session_id)
+                    turns += isinstance(event, TurnFinished)
+                    if turns == 3:
+                        break
+                await sending
+            await self.close(session, events)
+        self.assertEqual(states, [NEW_ID, THIRD_ID])
+
+    async def send_all(self, session, texts):
+        """Send each text as soon as the core takes it: one turn runs at a time."""
+        for text in texts:
+            while (await session.send(text)).outcome != "accepted":
+                await asyncio.sleep(0.1)
 
     @needs_debug_core
     async def test_records_of_the_new_session_before_its_init_still_count(self):

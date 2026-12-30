@@ -34,7 +34,7 @@
       "expect": {"accept": false, "code": "invalid_request"}
     },
     {
-      "name": "set_mode refusal requires permission_denied for a missing acknowledgement",
+      "name": "set_mode refusal requires permission_denied for a missing acknowledgement", "credit": {"sent_commands": [{"command_id": "c1", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"rejected\",\"error\":{\"code\":\"permission_denied\",\"message\":\"Full access needs acknowledgement.\",\"reason\":\"unrestricted_ack_required\"}}}",
       "expect": {"accept": true, "fields": {"data.error.reason": "unrestricted_ack_required"}}

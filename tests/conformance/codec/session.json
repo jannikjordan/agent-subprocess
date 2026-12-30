@@ -198,7 +198,7 @@
       "expect": {"accept": true, "fields": {"data.input.check": "kept"}}
     },
     {
-      "name": "error reason paired with the wrong code",
+      "name": "error reason paired with the wrong code", "credit": {"sent_commands": [{"command_id": "c1", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"rejected\",\"error\":{\"code\":\"provider_error\",\"message\":\"x\",\"reason\":\"decision_not_offered\"}}}",
       "expect": {"accept": false, "code": "core_error"}
@@ -390,7 +390,7 @@
       "expect": {"accept": true, "fields": {"data.count": "12"}}
     },
     {
-      "name": "command_result rejected turn_active",
+      "name": "command_result rejected turn_active", "credit": {"sent_commands": [{"command_id": "c3", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c3\",\"outcome\":\"rejected\",\"error\":{\"code\":\"turn_active\",\"message\":\"A turn is running.\"}}}",
       "expect": {"accept": true, "fields": {"data.error.code": "turn_active"}}
@@ -413,7 +413,7 @@
       "expect": {"accept": true}
     },
     {
-      "name": "command_result rejected with reason",
+      "name": "command_result rejected with reason", "credit": {"sent_commands": [{"command_id": "c2", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"reason\":\"decision_not_offered\",\"message\":\"x\"}}}",
       "expect": {"accept": true, "fields": {"data.error.reason": "decision_not_offered"}}
@@ -433,13 +433,13 @@
     {
       "name": "session finished",
       "direction": "inbound",
-      "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":\"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60\"}}",
+      "barrier": {"last_sequence": 0, "ordinary_count": 0, "close_id": null, "status": "closed", "error_code": null}, "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":\"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60\"}}",
       "expect": {"accept": true}
     },
     {
       "name": "session finished failed, untrusted workspace",
       "direction": "inbound",
-      "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"failed\",\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"The workspace is not trusted.\"},\"native_session_id\":null}}",
+      "barrier": {"last_sequence": 0, "ordinary_count": 0, "close_id": null, "status": "failed", "error_code": "unsupported_setting"}, "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"failed\",\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"The workspace is not trusted.\"},\"native_session_id\":null}}",
       "expect": {"accept": true, "fields": {"session.error.reason": "workspace_untrusted"}}
     },
     {
@@ -557,19 +557,19 @@
       "expect": {"accept": false, "code": "core_error"}
     },
     {
-      "name": "error reason outside its set",
+      "name": "error reason outside its set", "credit": {"sent_commands": [{"command_id": "c2", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"reason\":\"session_busy\",\"message\":\"x\"}}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {
-      "name": "unknown error code",
+      "name": "unknown error code", "credit": {"sent_commands": [{"command_id": "c2", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"busy\",\"message\":\"x\"}}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {
-      "name": "sdk-only consumer_stalled from the core",
+      "name": "sdk-only consumer_stalled from the core", "credit": {"sent_commands": [{"command_id": "c2", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"consumer_stalled\",\"message\":\"x\"}}}",
       "expect": {"accept": false, "code": "core_error"}
@@ -599,7 +599,7 @@
       "expect": {"accept": false, "code": "core_error"}
     },
     {
-      "name": "command_result inside a turn",
+      "name": "command_result inside a turn", "credit": {"sent_commands": [{"command_id": "c1", "closing": false}]},
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":\"t1\",\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
       "expect": {"accept": false, "code": "core_error"}
@@ -643,7 +643,7 @@
       ]
     },
     {
-      "name": "finished ends the session",
+      "name": "finished ends the session", "credit": {"sent_commands": [{"command_id": "c1", "closing": false}]},
       "direction": "inbound",
       "frames": [
         {
@@ -651,7 +651,7 @@
           "expect": {"accept": true}
         },
         {
-          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "barrier": {"last_sequence": 1, "ordinary_count": 1, "close_id": null, "status": "closed", "error_code": null}, "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
           "expect": {"accept": true}
         },
         {

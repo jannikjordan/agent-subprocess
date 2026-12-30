@@ -5,12 +5,12 @@ from unittest.mock import patch
 import test_native_sessions as sessions
 import test_session_agents as agents
 from _binaries import needs_debug_core
+from _session_cases import older_sdk_request
 from _scenarios import observations
 from agent_subprocess import (
     AgentUpdate, AgentsFinished, AnswerDelta, AnswerSnapshot, RunSettingError, SessionError, SessionFinished,
     SessionNotice, SubAgents, ToolCall, TurnFinished, TurnStarted,
 )
-from agent_subprocess._transport import handshake as _handshake
 from test_operation_discovery import entry
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CONTROL_TIMEOUT_HOOK, claude_control, claude_scenario, codex_completed, codex_notification,
@@ -264,8 +264,8 @@ class SubAgentViewTest(sessions.NativeSessionCase):
 
     @needs_debug_core
     async def test_the_view_needs_both_consents(self):
-        for constant in ("AGENT_APPROVALS_FEATURE", "PROVIDER_TURNS_FEATURE"):
-            with self.subTest(constant), patch.object(_handshake, constant, "absent"):
+        for member in ("agent_approvals", "provider_turns"):
+            with self.subTest(member), older_sdk_request(member):
                 self.assertEqual((await self.refused(sub_agents=SHOWN)).code, "invalid_request")
 
     @needs_debug_core
