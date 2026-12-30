@@ -89,6 +89,24 @@ impl<'a> Session<'a> {
     /// No failed turn says that a limit broke, so the end of each tree does too.
     fn say_limit(&mut self, message: &str) {
         self.trees.mark_incomplete();
+        self.limit_notice(message);
+    }
+
+    /// The end of the session puts its own failure on every open turn, so a
+    /// limit that one of them was told of would go unsaid.
+    pub(super) fn say_replaced_limit(&mut self) {
+        let told = self.turns().filter(|turn| turn.terminal.is_some());
+        let limit = told
+            .filter_map(|turn| turn.provider_failure.as_ref())
+            .find(|failure| failure.code == LIMIT_CODE)
+            .map(|failure| failure.message.clone());
+        if let Some(message) = limit {
+            self.limit_notice(&message);
+        }
+    }
+
+    /// One stop says a broken limit once.
+    fn limit_notice(&mut self, message: &str) {
         if std::mem::replace(&mut self.trees.limit_said, true) {
             return;
         }
@@ -101,7 +119,8 @@ impl<'a> Session<'a> {
         if let Some(broken) = self.trees.take_broken() {
             self.stop_agents(Failure::new(LIMIT_CODE, broken), true)?;
         }
-        // Only now: the join that ended a stop still belongs to it.
+        // A join that ended a stop still belonged to it, and a limit that found
+        // nothing to stop has no stop of its own to end.
         self.trees.limit_said &= self.closing || self.interrupt.is_some();
         let idle = !self.any_turn() && !self.closing;
         if self.trees.advance(Instant::now(), idle, !self.cli.is_empty()) && !self.closing {

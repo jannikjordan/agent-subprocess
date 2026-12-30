@@ -309,6 +309,12 @@ impl Trees {
         self.trees.values_mut().for_each(Tree::give_up);
     }
 
+    /// The stop ended and the next one says its limit again. A join whose
+    /// limit is still to be taken ended this one and belongs to it.
+    pub(super) fn end_stop(&mut self) {
+        self.limit_said &= self.broken.is_some();
+    }
+
     pub(super) fn mark_incomplete(&mut self) {
         self.trees.values_mut().for_each(|tree| tree.incomplete = true);
     }
