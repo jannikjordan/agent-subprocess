@@ -26,6 +26,7 @@ mod inventory;
 mod outcome;
 mod probe;
 mod record;
+mod resume;
 mod request;
 
 use admission::new_admission;
@@ -309,6 +310,7 @@ pub(crate) async fn run(
         inventory_events: request.inventory_events,
         writer,
         claim: None,
+        chat: None,
         schema: None,
         private_file: None,
         structured_output: None,
@@ -2016,6 +2018,7 @@ mod schema_tests {
             inventory_events: false,
             writer: &Writer::new(),
             claim: None,
+            chat: None,
             schema: None,
             private_file: None,
             structured_output: None,

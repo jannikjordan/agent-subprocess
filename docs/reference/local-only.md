@@ -26,7 +26,7 @@ The core reads the file at every start. It walks from `/` without following link
 
 | Call | In the mode |
 | --- | --- |
-| Claude `prompt_only` and `workspace_read` runs, their chats by resume, app tools | Offered, with text, resume, answer deltas, output schema, reports and the usage guard |
+| Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports and the usage guard |
 | Claude status, usage and model reading, sign-out, sign-in by code | Offered |
 | Every Codex call | Refused: Codex is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
@@ -39,6 +39,12 @@ The core reads the file at every start. It walks from `/` without following link
 A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` answers the same way.
 
 Only personal Claude plans run in the mode. Organization settings can override the library's switches and run a hook while the CLI starts, so Team and Enterprise accounts are refused.
+
+## Resume
+
+The mode resumes only a chat that it started itself. When a persistent run in the mode succeeds, the core keeps an entry beside its session claims: provider, account folder, workspace, permissions and session ID, never any content. A resume needs the same values, and they are checked again before the prompt goes out. A chat from before, from another tool or without the mode is refused with `local_only_refused`, and so is one whose first run failed or was stopped. An entry lasts as long as the claims do.
+
+The entry keeps foreign sessions out. It is no protection against code that runs as the same user.
 
 ## What your host must own
 

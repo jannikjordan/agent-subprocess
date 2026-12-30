@@ -11,6 +11,7 @@ use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
+use crate::system::claims::StartedChat;
 use crate::system::platform;
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
 use crate::system::process::{command, restricted_environment};
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use super::execute::Prepared;
 use super::record::RunState;
+use super::resume::bind_chat;
 use super::request::{Checked, prompt_problem};
 use super::outcome::generation_unavailable;
 use super::{Run, select_installation};
@@ -44,6 +46,8 @@ pub(super) struct Settled {
     command: Vec<OsString>,
     /// The usage guard with the preflight readings that admitted the run.
     gate: Option<(Guard, Arc<Snapshot>)>,
+    /// The chat of "local calls only", confirmed before the prompt goes out.
+    chat: Option<StartedChat>,
     readings: Readings,
 }
 
@@ -59,8 +63,14 @@ impl Settled {
         Readings,
     ) {
         let admitted = Arc::clone(&self.readings);
-        let gate = self.gate.map(|(guard, admission)| {
-            move || admission.admit(&guard, &mut admitted.lock().unwrap())
+        let Self { gate: guarded, chat, .. } = self;
+        let gate = (guarded.is_some() || chat.is_some()).then(|| {
+            move || {
+                chat.as_ref().map_or(Ok(()), StartedChat::confirm)?;
+                guarded.as_ref().map_or(Ok(()), |(guard, admission)| {
+                    admission.admit(guard, &mut admitted.lock().unwrap())
+                })
+            }
         });
         (self.command, gate, self.readings)
     }
@@ -118,6 +128,8 @@ pub(super) async fn admit<'a>(
 ) -> Result<Admitted<'a>> {
     let Run { request, stop, deadline, local_only, .. } = run;
     let guard = usage_guard(request)?;
+    // Before the first process: a resume that the mode did not start ends here.
+    bind_chat(run, checked, prepared, state).await?;
     let platform = checked.platform();
     let probe = prepared.probe.path();
     let account = account_launch(request.provider, probe)?;
@@ -210,6 +222,7 @@ impl Admitted<'_> {
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,
+                    chat: state.chat.clone(),
                 };
                 Usage::Claude(Box::new(OwnUsage { command, policy }))
             }
@@ -227,7 +240,8 @@ impl Admitted<'_> {
                 };
                 name_model(run, prepared, &argv, &mut command, state).await?;
                 let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
-                Usage::Open(Settled { command, gate, readings })
+                let chat = state.chat.clone();
+                Usage::Open(Settled { command, gate, chat, readings })
             }
         };
         Ok(Cleared { plan, usage })
@@ -244,7 +258,10 @@ async fn command_line(
 ) -> Result<Vec<OsString>> {
     let Run { request, stop, deadline, .. } = run;
     let cwd = checked.cwd();
-    if let Session::Resume(id) = prepared.session {
+    // In "local calls only" the claim was taken at admission.
+    if let Session::Resume(id) = prepared.session
+        && state.claim.is_none()
+    {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = crate::account::folder::store(provider, &restricted_environment(), cwd);

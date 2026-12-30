@@ -1,11 +1,18 @@
 //! Exclusive writer claims shared by persistent runs and interactive sessions.
 
+mod entry;
+mod namespace;
 pub(crate) mod sha256;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use entry::StartedChat;
+pub(crate) use namespace::open_claim;
+use namespace::{claim_directory_in, namespace_paths};
+#[cfg(test)]
+use namespace::open_claim_in;
 #[cfg(unix)]
 pub(crate) use unix::Namespace;
 #[cfg(target_os = "macos")]
@@ -22,7 +29,7 @@ use crate::system::process::{self, Stop};
 use crate::providers::{Provider, is_session_id};
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
 
@@ -596,61 +603,18 @@ fn namespace_error() -> Failure {
     claim_error()
 }
 
-fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
-    #[cfg(all(debug_assertions, target_os = "linux"))]
-    if let Some(home) = crate::base::hooks::get(crate::base::hooks::CLAIM_ACCOUNT_HOME) {
-        return Namespace::home_paths(PathBuf::from(home));
-    }
-    #[cfg(debug_assertions)]
-    if let Some(path) = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from) {
-        return Some((path.clone(), path));
-    }
-    Namespace::account_paths()
-}
-
-pub(crate) fn open_claim(key: &str) -> io::Result<File> {
-    let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
-    open_claim_in(anchor, &base, key)
-}
-
-fn open_claim_in(mut anchor: PathBuf, base: &std::path::Path, key: &str) -> io::Result<File> {
-    let relative = base
-        .strip_prefix(&anchor)
-        .map_err(|_| io::ErrorKind::PermissionDenied)?;
-    let security = Namespace::new()?;
-    security.verify_directory(&anchor, false)?;
-    for part in relative.components().chain(
-        CLAIM_DIRECTORY_COMPONENTS
-            .into_iter()
-            .map(|name| Component::Normal(name.as_ref())),
-    ) {
-        let Component::Normal(name) = part else {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        };
-        anchor.push(name);
-        let private = !base.starts_with(&anchor);
-        match security.verify_directory(&anchor, private) {
-            Ok(()) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        match security.create_directory(&anchor) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        security.verify_directory(&anchor, private)?;
-    }
-    security.open_file(&anchor.join(key))
-}
-
 fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
+    format!("{}.lock", session_key(provider, store, id))
+}
+
+/// The name of one native session in one store.
+fn session_key(provider: Provider, store: &Identity, id: &str) -> String {
     let mut bytes = provider.name().as_bytes().to_vec();
     bytes.push(0);
     bytes.extend_from_slice(&store.0.to_le_bytes());
     bytes.extend_from_slice(&store.1.to_le_bytes());
     bytes.extend_from_slice(id.as_bytes());
-    format!("{}.lock", sha256::hex(bytes))
+    sha256::hex(bytes)
 }
 
 #[cfg(test)]

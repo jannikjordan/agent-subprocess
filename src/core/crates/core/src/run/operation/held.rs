@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use super::Run;
 use super::admission::{Readings, Settled};
 use super::execute::{run_record, settle_plain};
+use super::resume::keep_chat;
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -324,12 +325,16 @@ pub(super) async fn send_held(
     if !held.released() {
         return Err(unsent().into());
     }
-    if !usage {
-        return settle_plain(run, state, exit).await;
+    if usage {
+        if let Some(failure) = exit.incomplete() {
+            return Err(failure.into());
+        }
+        let answer = usable_run_answer(&state.decoder);
+        settle_provider(&state.decoder, &exit, None, answer, FailureOrder::Plain)?;
+    } else {
+        settle_plain(run, state, exit).await?;
     }
-    if let Some(failure) = exit.incomplete() {
-        return Err(failure.into());
-    }
-    settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
-        .map_err(Into::into)
+    // Only a proven run that succeeded leaves a chat the mode resumes.
+    keep_chat(run, state).await;
+    Ok(())
 }

@@ -13,6 +13,7 @@ use crate::account::auth::Window;
 use crate::account::auth::guard::{claude_readings, probe_failed, strict_record};
 use crate::account::auth::unverified;
 use crate::base::failure::Failure;
+use crate::system::claims::StartedChat;
 use crate::system::process::{InputGate, MAX_RECORD, Prepared, Reply, Stop, bounded_fs, check_deadline};
 use crate::rules::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
 use serde::Deserialize;
@@ -142,6 +143,8 @@ pub(crate) struct Policy {
     pub(crate) readings: Arc<Mutex<Vec<Window>>>,
     pub(crate) stop: Stop,
     pub(crate) deadline: Instant,
+    /// The chat of "local calls only", confirmed before the prompt goes out.
+    pub(crate) chat: Option<StartedChat>,
 }
 
 impl Policy {
@@ -185,6 +188,7 @@ impl Policy {
             return Err(Failure::cancelled());
         }
         check_deadline(self.deadline)?;
+        self.chat.as_ref().map_or(Ok(()), StartedChat::confirm)?;
         snapshot.admit(&self.guard, &mut self.readings.lock().unwrap())
     }
 }
