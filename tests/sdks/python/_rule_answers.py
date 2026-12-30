@@ -14,7 +14,8 @@ from _binaries import fake_cli, real_core
 from _rule_replay import replaying
 from _rule_status import StatusQueries
 from _rule_selection import SKIPPED, Selection
-from _rule_values import read_app_images, CASES, PROVIDERS, executables, observations_name, pair_cases, request_fields, single_cases
+from _rule_values import (CASES, PROVIDERS, executables, observations_name, pair_cases, read_app_images, request_fields,
+                          scenario, single_cases, unreported)
 from _scenarios import open_observations, workspace_directory
 from test_conformance import confined_environment, discovery_problem
 from agent_subprocess import (
@@ -195,8 +196,10 @@ class Recorder(StatusQueries):
         for number in range(_SLOTS):
             self._slots.put_nowait(f"slot{number}")
         self._overrides = {
-            slot: executables(root, fake, CASES["clis"]["current"], slot)
-            for slot in (f"slot{number}" for number in range(_SLOTS))
+            (f"slot{number}", answers is unreported): executables(root, fake, CASES["clis"]["current"],
+                                                                 f"slot{number}", answers)
+            for number in range(_SLOTS)
+            for answers in (scenario, unreported)
         }
 
     async def record(self, group: str) -> dict:
@@ -337,9 +340,16 @@ class Recorder(StatusQueries):
             found = [str(error)]
         return ["raise", type(error).__name__, *self.scrub(found)]
 
+    def _overrides_of(self, slot: str, base: dict, chosen: dict) -> dict:
+        """App tools and a usage guard bind a store. Their recorded CLI names no folder."""
+        settings = {**base, **chosen}
+        guarded = settings.get("max_used_percent") not in (None, {"$pairs": []})
+        return self._overrides[slot, guarded or settings.get("permissions") == "app_tools"]
+
     async def _run(self, slot, provider, base, chosen, every_entry) -> int:
         """Ask through `client.start`; single settings also through `run` and `Session`."""
-        client = Client(executables=self._overrides[slot])
+        overrides = self._overrides_of(slot, base, chosen)
+        client = Client(executables=overrides)
 
         async def start(request):
             async with client.start(request) as session:
@@ -349,7 +359,7 @@ class Recorder(StatusQueries):
             return self._result(await client.run(request))
 
         async def direct(request):
-            session = Session(request, self._overrides[slot].get(request.provider), _core=client._core)
+            session = Session(request, overrides.get(request.provider), _core=client._core)
             try:
                 return await self._finished(session)
             finally:
@@ -378,7 +388,7 @@ class Recorder(StatusQueries):
         return ["result", result.status, *self.scrub(error_fields(error) if error else [None] * 5)]
 
     async def _open(self, slot, provider, base, chosen, every_entry) -> int:
-        client = Client(executables=self._overrides[slot])
+        client = Client(executables=self._overrides_of(slot, base, chosen))
         try:
             request = SessionRequest(**request_fields(provider, base, chosen, str(self.workspace)))
             session = await client.open_session(request)
