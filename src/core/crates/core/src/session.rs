@@ -60,7 +60,7 @@ pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 // The user's cutoff expires before the automatic refusal can be written.
 // Give the refusal a short budget for I/O without extending a grant.
 const APPROVAL_REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
-const TEXT_LIMIT: usize = 1024 * 1024;
+const TEXT_LIMIT: usize = crate::rules::run_rules::MAX_PROMPT_BYTES;
 const REVIEW_ID_PREFIX: &str = "review:";
 const COMMAND_LIMIT: usize = crate::rules::run_rules::RECEIPT_FRAMES - 1;
 

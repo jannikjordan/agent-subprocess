@@ -36,8 +36,7 @@ def _reject(_value: object) -> bool:
 class InboundFrames:
     """Checks the frames of one operation, in order, and converts them.
 
-    Pass the run's ID and provider for a run, nothing for an inventory, and
-    the opt-in request fields the request carries. `accept` takes each line
+    Pass the run's ID and provider for a run, nothing for an inventory. `accept` takes each line
     from `LineReader` and returns `Hello`, then a `RunEvent` per event (still
     numbered by the wire), then `Finished`. After `Finished` it rejects every
     frame; the caller ignores them.
@@ -50,7 +49,6 @@ class InboundFrames:
         self,
         run_id: str | None = None,
         provider: Provider | None = None,
-        opt_ins: frozenset[str] = frozenset(),
         reports: ReportSpec | None = None,
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)

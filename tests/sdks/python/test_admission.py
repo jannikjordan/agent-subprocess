@@ -201,16 +201,16 @@ class ImageConstructors(unittest.TestCase):
 
 class ProtocolAdmission(unittest.TestCase):
     def test_independent_hello_bits(self):
-        for opt_in, hello_feature in (("max_used_percent", "image_input"), ("images", "usage_headroom")):
-            with self.subTest(opt_in=opt_in), self.assertRaises(MissingCoreFeature) as caught:
-                InboundFrames("test", "claude", frozenset({opt_in})).accept(hello(hello_feature))
+        for hello_feature in ("image_input", "usage_headroom"):
+            with self.subTest(hello_feature=hello_feature), self.assertRaises(MissingCoreFeature) as caught:
+                InboundFrames("test", "claude").accept(hello(hello_feature))
             self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_guard_readings_are_decoded(self):
         reading = {"kind": "session", "used_percent": 85, "window_minutes": 300, "resets_at": "2030-01-01T00:00:00Z"}
 
         def inbound():
-            result = InboundFrames("test", "claude", frozenset({"max_used_percent"}))
+            result = InboundFrames("test", "claude")
             result.accept(hello(*CURRENT))
             return result
 
@@ -221,18 +221,15 @@ class ProtocolAdmission(unittest.TestCase):
 
     def test_image_cleanup_companion(self):
         error = {"code": "image_cleanup_failed", "reason": "process_unsettled"}
-        for opt, code, payload in (
-            (("images",), None, error),
-            (("images",), "image_cleanup_failed", {**error, "path": "/synthetic"}),
-        ):
-            frames = InboundFrames("test", "claude", frozenset(opt))
+        for code, payload in ((None, error), ("image_cleanup_failed", {**error, "path": "/synthetic"})):
+            frames = InboundFrames("test", "claude")
             frames.accept(hello(*CURRENT))
             with self.assertRaises(WireError):
                 frames.accept(finished(code, image_cleanup_error=payload))
         for code, status in (
             ("image_cleanup_failed", "failed"), ("timeout", "timed_out"), ("cancelled", "cancelled")
         ):
-            frames = InboundFrames("test", "claude", frozenset({"images"}))
+            frames = InboundFrames("test", "claude")
             frames.accept(hello(*CURRENT))
             frame = json.loads(finished(code, image_cleanup_error=error))
             frame["result"]["status"] = status
@@ -243,11 +240,10 @@ class ProtocolAdmission(unittest.TestCase):
     def test_codex_request_and_result_with_images(self):
         stills = (png(), png(2, 2))
         request = RunRequest("codex", Path.cwd(), Prompt.text("x", images=tuple(map(ImageInput.from_bytes, stills))))
-        frame, opt_ins = prepare_run("test", request, None)
-        sent = json.loads(frame)
-        self.assertEqual((sent["provider"], sent["prompt"], opt_ins), ("codex", "x", frozenset({"images"})))
+        sent = json.loads(prepare_run("test", request, None))
+        self.assertEqual((sent["provider"], sent["prompt"]), ("codex", "x"))
         self.assertEqual([base64.b64decode(image["data"], validate=True) for image in sent["images"]], list(stills))
-        frames = InboundFrames("test", "codex", opt_ins)
+        frames = InboundFrames("test", "codex")
         frames.accept(hello(*CURRENT))
         result = frames.accept(finished(provider="codex", actual_model="gpt-fixture")).result
         self.assertEqual((result.provider, result.status, result.text, result.actual_model),
@@ -303,7 +299,7 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
         request = RunRequest("claude", Path.cwd(), Prompt.text("x"), max_used_percent=thresholds)
         snapshot = read_run(request, True).request
         thresholds["session"] = 60
-        self.assertIn(b'"session":80.0', prepare_run("test", snapshot, None)[0])
+        self.assertIn(b'"session":80.0', prepare_run("test", snapshot, None))
         for bad in ({"session": True}, {"session": float("nan")}, {"weekly": -1}, {"unknown": 10}):
             candidate = replace(request, max_used_percent=bad, permissions="user_cli", workspace_trusted=True)
             with self.assertRaises(RunSettingError) as raised:

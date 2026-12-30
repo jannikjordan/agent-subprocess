@@ -93,7 +93,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     def test_artifact_metadata_is_decoded_only_for_an_image_destination(self):
         request = RunRequest("codex", ".", Prompt.text("Synthetic."), native_tools=["image_generation"],
                              artifact_dir=Path.cwd())
-        _, opt_ins = prepare_run("run", request, None)
         hello = json.dumps({
             "type": "hello", "protocol": 1, "core_version": "0.8.0",
             "features": CURRENT,
@@ -107,7 +106,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             },
         }).encode()
 
-        frames = InboundFrames("run", "codex", opt_ins)
+        frames = InboundFrames("run", "codex")
         frames.accept(hello)
         result = frames.accept(finished).result
         self.assertEqual(result.artifacts[0].path, path)
@@ -117,7 +116,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _image_frames(features, **request):
         request = RunRequest("codex", ".", Prompt.text("Synthetic."), **request)
-        frames = InboundFrames("run", "codex", prepare_run("run", request, None)[1])
+        frames = InboundFrames("run", "codex")
         frames.accept(json.dumps({
             "type": "hello", "protocol": 1, "core_version": "0.8.0", "features": features,
         }).encode())

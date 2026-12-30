@@ -12,7 +12,7 @@ from agent_subprocess import Client, ModelInfo, Prompt, ProviderInfo, RunRequest
 from _binaries import real_core
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, observations, write_scenario
 from agent_subprocess._codec.inbound import InboundFrames
-from agent_subprocess._codec.providers import encode_list_providers
+from agent_subprocess._codec.providers import encode_list_providers, model_request
 from agent_subprocess._codec.errors import MissingCoreFeature, WireError
 from agent_subprocess._codec.run_request import prepare_run
 
@@ -32,19 +32,18 @@ class ModelCatalogTests(unittest.TestCase):
         ):
             with self.subTest(provider=provider, model=model, literal=literal):
                 request = RunRequest(provider=provider, prompt=Prompt.text("Hello"), cwd=".", model=model, model_literal=literal)
-                data, opt_ins = prepare_run("run", request, None)
+                data = prepare_run("run", request, None)
                 frame = json.loads(data)
                 self.assertEqual({key: frame[key] for key in ("model", "model_literal") if key in frame}, expected)
-                self.assertEqual("model_literal" in opt_ins, "model_literal" in expected)
 
     def test_old_core_refuses_explicit_catalog_opt_in(self):
-        reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+        reader = InboundFrames()
         with self.assertRaises(MissingCoreFeature) as raised:
             reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": []}))
         self.assertEqual((raised.exception.code, raised.exception.message), ("core_error", OLDER_CORE))
 
     def test_a_core_without_model_names_is_an_older_core(self):
-        reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+        reader = InboundFrames()
         features = [name for name in CURRENT if name != "model_names"]
         with self.assertRaises(MissingCoreFeature) as raised:
             reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.18.0", "features": features}))
@@ -53,11 +52,12 @@ class ModelCatalogTests(unittest.TestCase):
     def test_only_a_model_request_asks_for_names(self):
         asked = json.loads(encode_list_providers(False, 1, include_models=True))
         self.assertEqual((asked["include_models"], asked["model_names"]), (True, True))
-        for options in ({}, {"include_models": True, "operation": "auth"}):
-            self.assertNotIn("model_names", json.loads(encode_list_providers(False, 1, **options)))
+        self.assertNotIn("model_names", json.loads(encode_list_providers(False, 1)))
+        # The client normalizes the pair before the codec writes it.
+        self.assertEqual(model_request("auth", True), ("auth", False))
 
     def test_inventory_decodes_names(self):
-        reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+        reader = InboundFrames()
         reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": CURRENT}))
         base = dict(executable=None, version=None, compatible=True, auth_status="signed_in", plan=None,
                     limits=[], usage_status="not_requested", error=None)
@@ -77,7 +77,7 @@ class ModelCatalogTests(unittest.TestCase):
                     plan=None, limits=[], usage_status="not_requested", error=None)
         for extra in ({"model": "gpt-9-sol", "aliases": ["sol"]}, {"family": "sol", "is_latest": True}):
             with self.subTest(extra=extra):
-                reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+                reader = InboundFrames()
                 reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.19.0", "features": CURRENT}))
                 entries = [dict(base, models=[{**row, **extra}]), dict(base, provider="claude")]
                 with self.assertRaises(WireError) as raised:

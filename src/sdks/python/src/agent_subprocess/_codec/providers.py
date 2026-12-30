@@ -43,7 +43,6 @@ def encode_list_providers(
     }
     if status_answers:
         frame["status_answers"] = True
-    operation, include_models = model_request(operation, include_models)
     if include_models:
         frame["include_models"] = True
         frame["model_names"] = True

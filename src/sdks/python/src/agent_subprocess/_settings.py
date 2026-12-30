@@ -24,6 +24,7 @@ from typing import TypeVar
 from . import _protocol_tables as _tables
 from ._models import (
     MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest, SubAgents,
+    _text_for_images,
 )
 from ._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
@@ -255,7 +256,7 @@ def _prompt(value: object) -> object:
         return {"$present": True}
     content = value.content
     try:
-        usable = content.strip() and "\0" not in content and len(content.encode()) <= MAX_PROMPT_BYTES
+        usable = _text_for_images(content) and len(content.encode()) <= MAX_PROMPT_BYTES
     except UnicodeError:
         usable = False
     return {**({"$present": True} if usable else _INVALID), "images": True}
