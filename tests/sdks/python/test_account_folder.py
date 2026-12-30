@@ -106,11 +106,14 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                 if event.kind in ("session", "finished"):
                     break
             await session.send("Synthetic.")
-            async for event in events:
-                if event.kind in ("turn_finished", "finished"):
+            turn = None
+            async for turn in events:
+                if turn.kind in ("turn_finished", "finished"):
                     break
+            self.assertEqual((turn.kind, turn.outcome), ("turn_finished", "completed"))
             await session.close()
-            return await session.wait()
+            async for event in events:
+                pass
 
     def app_tools(self):
         """The app's own server, which must not get the account folder."""
