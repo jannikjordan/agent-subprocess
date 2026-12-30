@@ -8,6 +8,7 @@ from functools import partial
 from typing import Any
 from uuid import uuid4
 
+from . import _protocol_tables as tables
 from ._operations.requests import SessionOperation
 from ._transport.core_transport import CoreTransport
 from ._transport.locate import CoreLocation
@@ -35,8 +36,7 @@ _Outcome = CommandResult | SessionFailure
 def refuse_manual_reply(policy: str | None) -> None:
     """A policy answers the approvals of its run or chat alone."""
     if policy is not None:
-        raise SessionError(SessionFailure(
-            "invalid_request", "Manual replies are unavailable while approval_policy is active."))
+        raise SessionError(SessionFailure(*tables.POLICY_MANUAL_REPLY))
 
 
 def reply_members(message: str | None, answers: Mapping[str, str] | None, next_mode: str | None) -> dict:

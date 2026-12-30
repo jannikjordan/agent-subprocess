@@ -186,6 +186,7 @@ CHAT_SESSION_FIELDS = {'persistent': {}, 'ephemeral': {'session': 'ephemeral'}}
 CHECK_CHAT_LEFT_OUT = ('context_window', 'sub_agents')
 MODEL_OPERATIONS = (None, 'run')
 MODEL_OPERATION = 'run'
+POLICY_MANUAL_REPLY = ('invalid_request', 'Manual replies are unavailable while approval_policy is active.')
 QUERY_RETENTION_PAIRS = {None: (('ephemeral', False), ('persistent', False), ('persistent', True), (None, False)), 'run': (('ephemeral', False), ('persistent', False), ('persistent', True), (None, False)), 'interactive': (('ephemeral', False), ('persistent', False), ('persistent', True), (None, False), (None, True))}
 QUERY_DISCOVERY = {'run': ((None, 'run'), True), 'interactive': ((None, 'chat'), False)}
 QUERY_PROFILE_SELECTION_ORDER = {'app_tools': ('app_tools_multi_server', 'app_tools_system_prompt', 'sub_agents', 'turn_usage', 'context_usage', 'compact', 'context_window', 'text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage', 'run_usage', 'live_usage', 'max_turns', 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases')}

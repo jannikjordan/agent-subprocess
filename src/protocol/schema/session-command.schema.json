@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/session-command.schema.json",
   "title": "Session command",
+  "x-policy-reply": {"code": "invalid_request", "message": "Manual replies are unavailable while approval_policy is active."},
   "description": "SDK to core, opt-in feature interactive, only after open_session. Every admitted command carries an SDK-assigned command_id, unique within the session, and gets exactly one command_result. The session accepts up to 16384 command IDs, then rejects the next new ID and settles failed with command_limit. Outside a session each command is a frame error. Enumerated values are open identifiers here: the SDK forwards them unchanged and the core rejects one it did not offer.",
   "oneOf": [
     {
