@@ -37,11 +37,12 @@ pub struct Requirement<'a> {
     pub positionals: Option<&'static [&'static str]>,
 }
 
-/// The option tokens among launch arguments, exactly as they are passed.
+/// The option names among launch arguments. A help declares an option without
+/// the value that an argument can carry after `=`.
 fn options(args: &[String]) -> Vec<&str> {
     args.iter()
-        .map(String::as_str)
         .filter(|arg| arg.starts_with('-') && *arg != "-")
+        .map(|arg| arg.split_once('=').map_or(arg.as_str(), |(name, _)| name))
         .collect()
 }
 

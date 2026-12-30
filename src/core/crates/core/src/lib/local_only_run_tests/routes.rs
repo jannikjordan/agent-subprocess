@@ -3,13 +3,13 @@
 //! process before a prompt. A refused route starts nothing.
 
 use super::*;
-use crate::account::local_only::TEST_ASKED_STARTS;
 use crate::run::operation::TEST_DISCOVERY_CANDIDATES;
 use crate::system::claims::TEST_NAMESPACE;
 use crate::system::platform::create_private_directory;
 use crate::system::policy::Asked;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The fake under one executable word, as the table asks for in the mode. It
 /// reads the scenario that lies beside it.
@@ -61,15 +61,15 @@ pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Val
         });
         with_guard_route(serve).await
     };
-    let asked_starts = Arc::default();
+    let checked = Arc::<AtomicUsize>::default();
     let before = kinds(fake).len();
-    let run = TEST_ASKED_STARTS.scope(Arc::clone(&asked_starts), scoped(fake, dispatched));
+    let run = process::TEST_CHECKED_STARTS.scope(Arc::clone(&checked), scoped(fake, dispatched));
     let code = tokio::time::timeout(Duration::from_secs(30), run).await.expect("no end");
     assert_eq!(code, 0);
     if local_only {
-        // Every process the mode starts went through a gate at the spawner.
-        let asked = asked_starts.lock().unwrap().clone();
-        assert_eq!(asked.len(), kinds(fake).len() - before, "{asked:?} {:?}", kinds(fake));
+        // Every process the mode starts went through a check at the spawner.
+        let checked = checked.load(Ordering::SeqCst);
+        assert_eq!(checked, kinds(fake).len() - before, "{:?}", kinds(fake));
     }
     let frame = writer.take_finished_for_test().expect("expected terminal frame");
     ["result", "auth"].iter().find_map(|name| frame.get(name).cloned()).unwrap_or(frame)

@@ -61,6 +61,8 @@ use run::CleanupNotice;
 #[cfg(test)]
 pub(crate) use run::{TEST_SPAWN_REPLY_DELAY, TEST_UNCONFIRMED_CLEANUP};
 pub use run::{Exit, Output, run_child};
+#[cfg(test)]
+pub(crate) use spawn::TEST_CHECKED_STARTS;
 pub(crate) use run::{run_child_in, run_child_with_settlement};
 pub(crate) use session::{
     CloseDiagnostic, Closed, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,

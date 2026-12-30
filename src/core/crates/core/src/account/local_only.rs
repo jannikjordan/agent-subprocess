@@ -65,25 +65,7 @@ pub(crate) async fn admit_start(
         .await??
         .map_err(|failure| unread(function, failure))?;
     let gate = judge_sources(function, sources, fixture, stop, deadline).await?;
-    #[cfg(test)]
-    let gate = noted(function, gate);
     Ok(StartGate::checked(gate))
-}
-
-#[cfg(test)]
-tokio::task_local! {
-    /// The function of every start whose gate the spawner asked.
-    pub(crate) static TEST_ASKED_STARTS: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
-}
-
-/// A test counts the gates that reach the spawner against the processes.
-#[cfg(test)]
-fn noted(function: &'static str, mut gate: InputGate) -> InputGate {
-    let Ok(asked) = TEST_ASKED_STARTS.try_with(Clone::clone) else { return gate };
-    Box::new(move || {
-        asked.lock().unwrap().push(function);
-        gate()
-    })
 }
 
 fn unread(function: &str, failure: Failure) -> Failure {

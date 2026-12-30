@@ -90,6 +90,12 @@ pub(crate) fn start_test_spawner() {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// How many processes of this task started behind a check.
+    pub(crate) static TEST_CHECKED_STARTS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
 fn request_spawn(
     spec: Spec,
     mode: StdioMode,
@@ -187,6 +193,8 @@ pub(super) async fn spawn_contained_with_status(
     let delay = TEST_SPAWN_REPLY_DELAY.try_with(|(label, ready, permit)| {
         (*label == spec.label).then(|| (ready.clone(), permit.clone()))
     }).ok().flatten();
+    #[cfg(test)]
+    let checked = !gate.is_open();
     let reply = request_spawn(spec, mode, stop.clone(), deadline, gate)
         .map_err(StartFailure::before_spawn)?;
     let spawn = async {
@@ -200,7 +208,13 @@ pub(super) async fn spawn_contained_with_status(
     };
     tokio::pin!(spawn);
     match before_stop(&mut spawn, stop, deadline).await {
-        Ok(Ok(Ok(child))) => Ok(child),
+        Ok(Ok(Ok(child))) => {
+            #[cfg(test)]
+            if checked {
+                let _ = TEST_CHECKED_STARTS.try_with(|starts| starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            }
+            Ok(child)
+        }
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
         Ok(Err(_)) => Err(missing_confirmation()),
         Err(failure) => {
