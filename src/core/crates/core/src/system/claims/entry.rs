@@ -17,6 +17,7 @@ use tokio::time::Instant;
 
 /// A damaged or grown file is not read further.
 const MAX_ENTRY_BYTES: u64 = 1024;
+#[cfg(unix)]
 const UNREMOVED: &str = "The record that lets local calls only resume this chat could not be removed.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
