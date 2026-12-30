@@ -1,6 +1,9 @@
 {
   "$comment": "The sentence an app reads for a failed auth operation. Each row: provider, action, method, events sent before the result, account status, error code, the message of the failure where it was raised, the public message. The core test and the Python test read the same rows.",
   "rows": [
+    ["claude", "status", null, 0, "unknown", "local_only_refused", "sign-out is not available with local calls only: a rule.", "sign-out is not available with local calls only: a rule."],
+    ["claude", "status", null, 0, "unknown", "local_only_required", "This client requires local calls only.", "This client requires local calls only."],
+    ["claude", "status", null, 0, "unknown", "policy_invalid", "The host policy cannot be trusted.", "The host policy cannot be trusted."],
     ["codex", "status", null, 2, "unknown", "auth_busy", "internal detail", "Another operation is changing this provider's credentials."],
     ["codex", "status", null, 2, "unknown", "auth_device_disabled", "internal detail", "Enable device code authorization for Codex in ChatGPT Settings > Security."],
     ["codex", "status", null, 2, "unknown", "auth_flow_failed", "internal detail", "The authentication operation could not be verified. Check the CLI and try again."],
