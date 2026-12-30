@@ -15,6 +15,8 @@ from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
+    AppToolsConfig,
+    AppToolsServers,
     ApprovalRequest,
     ApprovalReviewCompleted,
     ApprovalReviewStarted,
@@ -324,6 +326,25 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             sent = await self.writes(session)
         self.assertEqual([frame["type"] for frame in sent], ["open_session", "set_mode", "send", "close"])
         self.assertIs(sent[1]["acknowledge_unrestricted"], False)
+
+    async def test_tool_call_of_a_named_app_server_reaches_the_app(self):
+        script = Script()
+        script.steps.append(_READ)
+        for status in ("started", "completed"):
+            script.event("tool_call", "t1", call_id="call", tool="lookup", category="mcp", status=status, server="catalog")
+        script.steps.append(_READ)
+        script.result("close")
+        script.finish()
+        server = AppToolsConfig(self.root / "server", allowed_tools=["lookup"])
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(
+                script, "close", permissions="app_tools", app_tools=AppToolsServers({"catalog": server}))
+            async with session:
+                pass
+            events = await self.events(session)
+        self.assertEqual([(event.tool, event.server, event.status) for event in events if event.kind == "tool_call"],
+                         [("lookup", "catalog", "started"), ("lookup", "catalog", "completed")])
+        self.assertEqual((events[-1].kind, events[-1].result.status), ("finished", "closed"))
 
     async def test_shared_api_round_trip_preserves_ids_model_and_core_rejection(self):
         for provider in _protocol_tables.PROVIDERS:
