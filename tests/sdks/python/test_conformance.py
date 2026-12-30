@@ -1027,7 +1027,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             hello = json.loads(core.stdout.readline())
             core.stdin.close()
             core.wait(timeout=10)
-        self.assertEqual(hello["features"], CORE_FEATURES["release" if EXPECT_CORE else "debug"])
+        self.assertEqual(hello["features"],
+                         CORE_FEATURES["release" if EXPECT_CORE else "debug"] + CORE_FEATURES["optional"])
         # The package smoke compares the same, but runs on few pull requests.
         check_features("python", set(hello["features"]) - set(CORE_FEATURES["debug_only"]), False)
 

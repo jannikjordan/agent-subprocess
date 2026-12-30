@@ -62,7 +62,6 @@ pub const FEATURES: &[&str] = &[
     crate::rules::evidence::REPORTS,
     crate::rules::evidence::ANSWER_DELTAS,
     "workspace_trust",
-    "local_only",
     "approval_policy",
     "native_tools",
     "image_generation",
@@ -80,6 +79,8 @@ pub const FEATURES: &[&str] = &[
     "x_test_interactive",
     #[cfg(debug_assertions)]
     "x_test_interactive_control",
+    // Optional: no SDK requires it, only a client that sets its options.
+    "local_only",
 ];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
