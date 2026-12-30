@@ -157,10 +157,10 @@ async fn bind(provider: Provider, folder: OsString, stop: &Stop, deadline: Insta
             Provider::Claude => binding.bind_claude_auth(true, true),
             Provider::Codex => binding.bind(false, false),
         }
-        .map_err(|_| unbound(provider))?;
-        Ok::<_, Failure>(binding.bound_path().is_some_and(Path::is_dir))
+        .map_err(|_| unbound(provider))
     });
-    let existed = process::before_stop(bind, stop, deadline).await??;
+    process::before_stop(bind, stop, deadline).await??;
+    let existed = store.exists_as_bound();
     let folder = store.bound_path().ok_or_else(|| unbound(provider))?;
     require_unicode(provider, folder.as_os_str())?;
     let folder = folder.as_os_str().to_owned();
@@ -206,4 +206,33 @@ pub(crate) fn spell(
         replace(provider, environment, spelled.as_os_str());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_folder_made_after_the_binding_is_not_the_bound_one() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let missing = platform::resolve(directory.path()).unwrap().join("fresh");
+        let (_cancel, stop) = process::stop_channel();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let folder = missing.clone().into_os_string();
+        let (found, path) = bind(Provider::Claude, folder.clone(), &stop, deadline).await.unwrap();
+        assert!(!found.existed);
+        assert_eq!(path, folder);
+
+        std::fs::create_dir(&missing).unwrap();
+        let environment = [("CLAUDE_CONFIG_DIR".into(), folder)];
+        BOUND
+            .scope(found, async {
+                // Claims take their own store, which binds the folder that is there now.
+                let claimed = store(Provider::Claude, &environment, directory.path());
+                claimed.bind(false, false).unwrap();
+                assert!(claimed.exists_as_bound());
+                assert!(!bound_store(Provider::Claude).unwrap().exists_as_bound());
+            })
+            .await;
+    }
 }

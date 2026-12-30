@@ -382,6 +382,30 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertIsNone(result.error)
         self.assert_folder(rows, "claude", str(home / "fresh"), "run")
 
+    async def test_a_folder_the_cli_creates_during_a_call_works(self):
+        home = self.account("one")
+        recorder = SimpleNamespace(workspace=self.workspace, root=self.root, fake=fake_cli())
+        app = {**_claude(recorder, "manual"),
+               "session": {"allow_unexpected": True, "script": _app_script(self.workspace)}}
+        opened = SessionRequest("claude", str(self.workspace), permissions="app_tools",
+                                app_tools=self.app_tools(), session="ephemeral")
+        run = self.run_request("claude", "prompt_only")
+        plain = provider_scenario("claude", CASES["clis"]["current"])
+        for name, scenario, steps, call in (
+                ("prompt_only", plain, ("run", "steps"), lambda: self.run_to_end(run)),
+                ("app tool chat", app, ("session", "script"), lambda: self.chat(opened))):
+            fresh = home / f"fresh {name}"
+            scenario = json.loads(json.dumps(scenario))
+            section, key = steps
+            scenario[section][key].insert(0, {"mkdir": str(fresh)})
+            with self.subTest(call=name), self.environment(home, claude=str(fresh)):
+                self.script("claude", scenario)
+                result, rows = await self.recorded("claude", call)
+                self.assertNotIsInstance(result, Exception)
+                self.assertIsNone(getattr(result, "error", None))
+                self.assertTrue(fresh.is_dir())
+                self.assert_folder(rows, "claude", str(fresh), name)
+
     async def test_the_folder_changes_no_isolation_flag_and_no_private_profile(self):
         home = self.account("one")
         for provider, name, scenario, _ in self.calls(home):
