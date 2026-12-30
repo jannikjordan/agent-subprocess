@@ -5,7 +5,6 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from .._auth import AuthOperation
 from .._codec.check import Checked
 from .._codec.errors import MissingCoreFeature, WireError
 from .._codec.line_reader import LineReader
@@ -63,7 +62,7 @@ class Reader:
 
     async def _frame(self, line: bytearray) -> None:
         await self._wait_session_reader()
-        if self._trace is not None and not isinstance(self._operation, AuthOperation):
+        if self._trace is not None and self._operation.trace_frames:
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done() or self._facts.session_failure is not None:
             return
@@ -122,7 +121,7 @@ class Reader:
             return
         if error.code == "consumer_stalled":
             self._facts.session_failure = error.run_error()
-        if isinstance(self._operation, AuthOperation) and self._operation.gui_progress_sequence is not None:
+        if self._operation.unverifiable_cleanup:
             self._facts.session_failure = RunError("protocol_error", error.message)
         if self._facts.problem is None:
             self._facts.problem = error.message

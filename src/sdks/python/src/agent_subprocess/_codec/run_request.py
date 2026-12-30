@@ -16,9 +16,6 @@ from .outbound import (_RUN_ID, _argv, _deadline, _encode, _model_fields, _optio
                        _outbound_line, _path_text, _provider, _working_directory)
 
 
-APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
-
-
 def app_tools_fields(config: Any) -> dict[str, Any]:
     """The app tool servers of a request the core allowed, as its frame carries them."""
     def server(one):
@@ -58,10 +55,10 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
             parameter="answer_deltas", domain=_protocol_tables.RUN_SELECTOR_DOMAINS["answer_deltas"]))
     if request.answer_deltas:
         fields["answer_deltas"] = True
-    if request.session != "ephemeral":
-        if request.session not in _protocol_tables.QUERY_SESSIONS:  # the frame's own constraint
-            raise _bad_request("Choose an ephemeral or persistent session.")
-        fields["session"] = request.session
+    try:
+        fields.update(_protocol_tables.RUN_SESSION_FIELDS[request.session])
+    except (KeyError, TypeError):
+        raise _bad_request(_protocol_tables.RUN_SESSION_ERROR) from None
     if request.resume_session_id is not None:
         fields["resume_session_id"] = _optional_text(request.resume_session_id, "session ID")
     return fields
@@ -110,8 +107,9 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
     features = frozenset(opt_ins) - {"policy_decision"}  # required of every core
-    if "servers" in opt_ins.get("app_tools", {}):
-        features |= {APP_TOOLS_MULTI_SERVER}
+    for parent, members, feature in _protocol_tables.RUN_NESTED_OPT_INS:
+        if all(member in opt_ins.get(parent, {}) for member in members):
+            features |= {feature}
     return line, features
 
 

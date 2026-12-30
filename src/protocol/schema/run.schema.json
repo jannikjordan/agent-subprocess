@@ -243,6 +243,7 @@
     },
     "session": {
       "description": "Opt-in feature session. ephemeral (the default) keeps no native session; persistent lets the CLI store it so a later run can resume it.",
+      "default": "ephemeral",
       "enum": [
         "ephemeral",
         "persistent"
@@ -324,6 +325,7 @@
         {"$ref": "#/$defs/app_tools_config"},
         {
           "description": "Ordered array of distinct [name, server] pairs. Requires app_tools_multi_server.",
+          "x-opt-in": "app_tools_multi_server",
           "type": "object", "additionalProperties": false, "required": ["servers"],
           "properties": {
             "servers": {

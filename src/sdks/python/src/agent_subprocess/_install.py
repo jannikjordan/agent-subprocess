@@ -10,7 +10,7 @@ from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame
 from ._codec.frame_reader import _validate, parse_frame
 from ._codec.outbound import _encode, _provider
-from ._codec.results import Finished, _decode_hello
+from ._codec.results import Finished, OperationFacts, _decode_hello
 
 # The core offers Windows recipes only to a request that names this feature.
 WINDOWS_INSTALL = "windows_install"
@@ -101,7 +101,7 @@ _FRAMES = {"hello": frames.HELLO, "finished": frames.INSTALL_FINISHED}
 
 
 @dataclass(slots=True)
-class InstallOperation:
+class InstallOperation(OperationFacts):
     provider: Provider
     budget: float
     custom_executable: bool
