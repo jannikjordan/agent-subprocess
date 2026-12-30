@@ -142,15 +142,15 @@ fn classify(scenario: &Value, args: &[String]) -> &'static str {
         section(scenario, "session")
             .is_some_and(|spec| check_argv(spec.get("select_argv"), args).is_ok())
     };
-    if strings == ["--version"] {
+    if strings.last() == Some(&"--version") {
         "version"
     } else if strings.last() == Some(&"--help") {
         "help"
     } else if (app_server || stream_json) && selected() {
         "session"
-    } else if strings == ["auth", "login"] {
+    } else if strings.ends_with(&["auth", "login"]) {
         "login"
-    } else if strings == ["auth", "logout"] {
+    } else if strings.ends_with(&["auth", "logout"]) {
         "logout"
     } else if app_server || strings.ends_with(&["auth", "status", "--json"]) {
         "account"
