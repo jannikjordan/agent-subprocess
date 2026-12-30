@@ -49,6 +49,20 @@ if set(REQUIRED_FEATURES) <= set(features): pass
             self.assertEqual(sdk_rules.python_lines(text, words), {1, 2})
             self.assertEqual(sdk_rules.brace_lines('if (provider === tables.CUTOFF_PROVIDER) {}', words), {1})
 
+    def test_a_table_that_answers_is_no_decision(self):
+        data = {"ROUTES": {"claude", "terminal"}, "PROVIDERS": {"claude", "codex"}}
+        with patch.object(sdk_rules, "constants", return_value=data):
+            words = sdk_rules.vocabulary()
+            text = """found = (provider, method) in tables.ROUTES
+if url not in (None, tables.ROUTES[provider][1]): pass
+if kind in tables.ROUTES.get(method, tables.ROUTES[None]): pass
+"""
+            self.assertEqual(sdk_rules.python_lines(text, words), set())
+            for decision in ('if "claude" in tables.ROUTES: pass', 'if provider in ("codex", tables.ROUTES): pass',
+                             'if provider == tables.ROUTES[0]: pass', 'if tables.ROUTES: pass'):
+                with self.subTest(decision):
+                    self.assertEqual(sdk_rules.python_lines(decision, words), {1})
+
     def test_policies_features_and_imported_constants(self):
         words = sdk_rules.vocabulary()
         for text in ('if policy == "auto_deny": pass', 'if name == "output_schema": pass',
