@@ -63,6 +63,6 @@ pub(crate) fn local_status_answer(id: &str, asked: Asked) -> Value {
         "on": on,
         "source": source,
         "error": error,
-        "functions": local_only::rows(),
+        "functions": local_only::rows(on),
     })
 }

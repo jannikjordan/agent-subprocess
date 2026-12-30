@@ -33,3 +33,11 @@ pub(crate) fn policy_invalid() -> Failure {
         "The local only policy of this host cannot be read or trusted, so every start is refused.",
     )
 }
+
+/// The policy's place is on a filesystem that cannot vouch for it.
+pub(crate) fn policy_filesystem() -> Failure {
+    Failure::new(
+        "policy_invalid",
+        "The local only policy location of this host is on a filesystem that is not accepted, so this start is refused.",
+    )
+}

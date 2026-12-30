@@ -17,6 +17,8 @@ fn operations() -> Vec<Operation> {
         Operation::Run(plain),
         Operation::Chat,
         Operation::Probe { extra_arguments: false },
+        Operation::Usage { extra_arguments: false },
+        Operation::Models { extra_arguments: false },
         Operation::SignIn { by_code: true, extra_arguments: false },
         Operation::SignOut { extra_arguments: false },
         Operation::Trust,
@@ -82,8 +84,7 @@ fn only_listed_routes_are_offered() {
     for route in [
         Route { images: true, ..base },
         Route { native_tools: true, ..base },
-        Route { turn_limit: true, ..base },
-        Route { reporting: true, ..base },
+        Route { tool_inventory: true, ..base },
         Route { extra_arguments: true, ..base },
     ] {
         assert!(route_rule(route).is_some(), "{route:?}");
@@ -92,7 +93,7 @@ fn only_listed_routes_are_offered() {
 
 #[test]
 fn each_function_is_listed_once_with_a_state() {
-    let rows = rows();
+    let rows = rows(true);
     let mut names: Vec<&str> = rows.iter().map(|row| row["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     names.dedup();
@@ -102,4 +103,18 @@ fn each_function_is_listed_once_with_a_state() {
         assert!(["closed_by_switch", "closed_no_call", "not_checked"].contains(&state));
         assert!(!row["reason"].as_str().unwrap().is_empty());
     }
+}
+
+#[test]
+fn without_the_mode_nothing_is_claimed_as_closed() {
+    let rows = rows(false);
+    assert_eq!(rows.len(), super::rows(true).len());
+    assert!(rows.iter().all(|row| row["state"] == "not_checked"));
+}
+
+#[test]
+fn the_host_owned_programs_are_named_as_not_checked() {
+    let rows = rows(true);
+    let row = rows.iter().find(|row| row["name"] == "program_ownership").unwrap();
+    assert_eq!(row["state"], "not_checked");
 }

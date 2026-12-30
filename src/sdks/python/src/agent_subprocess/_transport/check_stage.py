@@ -78,6 +78,8 @@ class CheckStage:
             return
         self._hello = hello
         self._inbound = CheckFrames(self._operation.request_id)
+        if self._wishes and not self._opt_in(self._wishes, "local only"):
+            return
         self._send_request(budget)
 
     def _unwanted(self, decision: Decision) -> bool:

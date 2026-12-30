@@ -55,6 +55,9 @@ mod run_schema_tests;
 #[cfg(test)]
 #[path = "base/hooks/run_test.rs"]
 mod run_test_hooks;
+#[cfg(all(test, unix))]
+#[path = "lib/local_only_tests.rs"]
+mod local_only_tests;
 
 use system::policy::{Asked, LocalOnly};
 use system::process::{Stop, StopHandle, StopReason, stop_channel};
@@ -167,16 +170,20 @@ async fn run_inventory(
     let installer_facts = if operation_facts {
         // Prerequisites are optional inventory facts. Leave time to
         // settle probes and deliver completed auth discovery to the SDK.
-        let now = Instant::now();
-        let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-        let facts = install::host_install::inventory(
-            overrides,
-            windows_install,
-            &entries,
-            stop,
-            installer_deadline,
-        );
-        Some(facts.await)
+        if local_only.is_on() {
+            Some(install::host_install::refused_inventory())
+        } else {
+            let now = Instant::now();
+            let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
+            let facts = install::host_install::inventory(
+                overrides,
+                windows_install,
+                &entries,
+                stop,
+                installer_deadline,
+            );
+            Some(facts.await)
+        }
     } else {
         None
     };
@@ -214,7 +221,7 @@ async fn first_request(
             answer_and_end(writer, frames, wire::protocol::local_status_answer(&id, asked)).await
         }
         Inbound::Check(check) => {
-            writer.answer(check.answer());
+            writer.answer(check.answer_under(&LocalOnly::decide(asked)));
             // Then nothing, or the run or chat that was asked about.
             let next = next_request(frames).await;
             // Anything else ends the core, after the answer it already gave.

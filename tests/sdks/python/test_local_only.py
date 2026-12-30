@@ -93,6 +93,36 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(status.available for status in statuses))
         self.assert_nothing_started()
 
+    async def test_the_sign_in_facts_of_a_listing(self):
+        entries = await self.client().list_providers(operation="auth")
+        for entry in entries:
+            self.assertEqual(entry.installer.reason, "local_only")
+            codes = {status.name: status.code for status in entry.feature_status(operation="auth")}
+            self.assertEqual(codes["browser_sign_in"], CODE, entry.provider)
+        self.assertEqual((entries[0].provider, entries[0].error.code), ("codex", CODE))
+        self.assert_nothing_started()
+
+    async def test_feature_status_gives_the_reason_of_the_start(self):
+        entries = await self.client().list_providers(operation="run")
+        entry = next(entry for entry in entries if entry.provider == "codex")
+        result = await self.client().run(RunRequest("codex", self.folder, Prompt.text("Hi")))
+        asked = (entry.feature_status(operation="run"), entry.feature_status(selected=("reports",)),
+                 entry.feature_status(operation="run", selected=("max_turns",)))
+        for statuses in asked:
+            # The row `interactive` stands for a chat, which is refused for its own rule.
+            reasons = {(status.code, status.message) for status in statuses if status.name != "interactive"}
+            self.assertEqual(reasons, {(CODE, result.error.message)})
+        self.assert_nothing_started()
+
+    async def test_the_check_before_a_run_answers_as_the_start(self):
+        # Codex takes no turn limit, which raises a setting error where the mode is off.
+        request = RunRequest("codex", self.folder, Prompt.text("Hi"), max_turns=1)
+        with self.assertRaises(RunSettingError):
+            await Client(executables=self.executables).run(request)
+        result = await self.client().run(request)
+        self.assertEqual(result.error.code, CODE)
+        self.assert_nothing_started()
+
     async def test_maintenance_and_trust(self):
         client = self.client()
         for provider in PROVIDERS:
@@ -162,10 +192,12 @@ class Options(unittest.TestCase):
 @unittest.skipUnless(WINDOWS, "Windows only.")
 class OnWindows(unittest.IsolatedAsyncioTestCase):
     async def test_both_options_refuse_with_their_reason(self):
-        for name in ("local_only", "require_local_only"):
-            result = await Client(**{name: True}).auth_status("claude")
-            self.assertEqual(result.error.code, CODE)
-            self.assertIn("Windows", result.error.message)
+        refused = await Client(local_only=True).auth_status("claude")
+        self.assertEqual(refused.error.code, CODE)
+        self.assertIn("Windows", refused.error.message)
+        # There is no policy file, so none turned the mode on.
+        required = await Client(require_local_only=True).auth_status("claude")
+        self.assertEqual(required.error.code, "local_only_required")
 
 
 if __name__ == "__main__":

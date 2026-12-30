@@ -118,6 +118,7 @@ fn first_request(input: &mut impl BufRead, sender: &mpsc::Sender<Inbound>) -> In
         return announce(sender, frame, asked);
     };
     let question = check.asked();
+    let frame = announce(sender, frame, asked);
     if sender.blocking_send(frame).is_err() {
         return Inbound::Eof;
     }

@@ -498,7 +498,7 @@ internal static class Frames
             {
                 ["code"] = new(new("one_of", "invalid_request", "cancelled", "timeout", "core_error", "installer_unavailable", "installer_busy", "installer_download_failed", "installer_execution_failed", "installer_verification_failed", "installer_no_change", "installer_selection_mismatch", "local_only_required", "local_only_refused", "policy_invalid"), Unique: true),
                 ["message"] = new(new("text", 1m, 256m, null), Unique: true),
-                ["reason"] = new(new("one_of", "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"), Required: false, Unique: true),
+                ["reason"] = new(new("one_of", "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation", "local_only"), Required: false, Unique: true),
             }), Unique: true),
         }, Rules:
         [
@@ -553,7 +553,7 @@ internal static class Frames
             {
                 ["code"] = new(new("one_of", "update_check_failed", "invalid_request", "cancelled", "timeout", "core_error", "cli_missing", "permission_denied", "provider_error", "installer_verification_failed", "installer_selection_mismatch", "installer_busy", "installer_execution_failed", "installer_unavailable", "local_only_required", "local_only_refused", "policy_invalid"), Unique: true),
                 ["message"] = new(new("text", 1m, 256m, null), Unique: true),
-                ["reason"] = new(new("one_of", "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"), Required: false, Unique: true),
+                ["reason"] = new(new("one_of", "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation", "local_only"), Required: false, Unique: true),
             }), Unique: true),
         }, Rules:
         [

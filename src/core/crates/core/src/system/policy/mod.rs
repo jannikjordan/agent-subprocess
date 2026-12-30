@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod read;
+#[cfg(all(test, unix))]
+pub(crate) use read::TEST_ROOT;
 
 use crate::base::failure::Failure;
 use crate::rules::local_only as rules;
@@ -38,7 +40,14 @@ impl LocalOnly {
     /// process takes the result as a parameter.
     pub(crate) fn decide(asked: Asked) -> Result<Self, Failure> {
         #[cfg(unix)]
-        let host = read::host().map_err(|_| rules::policy_invalid());
+        let wished = asked.local_only || asked.require;
+        let host = read::host(wished).map_err(|error| {
+            if read::filesystem_rejected(&error) {
+                rules::policy_filesystem()
+            } else {
+                rules::policy_invalid()
+            }
+        });
         #[cfg(not(unix))]
         let host = Ok(None);
         Self::combine(asked, host, cfg!(windows))
@@ -52,10 +61,8 @@ impl LocalOnly {
     ) -> Result<Self, Failure> {
         if windows {
             return match asked {
-                Asked { require: true, .. } => Err(rules::refused(
-                    "require_local_only",
-                    "Windows has no host policy file yet",
-                )),
+                // There is no policy file there, so none turned the mode on.
+                Asked { require: true, .. } => Err(rules::required()),
                 Asked { local_only: true, .. } => {
                     Err(rules::refused("local_only", "Windows has no local only mode yet"))
                 }
@@ -123,9 +130,14 @@ mod tests {
 
     #[test]
     fn windows_refuses_both_options_and_changes_nothing_else() {
-        for (local, require) in [(true, false), (false, true), (true, true)] {
+        let cases = [
+            (true, false, "local_only_refused"),
+            (false, true, "local_only_required"),
+            (true, true, "local_only_required"),
+        ];
+        for (local, require, code) in cases {
             let decided = LocalOnly::combine(asked(local, require), Ok(None), true);
-            assert_eq!(decided.unwrap_err().code, "local_only_refused");
+            assert_eq!(decided.unwrap_err().code, code, "{local} {require}");
         }
         let plain = LocalOnly::combine(Asked::default(), Ok(None), true);
         assert_eq!(plain.unwrap(), LocalOnly::Off);

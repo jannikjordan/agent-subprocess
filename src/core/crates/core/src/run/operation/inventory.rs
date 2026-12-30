@@ -6,7 +6,7 @@ use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::HelpCache;
 use crate::providers::{Provider, claude_session};
 use crate::rules::evidence;
-use crate::rules::local_only::{Operation, check};
+use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
@@ -230,7 +230,8 @@ async fn provider_info_with_models(
         info.feature_checks = Some(json!({operation: facts}));
     }
     if let Some(folder) = folder {
-        let facts = app_tools_facts(&mut info, operation, (executable, local_only), &help, stop, deadline);
+        let asked = (executable, local_only);
+        let facts = app_tools_facts(&mut info, operation, asked, &help, stop, deadline);
         let environment = claude_environment(&folder, profiles.as_ref(), local_only);
         CHILD_ENVIRONMENT.scope(environment, folder.keep(facts)).await;
     }
@@ -262,14 +263,22 @@ async fn app_tools_facts(
     deadline: Instant,
 ) {
     let provider = info.provider;
+    let extra_arguments = executable.is_some_and(|words| words.len() > 1);
+    let app_run = Operation::Run(Route {
+        profile: Profile::AppTools,
+        extra_arguments,
+        ..Route::default()
+    });
     let route = match operation {
-        Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
-        Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
+        Some("run") => Some(("run", claude_session::app_tools::Route::Run, app_run)),
+        Some("interactive") => {
+            Some(("interactive", claude_session::app_tools::Route::Session, Operation::Chat))
+        }
         _ => None,
     };
-    // App tool sessions are chats, which "local calls only" does not offer.
-    let route = route.filter(|(name, _)| local_only == LocalOnly::Off || *name == "run");
-    if let Some((operation, route)) = route
+    // What the mode refuses is not discovered.
+    let route = route.filter(|(_, _, asked)| check(local_only, provider, *asked).is_ok());
+    if let Some((operation, route, _)) = route
         && let Some(platform) = platform::current()
         && let Some(checks) = &mut info.feature_checks
         && checks[operation].is_object()
@@ -320,8 +329,9 @@ pub(crate) async fn inventory(
     entries
 }
 
-/// One provider's entry. A provider the mode does not offer is reported as
-/// refused without being started.
+/// One provider's entry. The table is asked for what the entry starts first
+/// (the account status, or a plain run), and a refused one starts nothing. The
+/// probes ask it again for every further launch.
 async fn admitted_entry(
     local_only: LocalOnly,
     provider: Provider,
@@ -332,20 +342,43 @@ async fn admitted_entry(
     deadline: Instant,
 ) -> ProviderInfo {
     let extra_arguments = executable.is_some_and(|words| words.len() > 1);
-    if let Err(failure) = check(local_only, provider, Operation::Probe { extra_arguments }) {
-        let mut info = blank_info(provider, request.include_usage);
-        info.error = Some(failure);
-        return info;
+    let offered = |asked| check(local_only, provider, asked);
+    // The sign-in that the facts of this operation would start, by code or not.
+    let by_code = match operation {
+        Some("auth_with_gui") => Some(false),
+        Some("auth_sign_in_probe") => Some(true),
+        _ => None,
+    };
+    let first = if by_code.is_some() || operation == Some("auth") {
+        Operation::Probe { extra_arguments }
+    } else {
+        Operation::Run(Route {
+            profile: Profile::PromptOnly,
+            extra_arguments,
+            ..Route::default()
+        })
+    };
+    let refused = offered(first).err();
+    let no_sign_in = by_code.is_some_and(|by_code| {
+        offered(Operation::SignIn { by_code, extra_arguments }).is_err()
+    });
+    let mut info = match refused {
+        Some(failure) => {
+            let mut info = blank_info(provider, request.include_usage);
+            info.error = Some(failure);
+            info
+        }
+        None => {
+            let asked = (request.include_usage, request.include_models, local_only);
+            let operation = if no_sign_in { Some("auth") } else { operation };
+            provider_info_with_models(provider, executable, asked, operation, stop, deadline).await
+        }
+    };
+    // Claude's sign-in facts need a reason of their own, never Codex's.
+    if no_sign_in && provider == Provider::Claude && operation == Some("auth_with_gui") {
+        info.gui_sign_in_reason = Some("unsupported_setting");
     }
-    provider_info_with_models(
-        provider,
-        executable,
-        (request.include_usage, request.include_models, local_only),
-        operation,
-        stop,
-        deadline,
-    )
-    .await
+    info
 }
 
 /// The probes ran before `failure`, so their success no longer holds. Every

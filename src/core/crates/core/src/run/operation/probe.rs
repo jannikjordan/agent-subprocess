@@ -52,6 +52,21 @@ impl<'a> Probe<'a> {
         .await
     }
 
+    /// Why the mode does not offer this launch, which then is not probed.
+    fn refusal(&self, operation: Operation) -> Option<Failure> {
+        check(self.local_only, self.provider, operation).err()
+    }
+
+    /// [`Self::refusal`] of a run on `route` with this probe's executable.
+    fn run_refusal(&self, route: Route) -> Option<Failure> {
+        let extra_arguments = self.extra_arguments();
+        self.refusal(Operation::Run(Route { extra_arguments, ..route }))
+    }
+
+    fn extra_arguments(&self) -> bool {
+        self.executable.is_some_and(|words| words.len() > 1)
+    }
+
     fn base_run(&self, permission: Permission, session: Session<'_>) -> Result<Launch> {
         Ok(match self.provider {
             Provider::Codex => {
@@ -65,11 +80,6 @@ impl<'a> Probe<'a> {
             }
             Provider::Claude => claude_launch(permission, None, None, "text", session),
         })
-    }
-
-    /// Why "local calls only" does not offer this route, None where it does.
-    fn refusal(&self, route: Route) -> Option<String> {
-        check(self.local_only, self.provider, Operation::Run(route)).err().map(|refused| refused.message)
     }
 }
 
@@ -117,14 +127,13 @@ pub(super) async fn probe_provider(
     }
     let (outcome, interactive) = tokio::join!(
         probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),
-        async {
-            // Chats are not offered in "local calls only", so nothing probes them.
-            match local_only {
-                LocalOnly::Off => interactive_candidate(probe).await,
-                LocalOnly::On(_) => None,
-            }
-        },
+        interactive_candidate(probe),
     );
+    if operation == Some("interactive")
+        && let Some(failure) = probe.refusal(Operation::Chat)
+    {
+        refused_interactive_facts(info, &failure);
+    }
     if let Some(mut candidate) = interactive {
         info.interactive = candidate.compatible();
         if operation == Some("interactive") {
@@ -162,14 +171,20 @@ async fn probe_base(
             }
         }
     }
-    let asked = (include_usage, probe.local_only);
+    let extra_arguments = probe.extra_arguments();
+    let usage = include_usage && probe.refusal(Operation::Usage { extra_arguments }).is_none();
+    let asked = (usage, probe.local_only);
     let outcome = account_info(info, &mut installation, cwd, asked, stop, deadline).await;
     if include_models && outcome.is_ok() {
-        let argv = &installation.argv;
-        let local_only = probe.local_only;
-        match crate::account::auth::models_of(provider, argv, cwd, local_only, stop, deadline).await {
-            Ok(models) => info.models = Some(models),
-            Err(error) => info.model_catalog_error = Some(error.into_failure()),
+        if let Some(failure) = probe.refusal(Operation::Models { extra_arguments }) {
+            info.model_catalog_error = Some(failure);
+        } else {
+            let argv = &installation.argv;
+            let local_only = probe.local_only;
+            match crate::account::auth::models_of(provider, argv, cwd, local_only, stop, deadline).await {
+                Ok(models) => info.models = Some(models),
+                Err(error) => info.model_catalog_error = Some(error.into_failure()),
+            }
         }
     }
     let version_facts = installation.version_facts().await?;
@@ -210,10 +225,15 @@ struct RouteChecks<'a, 'b> {
 }
 
 impl RouteChecks<'_, '_> {
-    async fn check(&mut self, probe: &Probe<'_>, key: String, launches: &[&Launch]) -> Result<()> {
-        let problem = match probe.refusal(route_of(&key)) {
-            // No probe for a route that no run gets.
-            Some(refused) => Some(refused),
+    /// Probe the launches of one route, unless the mode does not offer it.
+    async fn check(
+        &mut self,
+        probe: &Probe<'_>,
+        (key, route): (String, Route),
+        launches: &[&Launch],
+    ) -> Result<()> {
+        let problem = match probe.run_refusal(route) {
+            Some(failure) => Some(failure.message),
             None => self.installation.missing(launches).await?,
         };
         self.checks.insert(key, json!(problem));
@@ -225,14 +245,26 @@ impl RouteChecks<'_, '_> {
         let provider = probe.provider;
         let usage = usage_launches(provider);
         let usage_check: Vec<_> = [account, run].into_iter().chain(&usage).collect();
-        self.check(probe, "prompt_only/ephemeral/usage_headroom".to_owned(), &usage_check).await?;
+        let plain = Route {
+            profile: Profile::PromptOnly,
+            ..Route::default()
+        };
+        let guard = "prompt_only/ephemeral/usage_headroom".to_owned();
+        let extra_arguments = probe.extra_arguments();
+        match probe.refusal(Operation::Usage { extra_arguments }) {
+            Some(failure) => {
+                self.checks.insert(guard, json!(failure.message));
+            }
+            None => self.check(probe, (guard, plain), &usage_check).await?,
+        }
         let qualified = crate::rules::run_rules::admission_evidence(
             image_input::FEATURE, provider.name(), probe.platform.name(), "",
         ).is_some();
         let key = "prompt_only/ephemeral/image_input".to_owned();
         if qualified {
             let image = image_launch(provider, None, None, probe.cwd)?;
-            self.check(probe, key, &[account, &image]).await?;
+            let route = Route { images: true, ..plain };
+            self.check(probe, (key, route), &[account, &image]).await?;
         } else {
             self.checks.insert(key, json!(image_input::unsupported().message));
         }
@@ -259,12 +291,18 @@ impl RouteChecks<'_, '_> {
         let (provider, platform) = (probe.provider, probe.platform);
         let prefix = format!("{}/{retention}", permission.name());
         let launch = probe.base_run(permission, session)?;
-        self.check(probe, prefix.clone(), &[account, &launch]).await?;
+        let listed = Route {
+            profile: Profile::parse(permission.name()),
+            ..Route::default()
+        };
+        let tools = Route { native_tools: true, ..listed };
+        self.check(probe, (prefix.clone(), listed), &[account, &launch]).await?;
         let route = RunRoute::new(provider, platform, permission, session);
         if evidence::supports_turn_limit(route, probe.executable) {
             let mut capped = probe.base_run(permission, session)?;
             crate::rules::turn_limit::add_to_launch(&mut capped, 1);
-            self.check(probe, format!("{prefix}/max_turns"), &[account, &capped]).await?;
+            let key = format!("{prefix}/max_turns");
+            self.check(probe, (key, listed), &[account, &capped]).await?;
         }
         let candidate = |tool| {
             crate::rules::run_rules::native_tool_candidate(
@@ -274,18 +312,21 @@ impl RouteChecks<'_, '_> {
         if candidate("web_search") {
             let mut launch = launch;
             launch.enable_claude_web_search(permission);
-            self.check(probe, format!("{prefix}/web_search"), &[account, &launch]).await?;
+            let key = format!("{prefix}/web_search");
+            self.check(probe, (key, tools), &[account, &launch]).await?;
         }
         if candidate(codex_app_server::image_generation::TOOL) {
             let launch = codex_app_server::image_generation::launch(config_path(probe.cwd)?, false);
-            self.check(probe, format!("{prefix}/image_generation"), &[account, &launch]).await?;
+            let key = format!("{prefix}/image_generation");
+            self.check(probe, (key, tools), &[account, &launch]).await?;
         }
         for opt_in in RunOptIn::ALL {
             let mut launch = probe.base_run(permission, session)?;
             if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
                 launch.add_opt_in_option(provider, opt_in);
             }
-            self.check(probe, format!("{prefix}/{}", opt_in.name()), &[account, &launch]).await?;
+            let key = format!("{prefix}/{}", opt_in.name());
+            self.check(probe, (key, listed), &[account, &launch]).await?;
         }
         Ok(())
     }
@@ -296,10 +337,14 @@ impl RouteChecks<'_, '_> {
         probe: &Probe<'_>,
         version_facts: &crate::install::compat::VersionFacts,
     ) -> Result<Option<String>> {
-        // Neither a configured run nor its probe exists in "local calls only".
-        if probe.local_only != LocalOnly::Off
-            || !evidence::configured(probe.provider, probe.platform)
-        {
+        let route = Route {
+            profile: Profile::Configured,
+            ..Route::default()
+        };
+        if let Some(failure) = probe.run_refusal(route) {
+            return Ok(Some(failure.message));
+        }
+        if !evidence::configured(probe.provider, probe.platform) {
             return Ok(Some(evidence::CONFIGURED_UNAVAILABLE.to_owned()));
         }
         let launch = match probe.provider {
@@ -315,19 +360,11 @@ impl RouteChecks<'_, '_> {
     }
 }
 
-/// The route of an inventory key, as the table of "local calls only" reads it.
-fn route_of(key: &str) -> Route {
-    let ends = |name: &str| key.ends_with(name);
-    Route {
-        profile: Profile::parse(key.split('/').next().unwrap_or_default()),
-        images: ends("/image_input"),
-        native_tools: ends("/web_search") || ends("/image_generation"),
-        turn_limit: ends("/max_turns"),
-        ..Route::default()
-    }
-}
-
 async fn interactive_candidate(probe: Probe<'_>) -> Option<Installation<'_>> {
+    // A chat that is refused is not looked for.
+    if probe.refusal(Operation::Chat).is_some() {
+        return None;
+    }
     let provider = probe.provider;
     let requirements = match provider {
         Provider::Claude if claude_session::supported(provider) => claude_session::requirements(),
@@ -337,6 +374,16 @@ async fn interactive_candidate(probe: Probe<'_>) -> Option<Installation<'_>> {
         _ => return None,
     };
     probe.select(&[&requirements]).await.ok()
+}
+
+/// The facts of a chat the mode refuses: nothing was looked for.
+fn refused_interactive_facts(info: &mut ProviderInfo, failure: &Failure) {
+    let version = info.version.as_deref();
+    let mut facts =
+        operation_facts("interactive", info.provider, version, false, Some(&failure.message));
+    facts["route_checks"] = json!({});
+    facts["deferred"] = json!([]);
+    info.feature_checks.get_or_insert_with(|| json!({}))["interactive"] = facts;
 }
 
 async fn add_interactive_facts(info: &mut ProviderInfo, candidate: &mut Installation<'_>) {
