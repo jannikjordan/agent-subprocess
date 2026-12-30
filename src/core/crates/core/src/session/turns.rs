@@ -383,6 +383,10 @@ impl<'a> Session<'a> {
             return;
         }
         if let Some(interrupt) = self.interrupt.take() {
+            // A close goes on with the stop it began in.
+            if !self.closing {
+                self.trees.end_stop();
+            }
             for command in interrupt.commands {
                 self.result(command, error);
             }
@@ -391,6 +395,7 @@ impl<'a> Session<'a> {
 
     /// The session ends: close whatever turn is still open.
     pub(super) fn end_turns(&mut self, outcome: &str, error: &Failure) {
+        self.say_replaced_limit();
         self.end_cli_turns(outcome, error);
         self.end_turn(outcome, Some(error), None);
         self.end_agents();
