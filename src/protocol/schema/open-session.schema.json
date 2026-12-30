@@ -138,6 +138,7 @@
     },
     "session": {
       "description": "Interactive retention. Omission keeps the persistent default. Ephemeral requires interactive_ephemeral in hello.features and disallows resume and titles.",
+      "default": "persistent",
       "enum": [
         "persistent",
         "ephemeral"

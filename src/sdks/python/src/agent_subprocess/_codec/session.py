@@ -62,9 +62,10 @@ def encode_open_session(
         "cwd": _working_directory(request.cwd),
         "permissions": request.permissions,
     }
-    if request.app_tools is None:  # a chat with app tools carries no trust and no mode
-        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
-    else:
+    frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
+    if request.app_tools is not None:
+        for name in tables.APP_SESSION_OMITTED:  # what the frame of an app tool chat may not carry
+            frame.pop(name, None)
         servers = app_tools_fields(request.app_tools)
         del servers["native_tools"]  # a chat offers app tools only
         frame["app_tools"] = servers
@@ -96,8 +97,7 @@ def encode_open_session(
         frame["trust_workspace"] = request.trust_workspace
     if request.sub_agents is not None:
         frame["sub_agents"] = _limits(request.sub_agents)
-    if request.session == "ephemeral":
-        frame["session"] = request.session
+    frame.update(tables.CHAT_SESSION_FIELDS.get(request.session, {}))
     if not _is_bool(request.acknowledge_unrestricted):  # the frame's own constraint
         raise _bad_request("The full-access acknowledgement must be true or false.")
     if request.acknowledge_unrestricted:  # absent is false; the core judges the mode

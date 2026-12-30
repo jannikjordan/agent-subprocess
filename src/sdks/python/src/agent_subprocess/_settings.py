@@ -112,7 +112,7 @@ def read_chat(request: SessionRequest) -> Settings:
         value = getattr(request, name)
         if name == "env_passthrough":
             value = _as_tuple(value)
-        if name in ("sub_agents", "context_window"):
+        if name in _tables.CHECK_CHAT_LEFT_OUT:
             # Left out while unset, so that an older core still answers.
             # _sub_agents takes anything else as it is.
             if value is not None:
