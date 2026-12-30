@@ -192,7 +192,7 @@ The finishing job observes for at most three hours in total.
 | --- | --- |
 | Verified pass | Fast-forward dev |
 | Active for the same head | Wait, even if a newer dispatch was cancelled |
-| Refused dispatch, terminal failure or passing dispatch without status | Retry once, then stop |
+| Refused dispatch, no listed run after five minutes, terminal failure or pass without status | Retry once, then stop |
 | Still active at the time limit | End the job and leave the run to the next start |
 
 Preparation and finishing share one concurrency group, so only one of them writes `sync/main` at a time.
@@ -210,8 +210,9 @@ Each problem gets one comment on the main commit. It names the owner, links the 
 | `sync/main` holds other work | Delete the branch once its commits are not needed |
 
 The bot's comment carries the merge commit and the reason in a hidden marker.
+Failed checks and a refused dev push are separate problems with one comment each.
 
-- After two failed attempts or a refused dev push, scheduled recovery leaves that merge alone.
+- After either of them, scheduled recovery leaves that merge alone, including jobs already queued.
 - A new dev or main tip, or a manual **Release** run, starts again.
 - Comments by others have no effect.
 

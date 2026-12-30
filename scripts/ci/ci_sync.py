@@ -14,13 +14,19 @@ SUMMARY = __doc__
 # One budget for the whole finishing job, below its timeout.
 SYNC_DEADLINE = 180 * 60
 SYNC_RECEIPT_WAIT = 120
+# A dispatched run that is not listed by then never started.
+SYNC_RUN_APPEAR = 5 * 60
 SYNC_POLL = 30
 PUSH_RETRY_DELAY = 5
 SYNC_RUN_TITLE = "Release checks / PR none / dev / sync"
 
 
 class SyncStopped(ValueError):
-    """Nothing is left to try on a sync merge."""
+    """Nothing is left to try on a sync merge. `reason` is "checks" or "push"."""
+
+    def __init__(self, reason: str, text: str):
+        super().__init__(text)
+        self.reason = reason
 
 
 def is_ancestor(ancestor: str, tip: str) -> bool:
@@ -165,10 +171,19 @@ def run_url() -> str:
     return f"{server}/{repo}/actions/runs/{run}"
 
 
-def has_report(repo: str, main: str, mark: str) -> bool:
-    """Find the bot's own comment about this problem. Nobody else's comment counts."""
+def has_report(repo: str, main: str, *marks: str) -> bool:
+    """Find the bot's own comment about one of these problems. Nobody else's comment counts."""
     return any(item["user"]["login"] == ci.BOT and f"<!-- release-sync {mark} -->" in item["body"]
-               for item in ci.paged(repo, f"commits/{main}/comments"))
+               for item in ci.paged(repo, f"commits/{main}/comments") for mark in marks)
+
+
+def left_alone(repo: str, main: str, head: str) -> bool:
+    """Tell whether a scheduled start must skip a head that already stopped."""
+    stopped = (f"stopped checks {head}", f"stopped push {head}")
+    if os.environ["GITHUB_EVENT_NAME"] != "schedule" or not has_report(repo, main, *stopped):
+        return False
+    print(f"Sync already stopped at {head}. A new dev or main tip, or a manual run, starts again.")
+    return True
 
 
 def report_once(repo: str, main: str, mark: str, text: str) -> None:
@@ -210,8 +225,7 @@ def push_sync_head(repo: str, main: str) -> str | None:
         report_once(repo, main, "conflict", "main conflicts with dev, so dev did not take this release. "
                     "Merge main into dev in a reviewed PR.")
         return None
-    if os.environ["GITHUB_EVENT_NAME"] == "schedule" and has_report(repo, main, f"stopped {head}"):
-        print(f"Sync already stopped at {head}. A new dev or main tip, or a manual run, starts again.")
+    if left_alone(repo, main, head):
         return None
     old = sync_branch_tip()
     if old == head:
@@ -296,7 +310,7 @@ def take_merge(main: str, head: str, parent: str) -> str:
     except subprocess.CalledProcessError:
         state = sync_state(main, parent)
         if state == "open":
-            raise SyncStopped(f"GitHub refused to move dev to the tested merge {head}. "
+            raise SyncStopped("push", f"GitHub refused to move dev to the tested merge {head}. "
                               "The push output in the run log names the rule.") from None
         return state
     print(f"Fast-forwarded dev to the tested merge {head}.", flush=True)
@@ -333,7 +347,7 @@ def watch_merge(repo: str, main: str, head: str, deadline: float) -> str:
                 print(f"The dispatch failed. {error}", flush=True)
                 verdict = "failed"
                 continue
-        receipt_deadline = None
+        waiting_for, expires = None, 0.0
         while True:
             observed, verdict = dispatch_state(repo, head, after)
             run_id = max(run_id, observed)
@@ -342,19 +356,19 @@ def watch_merge(repo: str, main: str, head: str, deadline: float) -> str:
             if dev_contains(main):
                 return "done"
             now = time.monotonic()
-            if verdict == "missing-status":
-                receipt_deadline = receipt_deadline or (now + SYNC_RECEIPT_WAIT)
-            else:
-                receipt_deadline = None
-            if verdict == "failed" or (receipt_deadline is not None and now >= receipt_deadline):
+            # A run or status that stays away fails the attempt; only an active run may outlast the deadline.
+            grace = {"missing": SYNC_RUN_APPEAR, "missing-status": SYNC_RECEIPT_WAIT}.get(verdict)
+            if verdict != waiting_for:
+                waiting_for, expires = verdict, now + (grace or 0)
+            if verdict == "failed" or (grace is not None and now >= expires):
                 break
-            if now >= deadline:
+            if verdict == "pending" and now >= deadline:
                 return "overdue"
             time.sleep(SYNC_POLL)
     state = standing(main, head, parent)
     if state != "open":
         return state
-    raise SyncStopped(f"Sync merge {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
+    raise SyncStopped("checks", f"Sync merge {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
 
 
 def check_merge(repo: str, main: str, head: str, deadline: float) -> str:
@@ -362,7 +376,8 @@ def check_merge(repo: str, main: str, head: str, deadline: float) -> str:
     try:
         return watch_merge(repo, main, head, deadline)
     except SyncStopped as error:
-        report_once(repo, main, f"stopped {head}", f"{error} Scheduled recovery leaves this merge alone.")
+        report_once(repo, main, f"stopped {error.reason} {head}",
+                    f"{error} Scheduled recovery leaves this merge alone.")
         return "stopped"
 
 
@@ -374,6 +389,9 @@ def finish(repo: str, main: str, head: str) -> None:
     if (not is_ancestor(main, "HEAD") or sync_parent(head, main) is None
             or git("rev-parse", f"{head}^2") != main):
         raise ValueError("The sync head is not the generated merge of the selected main snapshot.")
+    # An earlier job in the queue may have given up on this very head.
+    if left_alone(repo, main, head):
+        return
     outcome = check_merge(repo, main, head, deadline)
     if outcome == "moved":
         print("Dev moved on. Preparing the merge again.", flush=True)

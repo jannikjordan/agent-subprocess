@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -98,6 +99,9 @@ class FakeGitHub:
         self.runs.append(run)
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
         self.during_run()
+        if outcome == "lost":
+            self.runs.pop()
+            return
         if outcome == "error":
             self.runs.pop()
             raise subprocess.CalledProcessError(1, "gh workflow run")
@@ -142,14 +146,25 @@ class FakeGitHub:
 
 
 class SyncTest(SyncRepository):
-    def start(self, fake=None, event="workflow_dispatch"):
-        """Run the preparation and, when it hands over a merge, the finishing job."""
-        fake = fake or FakeGitHub(self)
+    clock = 0
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    @contextmanager
+    def faked(self, fake, event="workflow_dispatch"):
+        """Answer for GitHub and let only sleeps pass time."""
         with (
             patch.dict(os.environ, GITHUB_EVENT_NAME=event), patch.object(sync, "github", fake.dispatch),
             patch.object(ci, "api", fake.api), patch.object(ci, "paged", fake.paged),
-            patch.object(sync.time, "sleep"),
+            patch.object(sync.time, "monotonic", lambda: self.clock), patch.object(sync.time, "sleep", self.sleep),
         ):
+            yield
+
+    def start(self, fake=None, event="workflow_dispatch"):
+        """Run the preparation and, when it hands over a merge, the finishing job."""
+        fake = fake or FakeGitHub(self)
+        with self.faked(fake, event):
             candidate = sync.prepare(REPO)
             if candidate is not None:
                 sync.finish(REPO, *candidate)
@@ -239,24 +254,55 @@ class SyncTest(SyncRepository):
         self.assertEqual(fake.comments, {})
 
     def test_both_rounds_share_one_deadline(self):
-        clock = [0]
         fake = FakeGitHub(self, ["success", "active"])
 
         def slow():
             if len(fake.dispatched) == 1:
-                clock[0] += sync.SYNC_DEADLINE - sync.SYNC_POLL
+                self.clock += sync.SYNC_DEADLINE - sync.SYNC_POLL
                 self.move_dev("late")
 
         fake.during_run = slow
-        with (
-            patch.object(sync.time, "monotonic", lambda: clock[0]),
-            patch.object(ci, "api", fake.api), patch.object(ci, "paged", fake.paged),
-            patch.object(sync, "github", fake.dispatch),
-            patch.object(sync.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
-        ):
-            sync.finish(REPO, *sync.prepare(REPO))
+        self.start(fake)
         self.assertEqual(len(fake.dispatched), 2)
-        self.assertLessEqual(clock[0], sync.SYNC_DEADLINE)
+        self.assertLessEqual(self.clock, sync.SYNC_DEADLINE)
+
+    def test_a_refused_push_after_red_checks_is_a_second_problem(self):
+        fake = FakeGitHub(self, ["failure"])
+        self.start(fake)
+        head = fake.dispatched[0]
+        self.reject_pushes("dev")
+        fake.outcomes = ["success"]
+        self.start(fake)
+        self.start(fake, "schedule")
+        self.assert_comments(fake, f"stopped checks {head}", f"stopped push {head}")
+        self.assertEqual(len(fake.dispatched), 3)
+
+    def test_runs_that_never_appear_end_in_one_comment(self):
+        for deadline in (sync.SYNC_DEADLINE, 0):
+            with self.subTest(deadline=deadline), patch.object(sync, "SYNC_DEADLINE", deadline):
+                self.clock = 0
+                self.move_dev(f"lost{deadline}")
+                fake = FakeGitHub(self, ["lost"])
+                self.start(fake)
+                self.assertEqual(len(fake.dispatched), 2)
+                self.assertLessEqual(self.clock, 2 * sync.SYNC_RUN_APPEAR)
+                self.assertIn(f"stopped checks {fake.dispatched[0]}", fake.comments[self.main][-1]["body"])
+
+    def test_prepare_skips_a_stopped_head(self):
+        fake = FakeGitHub(self, ["failure"])
+        self.start(fake)
+        with self.faked(fake, "schedule"):
+            self.assertIsNone(sync.prepare(REPO))
+
+    def test_queued_scheduled_jobs_do_not_repeat_a_stopped_head(self):
+        fake = FakeGitHub(self, ["failure"])
+        with self.faked(fake, "schedule"):
+            handed_over = [sync.prepare(REPO), sync.prepare(REPO)]
+            for candidate in handed_over:
+                sync.finish(REPO, *candidate)
+        self.assertEqual(handed_over[0], handed_over[1])
+        self.assertEqual(len(fake.dispatched), 2)
+        self.assert_comments(fake, f"stopped checks {fake.dispatched[0]}")
 
     def test_red_checks_get_one_comment_and_scheduled_starts_stay_quiet(self):
         dev = self.ref("dev")
@@ -264,20 +310,20 @@ class SyncTest(SyncRepository):
         self.start(fake)
         head = fake.dispatched[0]
         self.assertEqual((self.ref("dev"), len(fake.dispatched), fake.statuses), (dev, 2, {}))
-        self.assert_comments(fake, f"stopped {head}")
+        self.assert_comments(fake, f"stopped checks {head}")
         for _ in range(2):
             self.start(fake, "schedule")
         self.assertEqual(len(fake.dispatched), 2)
         # A manual run tries the stopped merge again, twice, without a second comment.
         self.start(fake)
         self.assertEqual(len(fake.dispatched), 4)
-        self.assert_comments(fake, f"stopped {head}")
+        self.assert_comments(fake, f"stopped checks {head}")
         # A new dev tip is a new candidate.
         self.move_dev("repair")
         self.start(fake, "schedule")
         second = fake.dispatched[-1]
         self.assertEqual(len(fake.dispatched), 6)
-        self.assert_comments(fake, f"stopped {head}", f"stopped {second}")
+        self.assert_comments(fake, f"stopped checks {head}", f"stopped checks {second}")
         fake.outcomes = ["success"]
         self.start(fake)
         self.assertEqual(self.ref("dev"), fake.dispatched[-1])
@@ -285,7 +331,7 @@ class SyncTest(SyncRepository):
     def test_only_the_bots_comment_silences_a_scheduled_start(self):
         fake = FakeGitHub(self, ["failure"])
         head = sync.merge_commit(self.ref("dev"), self.main)
-        fake.comments[self.main] = [{"body": f"<!-- release-sync stopped {head} -->", "user": {"login": "human"}}]
+        fake.comments[self.main] = [{"body": f"<!-- release-sync stopped checks {head} -->", "user": {"login": "human"}}]
         self.start(fake, "schedule")
         self.assertEqual(len(fake.dispatched), 2)
         self.assertEqual([item["user"]["login"] for item in fake.comments[self.main]], ["human", ci.BOT])
@@ -295,7 +341,7 @@ class SyncTest(SyncRepository):
         self.start(fake)
         self.start(fake, "schedule")
         self.assertEqual(len(fake.dispatched), 2)
-        self.assert_comments(fake, f"stopped {fake.dispatched[0]}")
+        self.assert_comments(fake, f"stopped checks {fake.dispatched[0]}")
 
     def test_a_comment_that_cannot_be_posted_fails_the_run(self):
         fake = FakeGitHub(self, ["failure"])
@@ -310,6 +356,7 @@ class SyncTest(SyncRepository):
         with patch.object(sync, "SYNC_DEADLINE", 0):
             self.start(fake)
         head = fake.dispatched[0]
+        self.assertEqual(fake.comments, {})
         with patch.object(ci, "api", fake.api):
             fake.complete(fake.runs[0], "success")
         self.start(fake, "schedule")
@@ -329,7 +376,7 @@ class SyncTest(SyncRepository):
         self.start(fake)
         self.start(fake, "schedule")
         self.assertEqual((self.ref("dev"), len(fake.dispatched)), (dev, 1))
-        self.assert_comments(fake, f"stopped {fake.dispatched[0]}")
+        self.assert_comments(fake, f"stopped push {fake.dispatched[0]}")
         self.assertIn("refused to move dev", fake.comments[self.main][0]["body"])
 
     def test_a_refused_branch_push_gets_one_comment(self):
@@ -390,10 +437,7 @@ class SyncTest(SyncRepository):
             with self.subTest(outcome=outcome):
                 other = self.own_work() if outcome else self.ref(ci.SYNC_BRANCH)
                 fake = FakeGitHub(self, [outcome or "success"])
-                with (
-                    patch.object(ci, "api", fake.api), patch.object(ci, "paged", fake.paged),
-                    patch.object(sync, "github", fake.dispatch), patch.object(sync.time, "sleep"),
-                ):
+                with self.faked(fake):
                     main, head = self.main, sync.merge_commit(self.ref("dev"), self.main)
                     self.put_branch(head if outcome else other)
                     fake.during_run = lambda: self.put_branch(other)
@@ -655,7 +699,8 @@ class SyncWorkflowTest(unittest.TestCase):
         # One lock for every writer of sync/main, with no waiting job dropped.
         lock = {"group": "release-sync-branch", "cancel-in-progress": False, "queue": "max"}
         self.assertEqual((prepare["concurrency"], finish["concurrency"]), (lock, lock))
-        self.assertLess(sync.SYNC_DEADLINE, finish["timeout-minutes"] * 60)
+        grace = 2 * (sync.SYNC_RUN_APPEAR + sync.SYNC_RECEIPT_WAIT)
+        self.assertLess(sync.SYNC_DEADLINE + grace, finish["timeout-minutes"] * 60)
         self.assertEqual(self.steps(finish),
                          ['python3 scripts/ci/ci_sync.py finish --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"'])
 
