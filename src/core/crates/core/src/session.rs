@@ -7,6 +7,7 @@ mod cli_turns;
 mod commands;
 mod compaction;
 mod dispatch;
+mod drive;
 mod driver;
 mod events;
 mod gate;
