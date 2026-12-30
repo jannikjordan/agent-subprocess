@@ -185,6 +185,7 @@ fn cut_off(script: &mut Vec<Value>) {
     let result = &mut script.last_mut().unwrap()["send"];
     result["subtype"] = json!("error_max_turns");
     result["is_error"] = json!(true);
+    result["num_turns"] = json!(2);
     script.push(json!({"exit":1}));
 }
 
