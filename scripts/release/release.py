@@ -553,29 +553,6 @@ def tag_target(repository: str, tag: str) -> str | None:
     return None
 
 
-def create_tag(repository: str, tag: str, commit: str) -> None:
-    """Create the tag and require the answer to name it at the pinned commit.
-
-    The answer comes from the write itself. A read right after it may not list
-    the new tag yet, so the tag is not read back.
-    """
-    reply = github(
-        "api",
-        "--method",
-        "POST",
-        f"repos/{repository}/git/refs",
-        "-f",
-        f"ref=refs/tags/{tag}",
-        "-f",
-        f"sha={commit}",
-    )
-    created = json.loads(reply)
-    target = created["object"]
-    expected = (f"refs/tags/{tag}", "commit", commit)
-    if (created["ref"], target["type"], target["sha"]) != expected:
-        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
-
-
 def json_lines(output: str) -> list[dict]:
     """Decode the one-object-per-line output of `gh api --jq`.
 
@@ -598,8 +575,8 @@ def find_releases(repository: str, tag: str) -> list[dict]:
     return json_lines(output)
 
 
-def write_release(repository: str, method: str, path: str, fields: dict) -> dict:
-    """Create or update a release from a JSON body."""
+def write_object(repository: str, method: str, path: str, fields: dict) -> dict:
+    """Create or update a repository object from a JSON body."""
     reply = github(
         "api",
         "--method",
@@ -610,6 +587,15 @@ def write_release(repository: str, method: str, path: str, fields: dict) -> dict
         stdin=json.dumps(fields),
     )
     return json.loads(reply)
+
+
+def create_tag(repository: str, tag: str, commit: str) -> None:
+    """Create the tag; a read right after may not list it, so check the write's answer."""
+    ref = f"refs/tags/{tag}"
+    made = write_object(repository, "POST", "git/refs", {"ref": ref, "sha": commit})
+    named = (made["ref"], made["object"]["type"], made["object"]["sha"])
+    if named != (ref, "commit", commit):
+        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
 
 
 def draft_body(notes: str, commit: str) -> str:
@@ -747,12 +733,12 @@ def publish(
             "body": draft_body(notes, commit),
             "draft": True,
         }
-        release = write_release(repository, "POST", "releases", fields)
+        release = write_object(repository, "POST", "releases", fields)
     complete_assets(repository, tag, release, files)
     if not release["draft"]:
         print(f"{tag} is already published.")
         return
-    published = write_release(
+    published = write_object(
         repository,
         "PATCH",
         f"releases/{release['id']}",
