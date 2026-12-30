@@ -10,7 +10,7 @@ use super::POLL;
 #[cfg(all(target_os = "linux", not(test)))]
 use super::sys;
 use super::{
-    Child, ChildInput, ChildOutput, GRACE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, discard, end_discard,
+    Child, ChildInput, ChildOutput, GRACE, Pipes, Spec, StartGate, StdioMode, Stop, before_stop, cleanup, discard, end_discard,
     settle_orphans, start,
 };
 
@@ -25,7 +25,7 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let mut child = match start_observed(spec, stop, deadline).await {
+    let mut child = match start_observed((spec, gate), stop, deadline).await {
         Ok(child) => child,
         Err((error, settled)) => return (Err(error), settled),
     };
@@ -72,7 +72,7 @@ where
     F: FnOnce(ChildInput, ChildOutput, Option<ChildOutput>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let mut child = match start_observed(spec, stop, deadline).await {
+    let mut child = match start_observed((spec, gate), stop, deadline).await {
         Ok(child) => child,
         Err((error, settled)) => return (Err(error), settled),
     };
@@ -108,7 +108,7 @@ where
 /// Start a child whose descendants are followed. The flag of a failure says
 /// that nothing may be left running.
 async fn start_observed(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
 ) -> std::result::Result<Child, (Error, bool)> {
@@ -123,7 +123,7 @@ async fn start_observed(
     let mode = StdioMode::ObservedPipes;
     #[cfg(not(target_os = "macos"))]
     let mode = StdioMode::Pipes;
-    start(spec, stop, deadline, mode, None, None)
+    start(spec, stop, deadline, mode, None, gate)
         .await
         .map_err(|failure| (failure.error, !failure.child_may_have_started))
 }
@@ -157,7 +157,7 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let mut child = start(spec, stop, deadline, StdioMode::Pipes, None, None).await?;
+    let mut child = start(spec, stop, deadline, StdioMode::Pipes, None, gate).await?;
     let Pipes { input, output, stderr } = Pipes::take(&mut child);
     let drain = discard(stderr);
     let outcome = exchange(input, output).await;
@@ -178,7 +178,7 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<std::convert::Infallible>>,
 {
-    let mut child = start(spec, stop, startup, StdioMode::Pipes, None, None).await?;
+    let mut child = start(spec, stop, startup, StdioMode::Pipes, None, gate).await?;
     let Pipes { input, output, stderr } = Pipes::take(&mut child);
     let drain = discard(stderr);
     // Dropping the exchange closes the server's stdin and makes it exit, so it

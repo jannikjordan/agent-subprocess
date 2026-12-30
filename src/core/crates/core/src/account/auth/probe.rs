@@ -1,6 +1,7 @@
 //! The account and model reads of a CLI: control messages over stdin, without
 //! a prompt.
 
+use crate::system::process::StartGate;
 use super::*;
 use crate::account::local_only::admit_start;
 use crate::providers::restrict_launch;
@@ -190,7 +191,7 @@ pub(crate) fn codex_reported_plan(params: &Value) -> Option<String> {
 /// Run a control probe. A rejected answer closes stdin, so the child can
 /// release its working directory, and is reported after cleanup.
 pub(super) async fn run_control_probe(
-    argv: &[OsString],
+    (argv, gate): (&[OsString], StartGate),
     cwd: &Path,
     probe: &mut dyn ControlProbe,
     label: &'static str,
@@ -219,7 +220,7 @@ pub(super) async fn run_control_probe(
         records: crate::system::process::RecordMode::Json,
         label,
     };
-    let code = run_child(invocation, &mut reply, stop, deadline, None)
+    let code = run_child((invocation, gate), &mut reply, stop, deadline, None)
         .await?
         .complete()?
         .code;
@@ -342,7 +343,7 @@ async fn read_catalog(
     deadline: Instant,
 ) -> Result<CatalogProbe> {
     let (launch, start) = match provider {
-        Provider::Codex => (account_launch(provider, cwd)?, None),
+        Provider::Codex => (account_launch(provider, cwd)?, StartGate::outside_local_only()),
         Provider::Claude => {
             let mut launch = claude_usage_launch();
             restrict_launch(&mut launch, local_only);
@@ -354,8 +355,8 @@ async fn read_catalog(
         provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None, complete: false,
     };
     let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
-    let read = run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget);
-    match gated(start, read).await {
+    let read = run_control_probe((&argv, start), cwd, &mut probe, hook_label!("account"), stop, budget);
+    match read.await {
         Ok(0) if probe.complete => Ok(probe),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
         _ => Err(crate::rules::model_catalog::unavailable().into()),

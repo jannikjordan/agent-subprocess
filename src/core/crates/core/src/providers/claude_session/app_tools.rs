@@ -16,6 +16,7 @@ pub(crate) mod session;
 mod tests;
 mod turn;
 
+use crate::system::process::StartGate;
 use crate::account::local_only::admit_start;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::restrict_launch;
@@ -426,7 +427,7 @@ pub(crate) async fn run(
             label: hook_label!("run"),
         };
         let run = process::with_one_turn_child_diagnostics(
-            spec,
+            (spec, admitted),
             stop,
             deadline,
             |input, output| async {
@@ -436,7 +437,7 @@ pub(crate) async fn run(
             },
             classify_policy_conflict,
         );
-        process::gated(admitted, run).await
+        run.await
     };
     let ended = beside_servers(config, cwd, fence, writer, startup, claude).await;
     *auth_source = account.source();

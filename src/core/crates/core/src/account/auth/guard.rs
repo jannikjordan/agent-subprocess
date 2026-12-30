@@ -1,5 +1,6 @@
 //! Strict quota probes, separate from best-effort inventory.
 
+use crate::system::process::StartGate;
 use super::*;
 use crate::system::claims::Store;
 use crate::base::exact_json::Payload;
@@ -48,7 +49,8 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let exit = run_probe(invocation, &mut reply, stop, deadline, cleanup, |_| None).await?;
+    let start = (invocation, StartGate::outside_local_only());
+    let exit = run_probe(start, &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -56,7 +58,7 @@ async fn settle_probe(
 }
 
 pub(super) async fn run_probe(
-    invocation: Invocation<'_>,
+    (invocation, gate): (Invocation<'_>, StartGate),
     collect: &mut dyn FnMut(&[u8]) -> std::result::Result<Reply, Failure>,
     stop: &Stop,
     deadline: Instant,
