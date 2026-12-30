@@ -305,6 +305,7 @@ async fn a_configured_session_repeats_the_stop_too() {
     let store = Store::new(Provider::Claude, None);
     let (events, mut received) = ProviderEvents::for_test();
     let (mut connection, peer) = starting(&settings, &events, &store);
+    connection.configured_turn.prompt = Some("prompt-1".into());
     connection.interrupt(1).await.unwrap();
     let mut own = init();
     for (key, value) in [("apiKeySource", json!("none")), ("tools", json!([])), ("mcp_servers", json!([]))] {

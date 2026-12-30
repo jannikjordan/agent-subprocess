@@ -10,7 +10,7 @@ from _session_cases import older_sdk_request
 from _scenarios import observations, wait_for_path, write_scenario
 from agent_subprocess import ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished
 from test_native_sessions import (
-    CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_interrupt, claude_control, claude_input,
+    CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input, claude_interrupt,
     claude_response,
     claude_scenario, codex_command, codex_completed, codex_config, codex_decision, codex_loaded, codex_notification,
     codex_open, codex_opened, codex_preflight, codex_ready, codex_scenario, codex_thread, codex_turn, expected, native,
