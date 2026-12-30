@@ -11,12 +11,13 @@ import package  # found through the path ci_validation adds
 from release import COMMIT, REPOSITORY, git, github
 
 SUMMARY = __doc__
-SYNC_ROUNDS = 3
-SYNC_RUN_WAIT = 95 * 60
+# One budget for the whole finishing job, below its timeout.
+SYNC_DEADLINE = 180 * 60
 SYNC_RECEIPT_WAIT = 120
 SYNC_POLL = 30
 PUSH_RETRY_DELAY = 5
 SYNC_RUN_TITLE = "Release checks / PR none / dev / sync"
+STOPPED = "sync main (stopped)"
 
 
 def is_ancestor(ancestor: str, tip: str) -> bool:
@@ -80,6 +81,11 @@ def verify_head(sha: str) -> str:
     return parent
 
 
+def same_tree(first: str, second: str) -> bool:
+    """Compare the content of two commits."""
+    return git("rev-parse", f"{first}^{{tree}}") == git("rev-parse", f"{second}^{{tree}}")
+
+
 def release_evidence(repo: str, main: str) -> tuple[int, str]:
     """Prove that the release already tested main's tree.
 
@@ -93,7 +99,7 @@ def release_evidence(repo: str, main: str) -> tuple[int, str]:
     # moves forward, so a head containing the last tip was tested as its own tree.
     if not is_ancestor(before, released):
         raise ValueError("The released head was not up to date with main.")
-    if git("rev-parse", f"{main}^{{tree}}") != git("rev-parse", f"{released}^{{tree}}"):
+    if not same_tree(main, released):
         raise ValueError("Main's tree differs from the released head's tree.")
     merged = [
         pr for pr in ci.paged(repo, f"commits/{released}/pulls")
@@ -129,7 +135,7 @@ def fast_forward_dev(repo: str, main: str) -> bool:
         if not is_ancestor("FETCH_HEAD", main):
             raise ValueError("Dev has commits that main lacks.")
         number, target = release_evidence(repo, main)
-        ci.post_status(repo, main, "dev", "success", f"Release PR #{number}", target)
+        ci.post_status(repo, main, ci.status_context("dev"), "success", f"Release PR #{number}", target)
         push_dev(main)
     except (ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Syncing dev through a merge commit. {error}", flush=True)
@@ -146,20 +152,36 @@ def retract_dev_status(repo: str, main: str) -> None:
     latest = next((item for item in ci.paged(repo, f"commits/{main}/statuses")
                    if item["context"] == ci.status_context("dev")), None)
     if latest and latest["state"] == "success" and (latest.get("creator") or {}).get("login") == ci.BOT:
-        ci.post_status(repo, main, "dev", "failure", "Dev was not fast-forwarded to this commit",
-                       latest["target_url"])
+        ci.post_status(repo, main, ci.status_context("dev"), "failure",
+                       "Dev was not fast-forwarded to this commit", latest["target_url"])
 
 
-def report_conflict(repo: str, main: str) -> None:
-    """Leave a single comment on a main commit that conflicts with dev."""
-    print(f"::warning::Main commit {main} conflicts with dev.", flush=True)
-    marker = "<!-- release-sync-conflict -->"
+def run_url() -> str:
+    """Link the workflow run that is speaking."""
+    server, repo, run = (os.environ[name] for name in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
+    return f"{server}/{repo}/actions/runs/{run}"
+
+
+def report_once(repo: str, main: str, problem: str, text: str) -> None:
+    """Notify the owner of a problem with one comment on the main commit."""
+    print(f"::warning::{text}", flush=True)
+    marker = f"<!-- release-sync-{problem} -->"
     comments = ci.paged(repo, f"commits/{main}/comments")
     if any(item["user"]["login"] == ci.BOT and marker in item["body"] for item in comments):
         return
-    body = (f"@{ci.OWNER} main conflicts with dev, so dev did not take this release. "
-            f"Merge main into dev in a reviewed PR.\n\n{marker}")
+    body = f"@{ci.OWNER} {text}\n\n{marker}"
     ci.api(repo, f"commits/{main}/comments", "--method", "POST", "-f", f"body={body}")
+
+
+def mark_head(repo: str, head: str, state: str, description: str) -> None:
+    """Record on a sync head whether its attempts are used up."""
+    ci.post_status(repo, head, STOPPED, state, description, run_url())
+
+
+def is_stopped(repo: str, head: str) -> bool:
+    """Tell whether an earlier run gave up on this head and nothing restarted it."""
+    latest = next((item for item in ci.paged(repo, f"commits/{head}/statuses") if item["context"] == STOPPED), None)
+    return bool(latest) and latest["state"] == "failure" and (latest.get("creator") or {}).get("login") == ci.BOT
 
 
 def sync_branch_tip() -> str:
@@ -169,27 +191,48 @@ def sync_branch_tip() -> str:
 
 
 def replaceable(old: str, main: str) -> bool:
-    """Accept a head that main or dev already holds, or an unmerged generated merge."""
+    """Accept a head without work of its own: held by main or dev, or made from them."""
     git("fetch", "--no-write-fetch-head", "origin", old)
-    return is_ancestor(old, main) or is_ancestor(old, dev_tip()) or sync_parent(old, main) is not None
+    if is_ancestor(old, main) or is_ancestor(old, dev_tip()):
+        return True
+    parents = git("show", "-s", "--format=%P", old).split()
+    if len(parents) == 1:
+        # The head of an earlier sync PR only repeats a main commit.
+        return is_ancestor(parents[0], main) and same_tree(old, parents[0])
+    parent = sync_parent(old, main)
+    return parent is not None and is_ancestor(parent, dev_tip())
 
 
 def push_sync_head(repo: str, main: str) -> str | None:
     """Put the merge of main into the live dev tip on the reserved branch.
 
-    Return None after reporting a conflict.
+    Return None when there is nothing to check: a problem the owner already
+    knows about once, or a head that a scheduled start must leave alone.
     """
     head = merge_commit(dev_tip(), main)
     if head is None:
-        report_conflict(repo, main)
+        report_once(repo, main, "conflict", "main conflicts with dev, so dev did not take this release. "
+                    "Merge main into dev in a reviewed PR.")
         return None
     old = sync_branch_tip()
-    if old != head:
-        if old and not replaceable(old, main):
-            raise ValueError(f"Refusing to overwrite {ci.SYNC_BRANCH}: {old} is not a generated merge. "
-                             "Delete the branch once its commits are no longer needed.")
+    if old == head:
+        if is_stopped(repo, head):
+            if os.environ["GITHUB_EVENT_NAME"] == "schedule":
+                print(f"Sync already stopped at {head}. A new dev or main tip, or a manual run, starts again.")
+                return None
+            mark_head(repo, head, "success", "Started again")
+        return head
+    if old and not replaceable(old, main):
+        report_once(repo, main, f"branch-{old}", f"{ci.SYNC_BRANCH} holds {old}, which sync does not overwrite. "
+                    "Delete the branch once its commits are not needed.")
+        return None
+    try:
         # Each merge replaces the last one, so only the lease protects this bot branch.
         git("push", f"--force-with-lease={ci.SYNC_REF}:{old}", "origin", f"{head}:{ci.SYNC_REF}")
+    except subprocess.CalledProcessError:
+        report_once(repo, main, f"push-{head}", f"The merge {head} could not be pushed to {ci.SYNC_BRANCH}; "
+                    f"{run_url()} names the reason. If it persists, merge main into dev in a reviewed PR.")
+        return None
     return head
 
 
@@ -266,28 +309,36 @@ def take_merge(main: str, head: str, parent: str) -> str:
     return "done"
 
 
-def watch_merge(repo: str, main: str, head: str) -> str:
+def standing(main: str, head: str, parent: str) -> str:
+    """Tell whether this candidate is still worth checking."""
+    state = sync_state(main, parent)
+    return "replaced" if state == "open" and sync_branch_tip() != head else state
+
+
+def watch_merge(repo: str, main: str, head: str, deadline: float) -> str:
     """Watch an exact dispatch, replace it once if it fails, then move dev.
 
-    Return "done", or "moved" when the merge no longer sits on the dev tip.
+    Return "done", "moved", "replaced" or "overdue". Raise once both attempts are used up.
     """
     parent = git("rev-parse", f"{head}^1")
     run_id, verdict = dispatch_state(repo, head)
     for attempt in range(2):
         after = 0
-        deadline = time.monotonic() + SYNC_RUN_WAIT
-        if attempt or verdict == "missing":
-            state = sync_state(main, parent)
+        if attempt or verdict in ("missing", "failed"):
+            state = standing(main, head, parent)
             if state != "open":
                 return state
-            if sync_branch_tip() != head:
-                raise ValueError(f"{ci.SYNC_BRANCH} no longer points to {head}.")
             after = run_id
             print(f"Dispatching sync checks at {head} (attempt {attempt + 1}/2).", flush=True)
-            github(
-                "workflow", "run", "release-checks.yml", "--repo", repo, "--ref", ci.SYNC_BRANCH,
-                "-f", "base=dev", "-f", f"sync_head={head}",
-            )
+            try:
+                github(
+                    "workflow", "run", "release-checks.yml", "--repo", repo, "--ref", ci.SYNC_BRANCH,
+                    "-f", "base=dev", "-f", f"sync_head={head}",
+                )
+            except subprocess.CalledProcessError as error:
+                print(f"The dispatch failed. {error}", flush=True)
+                verdict = "failed"
+                continue
         receipt_deadline = None
         while True:
             observed, verdict = dispatch_state(repo, head, after)
@@ -304,32 +355,40 @@ def watch_merge(repo: str, main: str, head: str) -> str:
             if verdict == "failed" or (receipt_deadline is not None and now >= receipt_deadline):
                 break
             if now >= deadline:
-                raise ValueError(f"Sync checks at {head} are overdue ({verdict}). "
-                                 "Any active run can finish. Scheduled recovery will resume observation.")
+                return "overdue"
             time.sleep(SYNC_POLL)
-    state = sync_state(main, parent)
+    state = standing(main, head, parent)
     if state != "open":
         return state
     raise ValueError(f"Sync merge {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
 
 
+def check_merge(repo: str, main: str, head: str, deadline: float) -> str:
+    """Watch one merge and mark its head when nothing is left to try on it."""
+    try:
+        return watch_merge(repo, main, head, deadline)
+    except ValueError:
+        mark_head(repo, head, "failure", "Scheduled recovery leaves this merge alone")
+        raise
+
+
 def finish(repo: str, main: str, head: str) -> None:
-    """Bring the tested merge into dev, preparing it again while dev moves on."""
+    """Bring the tested merge into dev, preparing it once more if dev moved on."""
+    deadline = time.monotonic() + SYNC_DEADLINE
     # Another preparation may have replaced the branch since the checkout.
     git("fetch", "--no-write-fetch-head", "origin", head)
-    if not is_ancestor(main, "HEAD") or sync_parent(head, main) is None:
+    if (not is_ancestor(main, "HEAD") or sync_parent(head, main) is None
+            or git("rev-parse", f"{head}^2") != main):
         raise ValueError("The sync head is not the generated merge of the selected main snapshot.")
-    for round_number in range(1, SYNC_ROUNDS + 1):
-        if watch_merge(repo, main, head) == "done":
-            return
-        if round_number == SYNC_ROUNDS:
-            break
+    outcome = check_merge(repo, main, head, deadline)
+    if outcome == "moved":
         print("Dev moved on. Preparing the merge again.", flush=True)
         head = push_sync_head(repo, main)
         if head is None:
             return
-    raise ValueError(f"Dev moved during each of {SYNC_ROUNDS} sync attempts. "
-                     "Scheduled recovery prepares the merge again.")
+        outcome = check_merge(repo, main, head, deadline)
+    if outcome != "done":
+        print(f"Leaving the merge to a later start: it is {outcome}.", flush=True)
 
 
 def write_outputs(path: Path, **values: str) -> None:

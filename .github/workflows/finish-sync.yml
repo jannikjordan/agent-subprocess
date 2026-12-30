@@ -19,14 +19,16 @@ env:
 jobs:
   finish:
     name: Wait for sync checks and move dev
+    # Every writer of sync/main waits its turn; none is dropped or cancelled.
     concurrency:
-      group: release-sync-finish
+      group: release-sync-branch
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 195
     permissions:
       actions: write
-      statuses: read
+      statuses: write
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

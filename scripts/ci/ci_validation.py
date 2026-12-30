@@ -134,13 +134,13 @@ def status_target(run: dict) -> str:
     return f"{url}/attempts/{run['run_attempt']}"
 
 
-def post_status(repo: str, sha: str, base: str, state: str, description: str, target: str) -> None:
-    """Post a required commit status, retrying a bounded number of times."""
+def post_status(repo: str, sha: str, context: str, state: str, description: str, target: str) -> None:
+    """Post a commit status, retrying a bounded number of times."""
     for attempt in range(1, STATUS_ATTEMPTS + 1):
         try:
             api(
                 repo, f"statuses/{sha}", "--method", "POST",
-                "-f", f"context={status_context(base)}", "-f", f"state={state}",
+                "-f", f"context={context}", "-f", f"state={state}",
                 "-f", f"description={description}", "-f", f"target_url={target}",
             )
             return
@@ -183,7 +183,7 @@ def publish_status(repo: str, number: int, base: str, sha: str, state: str) -> N
         "html_url": f"{server}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
     })
-    post_status(repo, sha, base, state, description, target)
+    post_status(repo, sha, status_context(base), state, description, target)
 
 
 def matches_head(pr: dict, base: str, sha: str) -> bool:

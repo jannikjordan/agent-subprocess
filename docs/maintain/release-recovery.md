@@ -24,6 +24,9 @@ flowchart TD
 | Write-free rehearsal | Use **Publish release**. |
 | Dev sync only | Scheduled recovery uses the same fast-forward or [tested merge](ci-and-dependencies.md#sync-main-into-dev). |
 
+A `sync/main` branch left by the earlier sync PR is replaced when dev holds its head or it only repeats a main commit.
+Otherwise the main commit gets one comment; delete the branch once its commits are not needed.
+
 After main advances past a sync workflow update, dispatch a fresh run on main
 for a **Release** run started before that update.
 The old workflow calls sync commands that the scripts on main no longer have.

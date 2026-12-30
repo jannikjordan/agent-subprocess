@@ -185,23 +185,37 @@ If the conditions fail, usually because dev moved during the release, sync tests
 dev requires that status for a push as for a merge.
 [Required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
 
-If dev moved on, the job prepares a new merge and tests it, up to three times.
+If dev moved on, the job prepares and tests one new merge. Later moves wait for the next start.
+The finishing job observes for at most three hours in total.
 
 | Dispatch state | Observer action |
 | --- | --- |
 | Verified pass | Fast-forward dev |
-| Active for the same head | Wait up to 95 minutes per attempt, even if a newer dispatch was cancelled |
-| Terminal failure or passing dispatch without status | Retry once, then fail the run |
-| Overdue | Leave the run active and fail the observing run |
+| Active for the same head | Wait, even if a newer dispatch was cancelled |
+| Refused dispatch, terminal failure or passing dispatch without status | Retry once, then fail the run |
+| Still active at the time limit | End the job and leave the run to the next start |
+
+Preparation and finishing share one concurrency group, so only one of them writes `sync/main` at a time.
 
 ### When sync stops
 
+Each problem notifies once.
+
 | Situation | What happens | Action |
 | --- | --- | --- |
-| main conflicts with dev | One comment on the main commit, no failed run | Merge main into dev in a reviewed PR |
-| Red checks | The run fails | Fix dev; the next recovery merges the new tip |
-| GitHub refuses the push | The run fails and names the merge and the rule | Resolve the rule named in the log |
-| `sync/main` holds other work | The run fails without overwriting it | Delete the branch once its commits are not needed |
+| main conflicts with dev | One comment on the main commit | Merge main into dev in a reviewed PR |
+| Both attempts failed | One failed run | Fix dev, or start **Release** by hand for the same merge |
+| GitHub refuses the dev push | One failed run that names the merge | Resolve the rule named in the log |
+| The push to `sync/main` fails | One comment on the main commit | Read the linked log |
+| `sync/main` holds other work | One comment on the main commit | Delete the branch once its commits are not needed |
+
+A failed run also puts the status `sync main (stopped)` on the merge commit.
+Scheduled recovery then leaves that merge alone.
+A new dev or main tip, or a manual **Release** run, starts again.
+
+```sh
+gh workflow run release.yml --ref main
+```
 
 ⚠️ GitHub can refuse the workflow token a workflow file that no branch already holds.
 If main and dev both changed the same workflow file, merge main into dev in a reviewed PR.
@@ -211,7 +225,7 @@ If main and dev both changed the same workflow file, merge main into dev in a re
 
 - Twice an hour, scheduled recovery checks whether dev contains the current main tip.
 - If dev still needs main, it uses the same preparation as **Release** and the same observer.
-- A stopped sync resumes: the same dev and main give the same head, so finished or active checks are reused.
+- A stopped observation resumes: the same dev and main give the same head, so finished or active checks are reused.
 
 ## Dependency advisories
 

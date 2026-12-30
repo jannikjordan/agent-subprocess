@@ -17,10 +17,11 @@ env:
 jobs:
   prepare:
     name: Fast-forward dev or prepare the merge
-    # Share the lock with scheduled recovery without competing with publication.
+    # Every writer of sync/main waits its turn; none is dropped or cancelled.
     concurrency:
-      group: release-sync-prepare
+      group: release-sync-branch
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:

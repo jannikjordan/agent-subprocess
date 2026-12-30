@@ -29,6 +29,8 @@ class SyncRepository(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.org",
             "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.org",
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": REPO, "GITHUB_RUN_ID": "900",
         })
         environ.start()
         self.addCleanup(environ.stop)
@@ -96,6 +98,9 @@ class FakeGitHub:
         self.runs.append(run)
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
         self.during_run()
+        if outcome == "error":
+            self.runs.pop()
+            raise subprocess.CalledProcessError(1, "gh workflow run")
         if outcome == "active":
             run.update(status="in_progress", conclusion=None)
         else:
@@ -137,17 +142,43 @@ class FakeGitHub:
 
 
 class SyncTest(SyncRepository):
-    def start(self, fake=None):
+    def start(self, fake=None, event="workflow_dispatch"):
         """Run the preparation and, when it hands over a merge, the finishing job."""
         fake = fake or FakeGitHub(self)
         with (
+            patch.dict(os.environ, GITHUB_EVENT_NAME=event), patch.object(sync, "github", fake.dispatch),
             patch.object(ci, "api", fake.api), patch.object(ci, "paged", fake.paged),
-            patch.object(sync, "github", fake.dispatch), patch.object(sync.time, "sleep"),
+            patch.object(sync.time, "sleep"),
         ):
             candidate = sync.prepare(REPO)
             if candidate is not None:
                 sync.finish(REPO, *candidate)
         return fake
+
+    def reject_pushes(self, branch):
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text(f'#!/bin/sh\nwhile read -r old new ref; do [ "$ref" != refs/heads/{branch} ] || exit 1; done\n',
+                        encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+
+    def put_branch(self, sha):
+        self.run_git("push", "-q", "-f", "origin", f"{sha}:{ci.SYNC_REF}")
+
+    def made(self, tree_of, *parents, message=ci.SYNC_TITLE):
+        """Commit the tree of `tree_of` on the given parents."""
+        args = [item for parent in parents for item in ("-p", parent)]
+        return self.run_git("commit-tree", f"{tree_of}^{{tree}}", *args, "-m", message)
+
+    def own_work(self):
+        """A commit on main's history that neither main nor dev holds."""
+        self.run_git("checkout", "-q", "--detach", self.main)
+        sha = self.commit("work", "work", "1\n")
+        self.run_git("checkout", "-q", "main")
+        return sha
+
+    def assert_one_comment(self, fake):
+        self.assertEqual(len(fake.comments[self.main]), 1)
+        self.assertIn(f"@{ci.OWNER}", fake.comments[self.main][0]["body"])
 
     def test_tested_merge_reaches_dev_without_a_pull_request(self):
         dev = self.ref("dev")
@@ -178,35 +209,101 @@ class SyncTest(SyncRepository):
         self.assertEqual(self.ref("dev"), second)
         self.assertNotEqual(first, second)
 
-    def test_a_dev_that_keeps_moving_stops_after_the_bound(self):
+    def test_dev_moving_right_before_the_push_keeps_its_commit(self):
+        push, moved = sync.push_dev, []
+
+        def racing(sha):
+            if not moved:
+                moved.append(self.move_dev("race"))
+            push(sha)
+
+        with patch.object(sync, "push_dev", racing):
+            fake = self.start()
+        history = self.run_git("rev-list", self.ref("dev")).split()
+        self.assertIn(moved[0], history)
+        self.assertIn(self.main, history)
+        self.assertEqual(len(fake.dispatched), 2)
+
+    def test_a_dev_that_moves_again_is_left_to_the_next_start(self):
         fake = FakeGitHub(self)
         names = iter(range(99))
         fake.during_run = lambda: self.move_dev(f"late{next(names)}")
-        with self.assertRaisesRegex(ValueError, f"each of {sync.SYNC_ROUNDS} sync attempts"):
-            self.start(fake)
-        self.assertEqual(len(fake.dispatched), sync.SYNC_ROUNDS)
+        self.start(fake)
+        self.assertEqual(len(fake.dispatched), 2)
         self.assertNotIn(self.main, self.run_git("rev-list", self.ref("dev")).split())
+        self.assertEqual(fake.comments, {})
 
-    def test_red_checks_are_retried_once_and_leave_dev_alone(self):
+    def test_both_rounds_share_one_deadline(self):
+        clock = [0]
+        fake = FakeGitHub(self, ["success", "active"])
+
+        def slow():
+            if len(fake.dispatched) == 1:
+                clock[0] += sync.SYNC_DEADLINE - sync.SYNC_POLL
+                self.move_dev("late")
+
+        fake.during_run = slow
+        with (
+            patch.object(sync.time, "monotonic", lambda: clock[0]),
+            patch.object(ci, "api", fake.api), patch.object(ci, "paged", fake.paged),
+            patch.object(sync, "github", fake.dispatch),
+            patch.object(sync.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+        ):
+            sync.finish(REPO, *sync.prepare(REPO))
+        self.assertEqual(len(fake.dispatched), 2)
+        self.assertLessEqual(clock[0], sync.SYNC_DEADLINE)
+
+    def test_red_checks_fail_once_and_scheduled_starts_stay_quiet(self):
         dev = self.ref("dev")
         fake = FakeGitHub(self, ["failure"])
         with self.assertRaisesRegex(ValueError, "after two attempts"):
             self.start(fake)
+        head = fake.dispatched[0]
         self.assertEqual(len(fake.dispatched), 2)
-        self.assertEqual((self.ref("dev"), fake.statuses), (dev, {}))
-        # The next start keeps the same merge and dispatches again.
+        self.assertEqual((self.ref("dev"), fake.statuses[head][0]["context"]), (dev, sync.STOPPED))
+        for _ in range(2):
+            self.start(fake, "schedule")
+        self.assertEqual((len(fake.dispatched), fake.comments), (2, {}))
+        # A new dev tip is a new candidate.
+        self.move_dev("repair")
+        with self.assertRaisesRegex(ValueError, "after two attempts"):
+            self.start(fake, "schedule")
+        self.assertEqual(len(fake.dispatched), 4)
+        # A manual run tries the stopped merge again, twice.
+        with self.assertRaisesRegex(ValueError, "after two attempts"):
+            self.start(fake)
+        self.assertEqual(len(fake.dispatched), 6)
         fake.outcomes = ["success"]
         self.start(fake)
-        self.assertEqual(fake.dispatched, [self.ref("dev")] * 3)
+        self.assertEqual(self.ref("dev"), fake.dispatched[-1])
+
+    def test_a_manual_start_lifts_the_mark_for_the_scheduled_ones(self):
+        fake = FakeGitHub(self, ["failure", "failure", "active"])
+        with self.assertRaisesRegex(ValueError, "after two attempts"):
+            self.start(fake)
+        with patch.object(sync, "SYNC_DEADLINE", 0):
+            self.start(fake)
+        head = fake.dispatched[0]
+        with patch.object(ci, "api", fake.api):
+            fake.complete(fake.runs[-1], "success")
+        self.start(fake, "schedule")
+        self.assertEqual(self.ref("dev"), head)
+
+    def test_a_refused_dispatch_stops_the_candidate(self):
+        fake = FakeGitHub(self, ["error"])
+        with self.assertRaisesRegex(ValueError, "after two attempts"):
+            self.start(fake)
+        self.start(fake, "schedule")
+        self.assertEqual(len(fake.dispatched), 2)
 
     def test_a_second_start_resumes_an_active_run(self):
         fake = FakeGitHub(self, ["active"])
-        with patch.object(sync, "SYNC_RUN_WAIT", 0), self.assertRaisesRegex(ValueError, "overdue"):
+        with patch.object(sync, "SYNC_DEADLINE", 0):
             self.start(fake)
         head = fake.dispatched[0]
         with patch.object(ci, "api", fake.api):
             fake.complete(fake.runs[0], "success")
-        self.start(fake)
+        self.start(fake, "schedule")
         self.assertEqual((self.ref("dev"), fake.dispatched), (head, [head]))
 
     def test_a_second_start_after_green_checks_only_moves_dev(self):
@@ -216,46 +313,99 @@ class SyncTest(SyncRepository):
         self.start(fake)
         self.assertEqual((self.ref("dev"), len(fake.dispatched)), (fake.dispatched[0], 1))
 
-    def test_a_refused_push_is_an_error_that_names_the_merge(self):
-        hook = self.origin / "hooks" / "pre-receive"
-        hook.write_text('#!/bin/sh\nwhile read -r old new ref; do [ "$ref" != refs/heads/dev ] || exit 1; done\n',
-                        encoding="utf-8", newline="\n")
-        hook.chmod(0o755)
+    def test_a_refused_dev_push_fails_once(self):
+        self.reject_pushes("dev")
         dev = self.ref("dev")
+        fake = FakeGitHub(self)
         with self.assertRaisesRegex(ValueError, "refused to move dev"):
-            self.start()
-        self.assertEqual(self.ref("dev"), dev)
+            self.start(fake)
+        self.start(fake, "schedule")
+        self.assertEqual((self.ref("dev"), len(fake.dispatched)), (dev, 1))
+
+    def test_a_refused_branch_push_gets_one_comment(self):
+        self.reject_pushes(ci.SYNC_BRANCH)
+        fake = self.start()
+        self.start(fake, "schedule")
+        self.assert_one_comment(fake)
+        self.assertEqual(fake.dispatched, [])
 
     def test_a_conflict_gets_one_comment_and_no_run(self):
         dev = self.move_dev("release", "other\n")
         fake = self.start()
-        self.start(fake)
-        self.assertEqual(len(fake.comments[self.main]), 1)
-        self.assertIn(f"@{ci.OWNER}", fake.comments[self.main][0]["body"])
+        self.start(fake, "schedule")
+        self.assert_one_comment(fake)
         self.assertEqual((self.ref("dev"), fake.dispatched), (dev, []))
 
-    def test_a_foreign_sync_branch_is_not_overwritten(self):
-        self.run_git("checkout", "-q", "-b", "other", "main")
-        foreign = self.commit("work", "work", "1\n")
-        self.run_git("push", "-q", "origin", f"{foreign}:{ci.SYNC_REF}")
-        self.run_git("checkout", "-q", "main")
-        with self.assertRaisesRegex(ValueError, "Refusing to overwrite"):
-            self.start()
-        self.assertEqual(self.ref(ci.SYNC_BRANCH), foreign)
+    def test_a_branch_with_its_own_work_is_left_alone_with_one_comment(self):
+        work = self.own_work()
+        unrelated = sync.merge_commit(work, self.main)
+        for foreign in (work, unrelated):
+            with self.subTest(foreign=foreign):
+                self.put_branch(foreign)
+                fake = self.start()
+                self.start(fake, "schedule")
+                self.assert_one_comment(fake)
+                self.assertEqual((self.ref(ci.SYNC_BRANCH), fake.dispatched), (foreign, []))
 
-    def test_an_older_branch_head_that_dev_holds_is_replaced(self):
-        self.run_git("push", "-q", "origin", f"{self.ref('dev')}:{ci.SYNC_REF}")
-        self.start()
-        self.assertEqual(self.ref(ci.SYNC_BRANCH), self.ref("dev"))
+    def test_an_old_sync_pr_head_that_dev_holds_is_replaced(self):
+        # The head of the sync PR was merged into dev, then main and dev moved on.
+        old = self.made(self.main, self.main, message="Sync main into dev (#7)")
+        dev = self.ref("dev")
+        merged = self.made(dev, dev, old, message="Merge pull request #7")
+        self.run_git("push", "-q", "origin", f"{merged}:refs/heads/dev")
+        self.put_branch(old)
+        self.main = self.commit("next release", "release", "2\n")
+        self.run_git("push", "-q", "origin", "main")
+        self.move_dev("more")
+        fake = self.start()
+        self.assertEqual((self.ref("dev"), self.ref(ci.SYNC_BRANCH)), (fake.dispatched[0],) * 2)
+
+    def test_a_head_with_content_is_replaced_once_dev_holds_it(self):
+        work = self.own_work()
+        dev = self.ref("dev")
+        self.run_git("push", "-q", "origin", f"{self.made(dev, dev, work)}:refs/heads/dev")
+        self.put_branch(work)
+        self.main = self.commit("next release", "release", "2\n")
+        self.run_git("push", "-q", "origin", "main")
+        fake = self.start()
+        self.assertEqual((self.ref(ci.SYNC_BRANCH), fake.comments), (fake.dispatched[0], {}))
+
+    def test_an_old_sync_pr_head_that_only_repeats_main_is_replaced(self):
+        self.put_branch(self.made(self.main, self.main, message="Sync main into dev (#7)"))
+        fake = self.start()
+        self.assertEqual((self.ref("dev"), fake.comments), (fake.dispatched[0], {}))
+
+    def test_a_replaced_candidate_ends_quietly(self):
+        for outcome, dispatches in (("failure", 1), (None, 0)):
+            with self.subTest(outcome=outcome):
+                other = self.own_work() if outcome else self.ref(ci.SYNC_BRANCH)
+                fake = FakeGitHub(self, [outcome or "success"])
+                with (
+                    patch.object(ci, "api", fake.api), patch.object(ci, "paged", fake.paged),
+                    patch.object(sync, "github", fake.dispatch), patch.object(sync.time, "sleep"),
+                ):
+                    main, head = self.main, sync.merge_commit(self.ref("dev"), self.main)
+                    self.put_branch(head if outcome else other)
+                    fake.during_run = lambda: self.put_branch(other)
+                    sync.finish(REPO, main, head)
+                self.assertEqual((len(fake.dispatched), fake.statuses, fake.comments), (dispatches, {}, {}))
+
+    def test_finish_needs_the_merge_of_exactly_the_requested_main(self):
+        head = sync.push_sync_head(REPO, self.main)
+        newer = self.commit("newer release", "release", "2\n")
+        fake = FakeGitHub(self)
+        with patch.object(sync, "github", fake.dispatch), self.assertRaisesRegex(ValueError, "selected main"):
+            sync.finish(REPO, newer, head)
+        self.assertEqual(fake.dispatched, [])
 
     def test_only_the_generated_merge_of_main_into_dev_is_a_candidate(self):
         dev = self.ref("dev")
         head = sync.merge_commit(dev, self.main)
         self.assertEqual(sync.verify_head(head), dev)
-        tree = self.run_git("rev-parse", f"{dev}^{{tree}}")
         reversed_parents = sync.merge_commit(self.main, dev)
-        crafted = self.run_git("commit-tree", tree, "-p", dev, "-p", self.main, "-m", ci.SYNC_TITLE)
-        for sha in (dev, self.main, crafted, reversed_parents):
+        crafted = self.made(dev, dev, self.main)
+        unrelated = sync.merge_commit(self.own_work(), self.main)
+        for sha in (dev, self.main, crafted, reversed_parents, unrelated):
             with self.subTest(sha=sha), self.assertRaisesRegex(ValueError, "not the generated merge"):
                 sync.verify_head(sha)
 
@@ -280,6 +430,10 @@ class DispatchStateTest(unittest.TestCase):
             ([], [], (0, "missing")),
             ([{**run, "head_sha": "a" * 40}], [receipt], (0, "missing")),
             ([{**run, "display_title": "Release checks / PR 6 / dev"}], [receipt], (0, "missing")),
+            ([{**run, "head_branch": "other"}], [receipt], (0, "missing")),
+            ([{**run, "head_repository": {"full_name": "other/repo"}}], [receipt], (0, "missing")),
+            ([run], [{**receipt, "creator": {"login": "human"}}], (50, "missing-status")),
+            ([run], [{**receipt, "description": "other"}], (50, "missing-status")),
             ([{**run, "status": "in_progress"}], [], (50, "pending")),
             ([{**run, "conclusion": "failure"}], [receipt], (50, "failed")),
             ([run], [], (50, "missing-status")),
@@ -316,7 +470,7 @@ class DispatchStateTest(unittest.TestCase):
             patch.object(sync, "SYNC_RECEIPT_WAIT", 0),
         ):
             with self.assertRaisesRegex(ValueError, "after two attempts"):
-                sync.watch_merge(REPO, "a" * 40, self.HEAD)
+                sync.watch_merge(REPO, "a" * 40, self.HEAD, float("inf"))
         gh.assert_called_once()
 
 
@@ -477,11 +631,10 @@ class SyncWorkflowTest(unittest.TestCase):
                          "github.event_name == 'schedule' && github.ref == 'refs/heads/main'")
         self.assertEqual(jobs["recover-sync"]["needs"], "prepare-sync")
         prepare = self.prepare["jobs"]["prepare"]
-        self.assertEqual(prepare["concurrency"], {"group": "release-sync-prepare", "cancel-in-progress": False})
         self.assertEqual(prepare["steps"][0]["with"]["ref"], "refs/heads/main")
         self.assertEqual(self.steps(prepare), ['python3 scripts/ci/ci_sync.py prepare --output "$GITHUB_OUTPUT"'])
         finish = self.finish["jobs"]["finish"]
-        rights = {"actions": "write", "statuses": "read", "contents": "write"}
+        rights = {"actions": "write", "statuses": "write", "contents": "write"}
         for job in (jobs["recover-sync"], self.release["jobs"]["finish-sync"], finish):
             self.assertEqual(job["permissions"], rights)
         for job in (jobs["recover-sync"], self.release["jobs"]["finish-sync"]):
@@ -489,7 +642,10 @@ class SyncWorkflowTest(unittest.TestCase):
             self.assertEqual(set(job["with"]), {"main_sha", "head_sha"})
         # The job pushes dev, so its checkout keeps the token.
         self.assertEqual(finish["steps"][0]["with"], {"ref": "refs/heads/main", "fetch-depth": 0})
-        self.assertEqual(finish["concurrency"], {"group": "release-sync-finish", "cancel-in-progress": False})
+        # One lock for every writer of sync/main, with no waiting job dropped.
+        lock = {"group": "release-sync-branch", "cancel-in-progress": False, "queue": "max"}
+        self.assertEqual((prepare["concurrency"], finish["concurrency"]), (lock, lock))
+        self.assertLess(sync.SYNC_DEADLINE, finish["timeout-minutes"] * 60)
         self.assertEqual(self.steps(finish),
                          ['python3 scripts/ci/ci_sync.py finish --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"'])
 
