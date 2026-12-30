@@ -275,7 +275,7 @@ class AuthFrames(InboundFrames):
         kind, data, sequence = members["kind"], members["data"], members["sequence"]
         # The order over time and the challenge the requested method answers with.
         if (sequence != self.sequence + 1
-                or kind not in tables.AUTH_EVENT_KINDS.get(self.operation.method, tables.AUTH_EVENT_KINDS[None])
+                or kind not in tables.AUTH_EVENT_KINDS.get(self.operation.method, tables.AUTH_PROGRESS_KINDS)
                 or not _admitted(data, frames.AUTH_DATA[kind])):
             return None
         if kind == "browser_challenge":
