@@ -189,8 +189,7 @@ if receipt.outcome == "accepted":
   `events()`.
 - Admission waits are cancellable; close or terminal loss settles callers still waiting
   for admission.
-- With a core advertising `interactive_event_credit`, Python negotiates an event window
-  before opening the session.
+- Python negotiates an event window before opening the session.
 - Awaiting `reply()` inside iteration can then settle even when lossless events fill the
   window.
 - Receipts have their own bounded storage and are decoded continuously.
