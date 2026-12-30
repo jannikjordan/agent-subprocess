@@ -3,6 +3,7 @@
 
 use super::routes::{claims, dispatch, run_frame, scoped};
 use super::*;
+use crate::base::failure::Failure;
 use crate::run_test_hooks::BEFORE_SPAWN;
 use crate::system::process::StopReason;
 use std::path::PathBuf;
