@@ -33,7 +33,7 @@ Use the same feature and timing contract in each language SDK.
     strict release comparison still admits no feature skip of a production feature.
 - [`tests/conformance/core-features.json`](../../tests/conformance/core-features.json) lists the features each core build (`release`, `debug`) must advertise,
   and in `debug_only` the test seam features no release build lists.
-  `optional` features follow in both builds. No SDK requires them; `local_only` is needed only
+- The manifest's `optional` features follow in both builds. No SDK requires them; `local_only` is needed only
   for a client that sets a [local only](../reference/local-only.md) option.
   - Runners check the core under test against it and skip by it, never by the core's own
     `hello.features`, so a core that stops listing a shipped feature fails instead of

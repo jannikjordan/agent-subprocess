@@ -10,7 +10,9 @@ The library cannot protect itself from someone who controls what it runs. The ad
 - the environment the core starts in
 - the policy file
 
-The core does not check who owns a program. Discovery also finds programs in the person's own folder, so a person who can write there decides what runs. `local_only_status()` therefore lists program ownership as not checked. Give the application's users separate system accounts and no shell, if they must not start programs of their own.
+The core does not check who owns a program. Discovery also finds programs in the person's own folder, so a person who can write there decides what runs.
+
+`local_only_status()` therefore lists program ownership as not checked. Give the application's users separate system accounts and no shell, if they must not start programs of their own.
 
 ## Turn it on
 
@@ -28,9 +30,15 @@ The policy file and the client add up, and the stricter wins. The file holds exa
 | macOS | `/private/etc/agent-subprocess/policy.toml` |
 | Windows | None yet. `local_only=True` is refused (`local_only_refused`), `require_local_only=True` too (`local_only_required`) |
 
-The core reads the file at every start. It walks from `/` without following links, and every folder and the file must be owned by root and closed to writes of others, ACLs included. A file that is there and unreadable, damaged, owned by someone else or writable for others refuses every start with `policy_invalid`. Only a file that is verifiably missing in a root-owned folder means that there is no policy.
+The core reads the file at every start. It walks from `/` without following links. Every folder and the file must be owned by root and closed to writes of others, ACLs included.
 
-`await client.local_only_status()` reads the current state: whether the mode is on, whether the policy or the client turned it on, and one row per function, closed by a switch, closed because no call starts it, or not checked. With the mode off it claims nothing as closed. A switch is checked at every run, before the prompt.
+They must also be on a local filesystem the library trusts: ext4, btrfs, xfs or tmpfs on Linux, APFS or HFS on macOS. An overlay is accepted too. Another filesystem refuses every start, with or without a file.
+
+A file that is there and unreadable, damaged, linked twice, not a plain file, owned by someone else or writable for others refuses every start with `policy_invalid`. Only a file that is verifiably missing in a root-owned folder means that there is no policy.
+
+`await client.local_only_status()` reads the current state: whether the mode is on and whether the policy or the client turned it on.
+
+It has one row per function: closed by a switch, closed because no call starts it, or not checked. With the mode off it claims nothing as closed. A switch is checked at every run, before the prompt.
 
 ## What the mode offers
 
@@ -46,7 +54,9 @@ The core reads the file at every start. It walks from `/` without following link
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
-A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` gives the same first reason. A stored answer, such as a listed `ProviderInfo`, is a snapshot: the start decides again. A listing reports installing as refused with the reason `local_only` and checks no prerequisite.
+A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` gives the same first reason.
+
+A stored answer, such as a listed `ProviderInfo`, is a snapshot: the start decides again. A listing reports installing as refused with the reason `local_only` and checks no prerequisite.
 
 Only personal Claude plans run in the mode. Organization settings can override the library's switches and run a hook while the CLI starts, so Team and Enterprise accounts are refused.
 
