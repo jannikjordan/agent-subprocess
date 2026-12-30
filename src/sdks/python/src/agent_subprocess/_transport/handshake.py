@@ -12,7 +12,7 @@ from .._codec.results import Hello
 from .._install import InstallOperation
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
-from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
+from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, INPUT_MESSAGES
 from .._trust import TrustOperation
 from .decision import decide
 
@@ -131,7 +131,7 @@ class Handshake:
             window = {"frames": EVENT_WINDOW_FRAMES, "bytes": EVENT_WINDOW_BYTES}
             self._request.data[-2:] = b',"event_window":' + json.dumps(window, separators=(",", ":")).encode() + b'}\n'
             if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:
-                self.session_failed(WireError("invalid_request", "The run request is too large."))
+                self.session_failed(WireError("invalid_request", INPUT_MESSAGES["request_too_large"].format(request="run")))
                 return
         if isinstance(self._operation, SessionOperation):
             if self._stdin_closed():
@@ -140,7 +140,7 @@ class Handshake:
             assert isinstance(self._request, bytes)
             selected = self._request[:-2] + b',"agent_approvals":true,"provider_turns":true,"context_events":true}\n'
             if len(selected) > MAX_OUTBOUND_FRAME_BYTES:
-                self.session_failed(WireError("invalid_request", "The session request is too large."))
+                self.session_failed(WireError("invalid_request", INPUT_MESSAGES["request_too_large"].format(request="session")))
                 return
             self._request = selected
             self._opening_hello = hello
@@ -155,7 +155,7 @@ class Handshake:
         assert isinstance(self._request, RequestFrame)
         extension = "".join(f',"{name}":true' for name in names).encode() + b"}\n"
         if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-            self._frame_error(WireError("invalid_request", f"The {request} request is too large."))
+            self._frame_error(WireError("invalid_request", INPUT_MESSAGES["request_too_large"].format(request=request)))
             return False
         self._request.data[-2:] = extension
         return True

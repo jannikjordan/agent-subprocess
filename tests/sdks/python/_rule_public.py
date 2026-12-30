@@ -10,7 +10,7 @@ _IDENTIFIERS = ("run_id", "auth_id", "operation_id", "session_ref", "preview_tok
 
 
 # Public fields added after the recording. While one is None it is no answer.
-_LATER = ("execution", "sub_agents")
+_LATER = ("execution", "sub_agents", "sign_in_ends_at", "account_email")
 
 
 def reduce(recorder, found):

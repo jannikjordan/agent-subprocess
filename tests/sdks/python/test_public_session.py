@@ -971,14 +971,18 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_a_stall_bound_timer_that_runs_early_is_armed_again(self):
         waiting = self.stalling_reader()
         loop = asyncio.get_running_loop()
-        call_at, ran_early = loop.call_at, []
+        call_at, woke_early = loop.call_at, []
 
         def early(when, callback, *args, **kwargs):
-            """Run the reader's wake-up before its time, as a coarse clock does."""
-            if getattr(callback, "__func__", None) is not _flow.SessionFlow.flow_changed:
+            """Run the reader's first wake-up at once, long before its time."""
+            if woke_early or getattr(callback, "__func__", None) is not _flow.SessionFlow.flow_changed:
                 return call_at(when, callback, *args, **kwargs)
-            ran_early.append(when)
-            handle = call_at(when - 0.05, callback, *args, **kwargs)
+
+            def wake():
+                woke_early.append(loop.time() < when)
+                callback(*args)
+
+            handle = call_at(loop.time(), wake, **kwargs)
             return SimpleNamespace(when=lambda: when, cancel=handle.cancel)
 
         with patch.object(loop, "call_at", early):
@@ -987,7 +991,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 await waiting.wait()
                 self.assertTrue(await wait_for_path(self.case / "saw-eof", _BUDGET / 3))
                 events = await self.events(session)
-        self.assertTrue(ran_early)
+        self.assertEqual(woke_early, [True])  # it did run before the deadline
         self.assertEqual(events[-1].result.error.code, "consumer_stalled")
 
     async def test_terminal_policy_approval_backlog_preserves_lossless_output(self):

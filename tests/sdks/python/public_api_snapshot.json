@@ -210,7 +210,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(auth_id: str, provider: Literal['codex', 'claude'], action: Literal['status', 'sign_in', 'sign_out'], outcome: Literal['succeeded', 'failed', 'cancelled', 'timed_out'], status: Literal['signed_out', 'signed_in_eligible', 'signed_in_ineligible', 'unknown'], plan: str | None = None, error: agent_subprocess.RunError | None = None, cancellation: Literal['accepted', 'missing_attempt', 'missing_acknowledgment'] | None = None) -> None",
+        "signature": "(auth_id: str, provider: Literal['codex', 'claude'], action: Literal['status', 'sign_in', 'sign_out'], outcome: Literal['succeeded', 'failed', 'cancelled', 'timed_out'], status: Literal['signed_out', 'signed_in_eligible', 'signed_in_ineligible', 'unknown'], plan: str | None = None, error: agent_subprocess.RunError | None = None, cancellation: Literal['accepted', 'missing_attempt', 'missing_acknowledgment'] | None = None, sign_in_ends_at: datetime.datetime | None = None, account_email: str | None = None) -> None",
         "fields": [
           {
             "name": "auth_id",
@@ -267,6 +267,20 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "sign_in_ends_at",
+            "type": "datetime.datetime | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "account_email",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -822,8 +836,8 @@
       "methods": {
         "auth_status": {
           "kind": "coroutine",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 15) -> agent_subprocess.AuthResult",
-          "doc": "Read account and subscription eligibility without refreshing credentials."
+          "signature": "(self, provider: Literal['codex', 'claude'], *, include_identity: bool = False, deadline_seconds: float = 15) -> agent_subprocess.AuthResult",
+          "doc": "Read account and subscription eligibility without refreshing credentials.\n\n`include_identity=True` also asks for `account_email` of a verified plan account.\nThe address is personal data: it is in no `repr`, but your code must keep it safe."
         },
         "check_cli_update": {
           "kind": "coroutine",

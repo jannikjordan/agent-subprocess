@@ -8,14 +8,14 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ._protocol_tables import MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_COUNT
+from ._protocol_tables import INPUT_MESSAGES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_COUNT
 
 
 def _copy(data: object) -> bytes:
     try:
         with memoryview(data) as view:
             if not 0 < view.nbytes <= MAX_IMAGE_BYTES:
-                raise ValueError("An image must contain between 1 byte and 1 MiB.")
+                raise ValueError(INPUT_MESSAGES["image_bytes"])
             return data if type(data) is bytes else view.tobytes()
     except TypeError:
         raise ValueError("An image must be a bytes-like object.") from None
@@ -78,7 +78,7 @@ def _read_linux(parts: tuple[str, ...]) -> bytes:
             parent = handle
 
         if not 0 < current.st_size <= MAX_IMAGE_BYTES:
-            raise ValueError("An image must contain between 1 byte and 1 MiB.")
+            raise ValueError(INPUT_MESSAGES["image_bytes"])
         proc_root = pin("/proc")
         if _filesystem(proc_root) != 0x9FA0 or os.readlink("self", dir_fd=proc_root) != str(os.getpid()):
             raise ValueError("Safe image path opens are unavailable. Use ImageInput.from_bytes.")
@@ -157,16 +157,16 @@ def snapshot_images(images) -> tuple[ImageInput, ...]:
     encoded = 0
     try:
         if hasattr(images, "__len__") and len(images) > MAX_IMAGE_COUNT:
-            raise ValueError("Attach at most four images.")
+            raise ValueError(INPUT_MESSAGES["image_count"])
         for index, image in enumerate(images):
             if index >= MAX_IMAGE_COUNT:
-                raise ValueError("Attach at most four images.")
+                raise ValueError(INPUT_MESSAGES["image_count"])
             data = image.data if type(image) is ImageInput else None
             if type(data) is not bytes or not 0 < len(data) <= MAX_IMAGE_BYTES:
-                raise ValueError("Images must be bounded ImageInput objects.")
+                raise ValueError(INPUT_MESSAGES["image_object"])
             encoded += 4 * ((len(data) + 2) // 3)
             if encoded > MAX_IMAGE_BASE64_BYTES:
-                raise ValueError("The encoded images exceed the 1.5 MiB limit.")
+                raise ValueError(INPUT_MESSAGES["image_total"])
             result.append(ImageInput(data))
     except (TypeError, OverflowError):
         raise ValueError("Supply a sequence of ImageInput objects.") from None

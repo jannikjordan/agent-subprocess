@@ -164,6 +164,21 @@ pub(super) async fn claude_account_with(
     bound_store: Option<&crate::system::claims::Store>,
     cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
+    claude_status(argv, cwd, stop, deadline, bound_store, cleanup)
+        .await
+        .map(|(account, _)| account)
+}
+
+/// The verified account with the status it was read from. The members stay
+/// inside the core: only `SignInDetails` takes values out of them.
+pub(crate) async fn claude_status(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    bound_store: Option<&crate::system::claims::Store>,
+    cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
+) -> Result<(ClaudeAccount, Map<String, Value>)> {
     let usage_guard = cleanup.is_some();
     // The record handler and the cleanup observer run in sequence, but both
     // need access to the reply before the probe releases process ownership.
@@ -217,7 +232,7 @@ pub(super) async fn claude_account_with(
     let data = if usage_guard {
         let (data, account) = decode_guarded_claude_status(&status, exit_code)?;
         if !matches!(account, ClaudeAccount::Eligible(_)) {
-            return Ok(account);
+            return Ok((account, data));
         }
         data
     } else {
@@ -244,7 +259,8 @@ pub(super) async fn claude_account_with(
         )
         .await??;
     }
-    decode_claude_account(&data, exit_code, bound_store.is_some()).map_err(Into::into)
+    let account = decode_claude_account(&data, exit_code, bound_store.is_some())?;
+    Ok((account, data))
 }
 
 fn decode_guarded_claude_status(

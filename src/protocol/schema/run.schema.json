@@ -28,6 +28,7 @@
     "guard_remedy": "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent.",
     "tags": "Run tags must be a mapping of up to 16 UTF-8 string pairs within the size limits.",
     "image_prompt": "Supply nonempty UTF-8 prompt text within 1 MiB.",
+    "prompt_size": "The prompt exceeds the 1 MiB limit.",
     "app_tools_outside": "App tools settings require permissions=\"app_tools\".",
     "system_prompt_outside": "system_prompt requires permissions=\"app_tools\".",
     "app_tools_provider": "The app_tools permission profile is available only with Claude.",

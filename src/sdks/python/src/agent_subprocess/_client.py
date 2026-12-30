@@ -84,7 +84,7 @@ class Session:
             try:
                 prompt = Prompt(prompt.content, images=prompt.images)
             except (TypeError, ValueError, AttributeError):
-                raise RunSettingError("invalid_request", "The prompt or image attachments are invalid.") from None
+                raise RunSettingError("invalid_request", _protocol_tables.INPUT_MESSAGES["prompt_rejected"]) from None
             request = replace(request, prompt=prompt)
         try:
             self._tags, tags_fit = _snapshot_tags(request.tags), True
@@ -329,7 +329,7 @@ class Client:
 
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
         self._executables = {}
-        refusal = "Use a trusted codex or claude command with an absolute executable path."
+        refusal = _protocol_tables.INPUT_MESSAGES["executables"]
         try:
             overrides = [(provider, executable) for provider, executable in (executables or {}).items()]
         except Exception:  # the caller's object; its own text stays out
@@ -354,7 +354,7 @@ class Client:
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
         if operation is not None and operation not in tuple(_protocol_tables.INVENTORY_OPERATIONS):
-            raise ValueError("operation must be run, interactive or auth.")
+            raise ValueError(_protocol_tables.INPUT_MESSAGES["inventory_operation"])
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
         try:
@@ -376,14 +376,16 @@ class Client:
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
 
-    def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float) -> AuthSession:
+    def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float,
+              include_identity: bool = False) -> AuthSession:
         if not isinstance(provider, str) or provider not in _protocol_tables.PROVIDERS:
-            raise ValueError("provider must be codex or claude.")
+            raise ValueError(_protocol_tables.INPUT_MESSAGES["auth_provider"])
         try:
             _deadline(seconds)
         except WireError as error:
             raise ValueError(error.message) from None
-        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider))
+        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider),
+                           include_identity)
 
     @asynccontextmanager
     async def start_sign_in(
@@ -395,23 +397,32 @@ class Client:
         (device code authorization). The library cannot enable it.
         """
         if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
-            raise ValueError("method must be browser, code, device, gui or terminal.")
+            raise ValueError(_protocol_tables.INPUT_MESSAGES["auth_method"])
         session = self._auth(provider, "sign_in", method, deadline_seconds)
         try:
             yield session
         finally:
             await session.cancel()
 
-    async def _auth_once(self, provider: Provider, action: AuthAction, seconds: float) -> AuthResult:
-        session = self._auth(provider, action, None, seconds)
+    async def _auth_once(self, provider: Provider, action: AuthAction, seconds: float,
+                         include_identity: bool = False) -> AuthResult:
+        session = self._auth(provider, action, None, seconds, include_identity)
         try:
             return await session.wait()
         finally:
             await session.cancel()
 
-    async def auth_status(self, provider: Provider, *, deadline_seconds: float = 15) -> AuthResult:
-        """Read account and subscription eligibility without refreshing credentials."""
-        return await self._auth_once(provider, "status", deadline_seconds)
+    async def auth_status(
+        self, provider: Provider, *, include_identity: bool = False, deadline_seconds: float = 15,
+    ) -> AuthResult:
+        """Read account and subscription eligibility without refreshing credentials.
+
+        `include_identity=True` also asks for `account_email` of a verified plan account.
+        The address is personal data: it is in no `repr`, but your code must keep it safe.
+        """
+        if not isinstance(include_identity, bool):
+            raise TypeError(_protocol_tables.INPUT_MESSAGES["include_identity"])
+        return await self._auth_once(provider, "status", deadline_seconds, include_identity)
 
     async def sign_out(self, provider: Provider, *, deadline_seconds: float = 30) -> AuthResult:
         """Sign out through the installed CLI and verify the resulting snapshot."""
