@@ -36,6 +36,7 @@ from ._session_api import (
     AssistantSession, _ReceiptDispatcher, offer_session_event, refuse_manual_reply, reply_members,
 )
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
+from ._codec.providers import model_request
 from ._codec.session import encode_command, offered_decision
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
@@ -385,9 +386,7 @@ class Client:
             raise ValueError(error.message) from None
         if type(include_models) is not bool:
             raise ValueError("include_models must be a boolean.")
-        include_models = include_models and operation in (None, "run")
-        if include_models:
-            operation = "run"
+        operation, include_models = model_request(operation, include_models)
         operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation, include_models)
         transport = CoreTransport(self._core, operation, lambda frame: None)
         try:
