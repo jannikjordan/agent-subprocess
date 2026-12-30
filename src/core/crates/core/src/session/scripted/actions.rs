@@ -9,8 +9,8 @@ enum Step {
     Exit,
 }
 
-/// The session the script acts on.
-struct Seam<'s> {
+/// The turn an action belongs to and the session ends it acts on.
+struct ActionContext<'s> {
     turn: u64,
     events: &'s ProviderEvents,
     controls: &'s mut mpsc::Receiver<Control>,
@@ -27,7 +27,7 @@ impl Script {
         controls: &mut mpsc::Receiver<Control>,
         observed: &mut watch::Receiver<Observations>,
     ) -> Result<bool> {
-        let mut seam = Seam {
+        let mut context = ActionContext {
             turn,
             events,
             controls,
@@ -65,13 +65,13 @@ impl Script {
                     Step::Publish(ProviderEvent::Withdraw(key))
                 }
                 "await_reply" | "dispatch_approval" | "confirm_close" | "await_close"
-                | "await_close_request" => self.answer_action(kind, data, &mut seam).await?,
+                | "await_close_request" => self.answer_action(kind, data, &mut context).await?,
                 "await_interrupt" | "await_interrupt_request" => {
-                    self.interrupt_action(kind, &mut seam).await?
+                    self.interrupt_action(kind, &mut context).await?
                 }
                 "updates" | "snapshots" => publish_repeated(kind, data, turn, events).await?,
                 "exit" => Step::Exit,
-                _ => self.pace_action(kind, data, &mut seam).await?,
+                _ => self.pace_action(kind, data, &mut context).await?,
             };
             match step {
                 Step::Publish(event) => publish(events, event).await?,
@@ -137,26 +137,26 @@ impl Script {
     }
 
     /// Take the replies and the close the driver sends.
-    async fn answer_action(&mut self, kind: &str, data: &Value, seam: &mut Seam<'_>) -> Result<Step> {
+    async fn answer_action(&mut self, kind: &str, data: &Value, context: &mut ActionContext<'_>) -> Result<Step> {
         match kind {
             "await_reply" => {
                 let name = data.as_str().ok_or_else(bad_script)?;
-                while seam.events.live_request(name).is_some() {
-                    self.dispatch_next_approval(seam.events, seam.controls).await?;
+                while context.events.live_request(name).is_some() {
+                    self.dispatch_next_approval(context.events, context.controls).await?;
                 }
             }
             "dispatch_approval" => {
-                self.dispatch_next_approval(seam.events, seam.controls).await?;
+                self.dispatch_next_approval(context.events, context.controls).await?;
             }
             "confirm_close" => {
-                self.complete_input_close(seam.events, seam.controls).await?;
+                self.complete_input_close(context.events, context.controls).await?;
             }
             "await_close" | "await_close_request" => {
-                if !matches!(seam.controls.recv().await, Some(Control::Close)) {
+                if !matches!(context.controls.recv().await, Some(Control::Close)) {
                     return Err(bad_script());
                 }
                 if kind == "await_close" {
-                    self.complete_input_close(seam.events, seam.controls).await?;
+                    self.complete_input_close(context.events, context.controls).await?;
                 }
             }
             _ => unreachable!("only answer actions come here"),
@@ -165,18 +165,18 @@ impl Script {
     }
 
     /// Wait for the interrupt of the turn, answering what comes before it.
-    async fn interrupt_action(&mut self, kind: &str, seam: &mut Seam<'_>) -> Result<Step> {
+    async fn interrupt_action(&mut self, kind: &str, context: &mut ActionContext<'_>) -> Result<Step> {
         if self.stop_reading {
             return std::future::pending().await;
         }
         loop {
-            match seam.controls.recv().await {
+            match context.controls.recv().await {
                 Some(Control::Approval(dispatch)) => {
-                    seam.events
+                    context.events
                         .dispatch(dispatch, |reply| self.record_reply(reply))
                         .await?
                 }
-                Some(Control::Interrupt(id)) if id == seam.turn => break,
+                Some(Control::Interrupt(id)) if id == context.turn => break,
                 _ => return Err(bad_script()),
             }
         }
@@ -185,25 +185,25 @@ impl Script {
         Ok(if kind == "await_interrupt_request" {
             Step::Done
         } else {
-            Step::Publish(ProviderEvent::Interrupted(seam.turn))
+            Step::Publish(ProviderEvent::Interrupted(context.turn))
         })
     }
 
     /// Hold the script until the core, a file or the clock lets it go on, or
     /// change how it reads.
-    async fn pace_action(&mut self, kind: &str, data: &Value, seam: &mut Seam<'_>) -> Result<Step> {
+    async fn pace_action(&mut self, kind: &str, data: &Value, context: &mut ActionContext<'_>) -> Result<Step> {
         match kind {
             "stop_reading" => self.stop_reading = true,
-            "close_control" => seam.controls.close(),
+            "close_control" => context.controls.close(),
             "await_core" => {
-                let turn = seam.turn;
-                seam.observed
+                let turn = context.turn;
+                context.observed
                     .wait_for(|state| state.observed(data, turn))
                     .await
                     .map_err(|_| bad_script())?;
             }
             "assert_core_pending" => {
-                if seam.observed.borrow().observed(data, seam.turn) {
+                if context.observed.borrow().observed(data, context.turn) {
                     return Err(bad_script());
                 }
             }
