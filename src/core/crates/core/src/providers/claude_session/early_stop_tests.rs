@@ -352,10 +352,20 @@ async fn a_held_result_of_the_turn_ends_the_repeats() {
     connection.interrupt(1).await.unwrap();
     connection.receive(configured_init(), false).await.unwrap();
     assert!(connection.verification.is_some());
-    connection.receive(aborted(), false).await.unwrap();
-    assert_eq!(connection.deferred.len(), 1);
+    // A sub-agent's result is held too, but its admission drops it later.
+    for mark in ["agent_id", "parent_tool_use_id"] {
+        let mut child = aborted();
+        child[mark] = json!("agent");
+        connection.receive(child, false).await.unwrap();
+    }
     connection.receive(configured_init(), false).await.unwrap();
-    assert_eq!(written(connection, peer).await, ["interrupt-1", "interrupt-1-again-1"]);
+    connection.receive(aborted(), false).await.unwrap();
+    assert_eq!(connection.deferred.len(), 3);
+    connection.receive(configured_init(), false).await.unwrap();
+    assert_eq!(
+        written(connection, peer).await,
+        ["interrupt-1", "interrupt-1-again-1", "interrupt-1-again-2"],
+    );
 }
 
 #[tokio::test]

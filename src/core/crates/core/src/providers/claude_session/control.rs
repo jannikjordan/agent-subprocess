@@ -1,5 +1,6 @@
 //! Failure and interrupt: nothing is granted after either.
 
+use super::checked::{Checked, Kind};
 use super::*;
 
 impl Turn {
@@ -101,8 +102,13 @@ impl<'a> Connection<'a> {
     pub(super) fn repeat_lost_interrupt(&mut self) -> Result<()> {
         // The turn may have had its result already: of a turn given up as
         // unassigned, or one that waits for the verification.
+        // A held one counts only if its admission will let it end the turn.
         let held = |frame: &Value| {
-            frame["type"] == "result" && frame["isReplay"] != true && self.settles_turn(frame)
+            let native = self.native_id.as_deref();
+            frame["type"] == "result"
+                && self.settles_turn(frame)
+                && Checked::of(frame.clone(), native, &self.result_ids, self.app.is_some())
+                    .is_some_and(|result| result.kind() == Kind::Result)
         };
         if self.turns.failing.as_ref().is_some_and(|failing| failing.ended)
             || self.deferred.iter().any(held)
