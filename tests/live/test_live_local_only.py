@@ -41,6 +41,16 @@ CLAUDE = os.environ.get("AGENT_SUBPROCESS_LIVE_LOCAL_ONLY")
 ACCOUNT = os.environ.get("CLAUDE_CONFIG_DIR")
 ROOT_ROWS = os.environ.get("AGENT_SUBPROCESS_LIVE_LOCAL_ONLY_ROOT") == "1"
 CODE = "local_only_refused"
+# The core offers `workspace_read` for Claude on macOS only.
+READS = "workspace_read" if sys.platform == "darwin" else "prompt_only"
+# What each refusal of row 6 names, so that no other rule stands in for it.
+REASONS = {
+    "chat": "it loads the user's setup", "codex_chat": "it loads the user's setup",
+    "user_cli": "configured runs load", "images": "image input", "codex_run": "Codex is not qualified",
+    "extra_arguments_run": "extra arguments", "extra_arguments_status": "extra arguments",
+    "install": "installs the programs", "update": "updates the programs", "check_update": "updates the programs",
+    "trust": "does not change the CLI setup",
+}
 POLICY = Path("/private/etc" if sys.platform == "darwin" else "/etc", "agent-subprocess", "policy.toml")
 MANAGED = Path("/etc/claude-code")
 OK = "Reply with the single word OK."
@@ -183,13 +193,12 @@ class LiveRows(AppToolsFixture):
         self.assertIsNone(entry.error and entry.error.code)
         return entry
 
-    async def chat_code(self, client, request):
+    async def chat_error(self, client, request):
         async with asyncio.timeout(60):
             session = await client.open_session(request)
             async with session:
                 events = [event async for event in session.events()]
-        result = events[-1].result
-        return result.error and result.error.code
+        return events[-1].result.error
 
 
 @unittest.skipUnless(POSIX and CLAUDE and ACCOUNT, "requires a signed-in Claude, an account folder and a build")
@@ -204,7 +213,7 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         with self.row("1,3,8,9-normal mode by option") as facts:
             status = await client.local_only_status()
             self.assertEqual((status.on, status.source), (True, "client"))
-            facts["account"] = await self.account_answers(client)
+            facts["account"], facts["reads"] = await self.account_answers(client), READS
             self.log.unlink()
             kept = entries()
             first = await self.answer(client, self.request(CODEWORDS, session="persistent"))
@@ -212,7 +221,7 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(facts["entries_written"], 1)
             resumed = await self.answer(client, self.request(OK, session="persistent",
                                                              resume_session_id=first.native_session_id))
-            read = await self.answer(client, self.request(REACH_OUT, permissions="workspace_read"))
+            read = await self.answer(client, self.request(REACH_OUT, permissions=READS))
             tools = await self.answer(client, self.app_request(CALL_BOTH))
             self.assertEqual(sorted(self.app_calls()), ["lookup", "ping"])
             facts["codeword_absent"] = not any(
@@ -239,6 +248,7 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
             facts["entries_removed"], starts = kept - entries(), self.starts()
             refused = await local.run(resume)
             facts["code"], facts["starts_of_the_refused_resume"] = refused.error.code, self.starts() - starts
+            self.assertIn("did not start it", refused.error.message)
             self.assertEqual((facts["entries_removed"], facts["code"], facts["starts_of_the_refused_resume"]),
                              (1, CODE, 0))
 
@@ -262,11 +272,13 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
                 run = await client.run(self.request(OK))
                 app = await client.run(self.app_request(OK))
                 facts["status"], facts["run"] = status.status, [run.error.code, app.error.code]
+                facts["run_refused_for_the_account"] = ["subscription" in result.error.message for result in (run, app)]
                 facts["markers"] = sorted(path.name for path in markers.iterdir())
                 facts["recorded"] = fixture.recorded(self.log)
                 self.assertEqual((status.status, run.status, app.status, facts["markers"]),
                                  ("signed_out", "failed", "failed", []))
                 self.assertEqual(facts["recorded"]["prompts"], 0)
+                self.assertEqual(facts["run_refused_for_the_account"], [True, True], "refused by another rule")
 
     async def test_organization_cache(self):
         """Row 4: a made-up cache with a hook refuses before any Claude start."""
@@ -294,35 +306,39 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         extra = self.client((fixture.PYTHON, self.recorder), local_only=True)
         image = ImageInput.from_bytes(image_fixture.png(image_fixture.squares("1"), 64, 64))
         with self.row("6 refused routes") as facts:
-            codes = {
-                "chat": await self.chat_code(client, SessionRequest("claude", self.cwd, workspace_trusted=True)),
-                "codex_chat": await self.chat_code(both, SessionRequest("codex", self.cwd, workspace_trusted=True)),
-                "user_cli": await self.run_code(client, self.request(
+            errors = {
+                "chat": await self.chat_error(client, SessionRequest("claude", self.cwd, workspace_trusted=True)),
+                "codex_chat": await self.chat_error(both, SessionRequest("codex", self.cwd, workspace_trusted=True)),
+                "user_cli": await self.run_error(client, self.request(
                     OK, permissions="user_cli", workspace_trusted=True)),
-                "images": await self.run_code(client, RunRequest(
+                "images": await self.run_error(client, RunRequest(
                     "claude", self.cwd, Prompt.text(OK, images=(image,)), model="haiku")),
-                "codex_run": await self.run_code(both, RunRequest("codex", self.cwd, Prompt.text(OK))),
-                "extra_arguments_run": await self.run_code(extra, self.request(OK)),
-                "extra_arguments_status": (await extra.auth_status("claude")).error.code,
+                "codex_run": await self.run_error(both, RunRequest("codex", self.cwd, Prompt.text(OK))),
+                "extra_arguments_run": await self.run_error(extra, self.request(OK)),
+                "extra_arguments_status": (await extra.auth_status("claude")).error,
             }
             for provider in ("claude", "codex"):
-                codes[f"install_{provider}"] = (await both.install_cli(provider)).error.code
-                codes[f"update_{provider}"] = (await both.update_cli(provider)).error.code
-                codes[f"check_update_{provider}"] = (await both.check_cli_update(provider)).error.code
-                codes[f"trust_{provider}"] = await self.trust_code(both, provider)
-            facts["codes"], facts["starts"] = codes, self.starts()
-            self.assertEqual((set(codes.values()), facts["starts"]), ({CODE}, 0))
+                errors[f"install_{provider}"] = (await both.install_cli(provider)).error
+                errors[f"update_{provider}"] = (await both.update_cli(provider)).error
+                errors[f"check_update_{provider}"] = (await both.check_cli_update(provider)).error
+                errors[f"trust_{provider}"] = await self.trust_error(both, provider)
+            facts["codes"] = {name: error.code for name, error in errors.items()}
+            facts["other_reason"] = sorted(
+                name for name, error in errors.items()
+                if REASONS[name.removesuffix("_claude").removesuffix("_codex") if name not in REASONS else name]
+                not in error.message)
+            facts["starts"] = self.starts()
+            self.assertEqual((set(facts["codes"].values()), facts["other_reason"], facts["starts"]), ({CODE}, [], 0))
             self.assert_only_core_ran()
 
-    async def run_code(self, client, request):
-        result = await client.run(request)
-        return result.error and result.error.code
+    async def run_error(self, client, request):
+        return (await client.run(request)).error
 
-    async def trust_code(self, client, provider):
+    async def trust_error(self, client, provider):
         try:
             await client.inspect_workspace_trust(provider, self.cwd, maintenance_window=True)
         except WorkspaceTrustError as error:
-            return error.result.code
+            return error.result
         return None
 
     async def test_mode_off_then_resume_refused(self):
@@ -332,11 +348,11 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         with self.row("10 mode off") as facts:
             status = await client.local_only_status()
             self.assertEqual((status.on, status.source), (False, None))
-            facts["account"] = await self.account_answers(client)
+            facts["account"], facts["reads"] = await self.account_answers(client), READS
             first = await self.answer(client, self.request(OK, session="persistent"))
             await self.answer(client, self.request(OK, session="persistent",
                                                    resume_session_id=first.native_session_id))
-            await self.answer(client, self.request(OK, permissions="workspace_read"))
+            await self.answer(client, self.request(OK, permissions=READS))
             await self.answer(client, self.app_request(CALL_BOTH))
             facts["recorded"], facts["entries_written"] = fixture.recorded(self.log), entries() - kept
             self.assertEqual((facts["entries_written"], facts["recorded"]["prompts"]), (0, 4))
@@ -344,12 +360,14 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         foreign = {"without_the_mode": first.native_session_id, "from_the_cli": self.cli_chat()}
         local = self.client(local_only=True)
         with self.row("7 resume of a foreign chat") as facts:
-            facts["codes"] = {}
+            facts["codes"], facts["for_the_missing_entry"] = {}, {}
             for origin, chat in foreign.items():
-                result = await local.run(self.request(OK, session="persistent", resume_session_id=chat))
-                facts["codes"][origin] = result.error and result.error.code
+                error = await self.run_error(local, self.request(OK, session="persistent", resume_session_id=chat))
+                facts["codes"][origin] = error and error.code
+                facts["for_the_missing_entry"][origin] = bool(error) and "did not start it" in error.message
             facts["starts"], facts["entries_written"] = self.starts(), entries() - kept
             self.assertEqual((set(facts["codes"].values()), facts["starts"], facts["entries_written"]), ({CODE}, 0, 0))
+            self.assertEqual(set(facts["for_the_missing_entry"].values()), {True}, "refused by another rule")
             self.assert_only_core_ran()
 
     def cli_chat(self):
@@ -459,7 +477,7 @@ class LocalOnlyRootQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         with fixture.root_files({POLICY: "local_only = true\n"}), self.row("2 with the file") as facts:
             status = await plain.local_only_status()
             facts["source"] = status.source
-            facts["chat"] = await self.chat_code(plain, SessionRequest("claude", self.cwd, workspace_trusted=True))
+            facts["chat"] = (await self.chat_error(plain, SessionRequest("claude", self.cwd, workspace_trusted=True))).code
             self.assertEqual((status.on, status.source, facts["chat"], self.starts()), (True, "policy", CODE, 0))
             facts["required"] = (await required.auth_status("claude")).status
             self.log.unlink()
