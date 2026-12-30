@@ -135,8 +135,9 @@ async fn a_folder_that_could_open_something_starts_no_sign_out() {
 #[tokio::test]
 async fn output_left_open_after_the_exit_ends_the_run() {
     let (fake, request) = proven("max", |script| {
-        let steps = json!([{"setsid":true}, {"sleep_ms":4000}]);
+        let steps = json!([{"setsid":true}, {"touch":"left"}, {"sleep_ms":4000}]);
         script.push(json!({"spawn":{"steps":steps}}));
+        script.push(json!({"wait_for_file":"left", "timeout_ms":3000}));
     });
     let result = drive_local(&fake, request).await;
     assert_eq!(result["status"], "failed", "{result}");
