@@ -254,8 +254,8 @@ async fn lose_a_server(interactive: bool, finished: bool, server: &str) {
     session::assert_named_servers_gone(&fake);
 }
 
-/// Only the answer to the newest stop settles. A replaced or replayed one must
-/// not consume the status request that is out; a stop never written still fails.
+/// Only the answer to the newest stop settles. A replaced, repeated or replayed
+/// one must not consume the status request that is out; one never written fails.
 #[tokio::test(start_paused = true)]
 async fn only_the_stop_in_force_settles_and_no_other_reaches_the_inventory() {
     let answer = |id: &str, replayed: bool| {
@@ -269,7 +269,9 @@ async fn only_the_stop_in_force_settles_and_no_other_reaches_the_inventory() {
         assert!(matches!(rig.receive(&stale).unwrap(), Step::Settled));
     }
     assert!(matches!(rig.receive(&answer("interrupt-1-again-1", false)).unwrap(), Step::Record));
-    assert!(matches!(rig.receive(&answer("interrupt-1", false)).unwrap(), Step::Settled));
+    for repeated in ["interrupt-1-again-1", "interrupt-1"] {
+        assert!(matches!(rig.receive(&answer(repeated, false)).unwrap(), Step::Settled));
+    }
     assert!(matches!(rig.reply(servers()).unwrap(), Step::Settled));
     assert!(rig.receive(&answer("interrupt-9", false)).is_err());
 }

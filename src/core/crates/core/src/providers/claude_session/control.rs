@@ -76,6 +76,7 @@ impl<'a> Connection<'a> {
             if turn.interrupt.is_some() {
                 return Ok(());
             }
+            self.turns.stopped_waiting = self.turns.init_by.is_some();
             // The interrupt covers the sub-agents too.
             let withdrawn = self.write_stop(&format!("interrupt-{id}"))?;
             let awaited = self
@@ -98,8 +99,14 @@ impl<'a> Connection<'a> {
     /// the turn it is meant for, and nothing tells whose an `init` is. So every
     /// one that arrives while the stopped turn is open gets a further stop.
     pub(super) fn repeat_lost_interrupt(&mut self) -> Result<()> {
-        // A turn given up as unassigned may have had its result already.
-        if self.turns.failing.as_ref().is_some_and(|failing| failing.ended) {
+        // The turn may have had its result already: of a turn given up as
+        // unassigned, or one that waits for the verification.
+        let held = |frame: &Value| {
+            frame["type"] == "result" && frame["isReplay"] != true && self.settles_turn(frame)
+        };
+        if self.turns.failing.as_ref().is_some_and(|failing| failing.ended)
+            || self.deferred.iter().any(held)
+        {
             return Ok(());
         }
         let Some((id, sent)) = self.open_turn().and_then(|turn| {

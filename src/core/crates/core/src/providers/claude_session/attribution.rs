@@ -73,6 +73,8 @@ pub(super) struct Attribution {
     pub(super) bound: Vec<u64>,
     /// Until when the user turn's own `init` may still follow.
     pub(super) init_by: Option<Instant>,
+    /// The app's stop was written while that wait ran.
+    pub(super) stopped_waiting: bool,
     /// The interrupt before an unassigned user turn fails.
     pub(super) failing: Option<Failing>,
     /// The runs of background work that ended in the running turn.
@@ -291,6 +293,7 @@ impl Attribution {
     }
 
     pub(super) fn await_init(&mut self) {
+        self.stopped_waiting &= self.init_by.is_some();
         // A further result of that kind buys no more time.
         self.init_by
             .get_or_insert_with(|| wait(hook_label!("claude-own-init"), INIT_WAIT));

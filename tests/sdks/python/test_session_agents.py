@@ -8,7 +8,7 @@ import test_native_sessions as sessions
 from _binaries import fake_cli, needs_debug_core
 from _session_cases import older_sdk_request
 from _scenarios import observations, wait_for_path, write_scenario
-from agent_subprocess import ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished
+from agent_subprocess import ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, ToolCall, TurnFinished
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input, claude_interrupt,
     claude_response,
@@ -889,20 +889,41 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                         break
                 await self.ended(session, events)
 
+    def stopped_call_turns(self, announced, *steps):
+        """A first turn with a spawning call, which Claude announces before the
+        stop or only after it."""
+        if announced:
+            return self.claude_turns(agent_call(), *claude_interrupt(1), *steps)
+        return self.stopped_turns(agent_call(), *steps)
+
+    async def stop_call_turn(self, session, events, announced):
+        if announced:
+            # The call shows that the core has read the `init` before it.
+            await self.until(events, ToolCall)
+        else:
+            # An interrupt before the write drops the prompt the CLI expects.
+            await self.written("prompted")
+        await self.accepted(session.interrupt())
+        await self.until(events, TurnFinished)
+
     @needs_debug_core
     async def test_claude_late_child_that_ignores_the_stop_of_a_healthy_turn_ends_the_session(self):
-        script = self.stopped_turns(
-            agent_call(),
+        await self.late_child_ignores_the_stop(announced=False)
+
+    @needs_debug_core
+    async def test_claude_late_child_of_an_announced_call_that_ignores_the_stop_ends_the_session(self):
+        await self.late_child_ignores_the_stop(announced=True)
+
+    async def late_child_ignores_the_stop(self, *, announced):
+        script = self.stopped_call_turns(
+            announced,
             *self.second_turn(task("task_started", task_type="local_agent", tool_use_id="toolu-1")),
             claude_control("interrupt", "stop-task-1"), {"touch": "stop-asked"}, {"wait_for_file": "never"},
         )
         async with self.client("claude", script, **STOP_LIMIT) as client:
             session, events = await self.claude_session(client)
             async with session:
-                # An interrupt before the write drops the prompt the CLI expects.
-                await self.written("prompted")
-                await self.accepted(session.interrupt())
-                await self.until(events, TurnFinished)
+                await self.stop_call_turn(session, events, announced)
                 await self.accepted(session.send("Second"))
                 await self.until(events, TurnFinished, outcome="completed")
                 await self.written("stop-asked")
@@ -1585,8 +1606,15 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     @needs_debug_core
     async def test_claude_stopped_agent_is_interrupted_after_the_healthy_turn(self):
-        script = self.stopped_turns(
-            agent_call(),
+        await self.stopped_agent_after_the_healthy_turn(announced=False)
+
+    @needs_debug_core
+    async def test_claude_stopped_agent_of_an_announced_call_is_interrupted_after_the_healthy_turn(self):
+        await self.stopped_agent_after_the_healthy_turn(announced=True)
+
+    async def stopped_agent_after_the_healthy_turn(self, *, announced):
+        script = self.stopped_call_turns(
+            announced,
             *self.second_turn(task("task_started", task_type="local_agent", tool_use_id="toolu-1")),
             claude_control("interrupt", "stop-task-1"),
             native("claude.control_success", response={"request_id": "stop-task-1"}),
@@ -1596,10 +1624,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
-                # An interrupt before the write drops the prompt the CLI expects.
-                await self.written("prompted")
-                await self.accepted(session.interrupt())
-                await self.until(events, TurnFinished)
+                await self.stop_call_turn(session, events, announced)
                 await self.accepted(session.send("Second"))
                 await self.until(events, TurnFinished, outcome="completed")
                 third = asyncio.ensure_future(self.accepted(session.send("Third")))
