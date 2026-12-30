@@ -24,7 +24,14 @@ from _rule_usage import _claude as claude_usage
 from _rule_usage import _codex as codex_usage
 from _rule_values import _CLAUDE_ACCOUNT, CASES
 from _rule_values import scenario as provider_scenario
-from _scenarios import ScopedCoreTestMixin, install_sidecar, launches, observations, workspace_directory, write_scenario
+from _scenarios import (
+    ScopedCoreTestMixin,
+    install_sidecar,
+    launches,
+    open_observations,
+    workspace_directory,
+    write_scenario,
+)
 from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest, RunSettingError, SessionRequest
 
 VARIABLES = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
@@ -219,7 +226,9 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     async def test_each_call_uses_the_folder_of_its_own_account(self):
         for name in ("one", "two", "one"):
             await self.assert_every_call_uses(self.account(name))
-        servers = [row for row in observations(self.root, "server") if "env" in row]
+        # Windows reports the pipe that the core closes at the end as a failed read of the fake server.
+        with open_observations(self.root / "server.observations.jsonl") as log:
+            servers = [row for row in map(json.loads, log) if "env" in row]
         self.assertTrue(servers)
         for row in servers:
             self.assertEqual(row["env"], dict.fromkeys(VARIABLES.values()))
