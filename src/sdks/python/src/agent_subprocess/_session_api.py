@@ -64,9 +64,6 @@ class _ReceiptDispatcher:
         self._barrier = False
         self._close_ids: set[str] = set()
 
-    def __bool__(self) -> bool:
-        return bool(self._pending)
-
     @property
     def stopped(self) -> bool:
         """Whether receipt loss has ended dispatch and public buffering must drain."""

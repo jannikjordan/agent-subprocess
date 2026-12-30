@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import fake_cli, needs_debug_core
+from _session_cases import older_sdk_request
 from _scenarios import observations, wait_for_path, write_scenario
 from agent_subprocess import ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished
-from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input,
     claude_response,
@@ -172,7 +172,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             child_spawned(), child_turn("started"), *self.child_command("decline"),
             child_turn("completed", status="completed"), codex_completed(), {"touch": "refused"},
         )
-        with patch.object(_handshake, "AGENT_APPROVALS_FEATURE", "absent"):
+        with older_sdk_request("agent_approvals"):
             async with self.client("codex", script) as client:
                 async with await self.open(client, "codex") as session:
                     events = session.events()
@@ -439,9 +439,9 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
         outcomes = []
-        for negotiated in ("agent_approvals", "absent"):
+        for left_out in ((), ("agent_approvals",)):
             (self.root / "decided").unlink(missing_ok=True)
-            with patch.object(_handshake, "AGENT_APPROVALS_FEATURE", negotiated):
+            with older_sdk_request(*left_out):
                 async with self.client("claude", script(), **hooks) as client:
                     async with await self.open(client, "claude", effort=None, session="ephemeral",
                                                approval_policy=policy) as session:

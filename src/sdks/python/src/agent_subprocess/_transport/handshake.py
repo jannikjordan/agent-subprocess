@@ -9,7 +9,6 @@ from .._codec.errors import WireError
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
-from .._codec.session import AGENT_APPROVALS_FEATURE, CHAT_CONTEXT_FEATURE, PROVIDER_TURNS_FEATURE
 from .._install import InstallOperation
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
@@ -124,7 +123,7 @@ class Handshake:
         self._write_request(hello, budget)
 
     def _write_request(self, hello: Hello, budget: float) -> None:
-        """Add what the hello allows to the request frame and write it."""
+        """Complete the request frame and write it."""
         if isinstance(self._operation, RunOperation) and not self._opt_in(self._operation.opt_ins, "run"):
             return
         if isinstance(self._operation, RunOperation) and self._lane:
@@ -139,13 +138,7 @@ class Handshake:
                 self._failed_session_open()
                 return
             assert isinstance(self._request, bytes)
-            selected = self._request
-            # Each feature and the request member that accepts it.
-            for feature, member in ((AGENT_APPROVALS_FEATURE, "agent_approvals"),
-                                    (PROVIDER_TURNS_FEATURE, "provider_turns"),
-                                    (CHAT_CONTEXT_FEATURE, "context_events")):
-                if feature in hello.features:
-                    selected = selected[:-2] + f',"{member}":true}}\n'.encode()
+            selected = self._request[:-2] + b',"agent_approvals":true,"provider_turns":true,"context_events":true}\n'
             if len(selected) > MAX_OUTBOUND_FRAME_BYTES:
                 self.session_failed(WireError("invalid_request", "The session request is too large."))
                 return

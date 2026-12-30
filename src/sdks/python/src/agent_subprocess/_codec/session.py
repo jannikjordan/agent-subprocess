@@ -25,9 +25,6 @@ from .run_request import app_tools_fields
 _ID = _matches(_RUN_ID)
 _IDENTIFIER = _matches(re.compile(tables.IDENTIFIER_PATTERN))
 # Sent with every session the core lists it for; the app sets nothing.
-AGENT_APPROVALS_FEATURE = "agent_approvals"
-PROVIDER_TURNS_FEATURE = "provider_turns"
-CHAT_CONTEXT_FEATURE = "chat_context"
 
 
 def prepare_open_session(session_ref: str, request: SessionRequest, executable: object = None) -> bytes:

@@ -13,6 +13,7 @@ from types import MappingProxyType
 from _scenarios import wait_until
 from agent_subprocess import AppToolsServers, Client, RunSettingError, SessionRequest
 from agent_subprocess._operations.requests import SessionOperation
+from agent_subprocess._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
 from test_chat_check import ChatFixture, answer
 from test_core_check import _EOF, _LINE, refusal
 from test_run_frame_shapes import CLI, SERVER, UUID, WORK, P, S, app, assert_same_settings, Moving, changing, raising
@@ -28,7 +29,7 @@ def frame(executable=None, **settings) -> dict:
     operation = SessionOperation("s1", SessionRequest(**fields), executable)
     operation.check_frame()  # reads the settings once, as before every chat
     sent = json.loads(operation.frame())
-    assert sent.pop("event_window")  # every chat asks for one; the sizes are the runner's
+    assert sent.pop("event_window") == {"frames": EVENT_WINDOW_FRAMES, "bytes": EVENT_WINDOW_BYTES}
     return sent
 
 

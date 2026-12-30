@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _session_cases import older_sdk_request
 from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, TurnFinished, TurnStarted
-from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
     CLAUDE_ID, CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, claude_scenario, expected, native,
 )
@@ -252,7 +252,7 @@ class ProviderTurnTest(ProviderTurnCase):
 
     @needs_debug_core
     async def test_an_older_sdk_sees_no_cli_turn_and_keeps_its_own_answer(self):
-        with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
+        with older_sdk_request("provider_turns"):
             async with self.opened(self.c5()) as session:
                 events = Kept(session.events())
                 await self.first_turn(session, events)
@@ -263,7 +263,7 @@ class ProviderTurnTest(ProviderTurnCase):
 
     @needs_debug_core
     async def test_an_older_sdk_gets_the_unassigned_failure_without_its_reason(self):
-        with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
+        with older_sdk_request("provider_turns"):
             await self.unassigned(None)
 
     @needs_debug_core
