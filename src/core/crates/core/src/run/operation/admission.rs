@@ -22,7 +22,7 @@ use super::execute::Prepared;
 use super::record::RunState;
 use super::request::{Checked, prompt_problem};
 use super::outcome::generation_unavailable;
-use super::{Run, find_installation};
+use super::{Run, select_installation};
 #[cfg(test)]
 use super::TEST_IMAGE_ROUTE;
 
@@ -116,19 +116,20 @@ pub(super) async fn admit<'a>(
     prepared: &Prepared<'_>,
     state: &mut RunState<'_>,
 ) -> Result<Admitted<'a>> {
-    let Run { request, stop, deadline, .. } = run;
+    let Run { request, stop, deadline, local_only, .. } = run;
     let guard = usage_guard(request)?;
     let platform = checked.platform();
     let probe = prepared.probe.path();
     let account = account_launch(request.provider, probe)?;
     let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
     let launches: Vec<_> = [&account, &prepared.launch].into_iter().chain(&usage).collect();
-    let installation = find_installation(
+    let installation = select_installation(
         false,
         request.provider,
         platform,
         request.executable.as_deref(),
-        &launches,
+        (&launches, Default::default()),
+        local_only,
         probe,
         stop,
         deadline,
@@ -175,7 +176,10 @@ pub(super) async fn admit<'a>(
     let mut plan = None;
     if request.usage_guard.is_none() {
         let subscription =
-            check_subscription(request.provider, &installation.argv, probe, stop, deadline, false).await?;
+            check_subscription(
+                request.provider, &installation.argv, probe, stop, deadline, false, local_only,
+            )
+            .await?;
         plan = Some(subscription.plan);
         state.auth_source = Some(AuthSource::Subscription);
     }
@@ -192,7 +196,7 @@ impl Admitted<'_> {
         prepared: &mut Prepared<'_>,
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
-        let Run { request, stop, deadline, cleanup } = run;
+        let Run { request, stop, deadline, cleanup, local_only } = run;
         let Admitted { argv, plan, guard } = self;
         let mut command = command_line(run, checked, prepared, &argv, state).await?;
         let probe = prepared.probe.path();
@@ -201,7 +205,8 @@ impl Admitted<'_> {
                 let policy = claude_session::guarded::Policy {
                     guard: guard.clone(),
                     route,
-                    state: claude_state(&argv, checked.cwd(), stop, deadline, cleanup).await?,
+                    state: claude_state(&argv, checked.cwd(), stop, (deadline, local_only), cleanup)
+                        .await?,
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,

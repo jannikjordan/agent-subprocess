@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod auth_source;
+mod local_only;
 mod relay;
 mod servers;
 mod session;

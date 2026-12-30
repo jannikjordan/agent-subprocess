@@ -1,9 +1,10 @@
 //! One explicit native trust operation under a host-enforced maintenance window.
 
 mod native;
-pub(crate) use native::{Budget, managed_sources, read_document};
-#[cfg(target_os = "macos")]
-pub(crate) use native::plist_json;
+pub(crate) use native::{
+    Budget, ManagedSources, harmless_setting, managed_documents, managed_fixture, managed_sources,
+    read_document,
+};
 #[cfg(test)]
 pub(crate) use native::registry_text;
 mod paths;

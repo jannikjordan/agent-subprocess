@@ -2,6 +2,10 @@
 //! image, or its usage passes the guard. Each takes the settled checks.
 
 use crate::account::auth::AuthSource;
+use crate::account::local_only::admit_start;
+use crate::providers::claude_session::guarded::Hold;
+use crate::providers::claude_session::proof::Proof;
+use crate::system::policy::LocalOnly;
 use crate::account::auth::guard::probe_failed;
 use crate::base::failure::{Error, Failure, Result};
 use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, codex_app_server};
@@ -13,10 +17,11 @@ use crate::system::process::{
 use crate::wire::protocol::RunEvent;
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use super::Run;
-use super::admission::{OwnUsage, Readings, Settled};
+use super::admission::{Readings, Settled};
+use super::execute::{run_record, settle_plain};
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -125,7 +130,8 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
     }
 
     fn unsettled(&self, run: Run<'_>, _: &Decoder, primary: Option<&Failure>, _: Option<&Exit>, readings: &Readings) {
-        if !self.released() {
+        // The cleanup report belongs to the usage guard.
+        if self.guards_usage() && !self.released() {
             let readings = readings.lock().unwrap().clone();
             run.cleanup.probe_unsettled(primary.cloned().unwrap_or_else(probe_failed), readings);
         }
@@ -171,7 +177,7 @@ async fn run_held<H: HeldPrompt>(
 
 /// The last check before a held prompt is written: no stop, no timeout, and
 /// readings that still pass the guard.
-fn admit_prompt(
+pub(super) fn admit_prompt(
     run: Run<'_>,
     settled: Settled,
 ) -> (Vec<OsString>, impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
@@ -276,25 +282,34 @@ pub(super) async fn send_generation(
     checked
 }
 
-/// Run a Claude prompt that its own process holds until the usage guard passes.
-/// The started event follows the delivery of the prompt, not the process start.
-pub(super) async fn send_own_usage(
+/// Run a Claude prompt that its own process holds until the usage guard
+/// passes, until it proved "local calls only", or both. The started event
+/// follows the delivery of the prompt, not the process start.
+pub(super) async fn send_held(
     run: Run<'_>,
-    proof: OwnUsage,
+    (command, hold, readings): (Vec<OsString>, Hold, Readings),
     cwd: &Path,
     state: &mut RunState<'_>,
 ) -> Result<()> {
-    let (command, policy) = proof.into_parts();
-    let readings = Arc::clone(&policy.readings);
-    let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
-    let env = claude_session::guarded::environment(restricted_environment());
+    let Run { stop, deadline, local_only, .. } = run;
+    let usage = matches!(hold, Hold::Usage(_));
+    let proof = (local_only != LocalOnly::Off).then(|| Proof::local_only(&command));
+    let proving = proof.is_some();
+    let unsent = move || if proving { Proof::unproven() } else { probe_failed() };
+    admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
+    let mut held = claude_session::guarded::GuardedTurn::new(hold, proof, &run.request.prompt);
+    let env = if usage {
+        claude_session::guarded::environment(restricted_environment())
+    } else {
+        restricted_environment()
+    };
     let writer = state.writer.clone();
     let turn = run_held(run, &mut held, (&command, cwd), state, None, &readings, |held, line, state| {
         let writer = writer.clone();
         held.record(
             line,
             move || writer.event(RunEvent::Plain(EventKind::Started, None)),
-            |line| state.record(line),
+            |line| run_record(state, line, stop, deadline),
         )
     });
     let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
@@ -303,11 +318,14 @@ pub(super) async fn send_own_usage(
         state.auth_source = Some(AuthSource::Subscription);
     }
     if held.expired() {
-        return Err(probe_failed().into());
+        return Err(unsent().into());
     }
     let exit = exit?;
     if !held.released() {
-        return Err(probe_failed().into());
+        return Err(unsent().into());
+    }
+    if !usage {
+        return settle_plain(run, state, exit).await;
     }
     if let Some(failure) = exit.incomplete() {
         return Err(failure.into());

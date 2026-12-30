@@ -2,6 +2,9 @@
 //! a prompt.
 
 use super::*;
+use crate::account::local_only::admit_start;
+use crate::providers::restrict_launch;
+use crate::system::policy::LocalOnly;
 
 fn control(request_id: &str, request: Value) -> Vec<u8> {
     rpc(&[json!({ "type": "control_request", "request_id": request_id, "request": request })])
@@ -289,6 +292,7 @@ impl ControlProbe for CatalogProbe {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn inventory_models(
     provider: Provider,
     argv: &[OsString],
@@ -296,7 +300,19 @@ pub(crate) async fn inventory_models(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Vec<crate::rules::model_catalog::Model>> {
-    let probe = read_catalog(provider, argv, cwd, stop, deadline).await?;
+    models_of(provider, argv, cwd, LocalOnly::Off, stop, deadline).await
+}
+
+/// The models the CLI lists, read without a thread or prompt.
+pub(crate) async fn models_of(
+    provider: Provider,
+    argv: &[OsString],
+    cwd: &Path,
+    local_only: LocalOnly,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Vec<crate::rules::model_catalog::Model>> {
+    let probe = read_catalog(provider, argv, cwd, local_only, stop, deadline).await?;
     Ok(match provider {
         Provider::Codex => probe.catalog.inventory(),
         Provider::Claude => probe.models.ok_or_else(crate::rules::model_catalog::unavailable)?,
@@ -311,7 +327,7 @@ pub(crate) async fn codex_family_id(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<String> {
-    let probe = read_catalog(Provider::Codex, argv, cwd, stop, deadline).await?;
+    let probe = read_catalog(Provider::Codex, argv, cwd, LocalOnly::Off, stop, deadline).await?;
     Ok(probe.catalog.resolve(family, effort)?)
 }
 
@@ -320,12 +336,18 @@ async fn read_catalog(
     provider: Provider,
     argv: &[OsString],
     cwd: &Path,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<CatalogProbe> {
     let launch = match provider {
         Provider::Codex => account_launch(provider, cwd)?,
-        Provider::Claude => claude_usage_launch(),
+        Provider::Claude => {
+            let mut launch = claude_usage_launch();
+            restrict_launch(&mut launch, local_only);
+            admit_start(local_only, "Claude models", cwd, stop, deadline).await?;
+            launch
+        }
     };
     let argv = command(argv, launch.argv());
     let mut probe = CatalogProbe {

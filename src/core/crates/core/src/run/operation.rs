@@ -102,6 +102,7 @@ struct Run<'a> {
     stop: &'a Stop,
     deadline: Instant,
     cleanup: &'a RunCleanup<'a>,
+    local_only: LocalOnly,
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.
@@ -154,6 +155,7 @@ pub(crate) async fn find_installation<'a>(
         platform,
         executable,
         (launches, HelpCache::default()),
+        LocalOnly::Off,
         cwd,
         stop,
         deadline,
@@ -170,11 +172,14 @@ pub(crate) async fn select_installation<'a>(
     platform: Platform,
     executable: Option<&[String]>,
     (launches, help): (&[&Launch], HelpCache),
+    local_only: LocalOnly,
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline, help.clone());
+    let candidate = |argv| {
+        Installation::new(provider, argv, cwd, stop, deadline, help.clone()).local_only(local_only)
+    };
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -287,7 +292,7 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     deadline: Instant,
-    _local_only: LocalOnly,
+    local_only: LocalOnly,
 ) -> RunOutcome {
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
@@ -319,7 +324,7 @@ pub(crate) async fn run(
             || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
     let cleanup = RunCleanup::new(writer, &request.run_id, request.provider, stop);
-    let run = Run { request: &request, stop, deadline, cleanup: &cleanup };
+    let run = Run { request: &request, stop, deadline, cleanup: &cleanup, local_only };
     let execution = async {
         check_deadline(deadline)?;
         let image_route = new_admission(&request)?;
@@ -334,6 +339,7 @@ pub(crate) async fn run(
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
         let mut env = crate::system::process::CHILD_ENVIRONMENT
             .sync_scope(folder.environment.clone(), || isolated_claude_environment(profiles));
+        crate::providers::restrict_environment(&mut env, local_only);
         if image_route.is_some() {
             let (name, value) = claude_session::images::NO_COMPACTION;
             env.push((name.into(), value.into()));

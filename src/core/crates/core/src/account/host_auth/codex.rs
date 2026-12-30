@@ -256,7 +256,7 @@ impl Context {
                     cwd,
                     stop,
                     deadline,
-                    detected,
+                    (detected, crate::system::policy::LocalOnly::Off),
                     async |mut installation, probe_deadline| {
                         installation.check(&[&launch]).await?;
                         if !installation.compatible() {

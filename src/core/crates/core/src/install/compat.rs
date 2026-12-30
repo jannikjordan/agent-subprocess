@@ -7,6 +7,8 @@
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
 use crate::providers::{Launch, Provider};
+use crate::account::local_only::admit_start;
+use crate::system::policy::LocalOnly;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
@@ -196,6 +198,8 @@ pub struct Installation<'a> {
     stop: &'a Stop,
     deadline: Instant,
     help: HelpCache,
+    /// Restricts the version and help probes of this candidate.
+    local_only: LocalOnly,
 }
 
 impl<'a> Installation<'a> {
@@ -216,7 +220,14 @@ impl<'a> Installation<'a> {
             stop,
             deadline,
             help,
+            local_only: LocalOnly::Off,
         }
+    }
+
+    /// Check the managed sources before every Claude probe of this candidate.
+    pub(crate) fn local_only(mut self, local_only: LocalOnly) -> Self {
+        self.local_only = local_only;
+        self
     }
 
     pub fn compatible(&self) -> bool {
@@ -501,6 +512,9 @@ impl<'a> Installation<'a> {
         limit: usize,
         deadline: Instant,
     ) -> Result<(Exit, Vec<u8>)> {
+        if self.provider == Provider::Claude {
+            admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?;
+        }
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
             if output.len() + record.len() > limit {

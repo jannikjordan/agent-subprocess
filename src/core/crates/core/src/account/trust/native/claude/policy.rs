@@ -92,18 +92,21 @@ pub(super) fn attest(
 
 fn classify(bytes: &[u8]) -> Result<()> {
     for (name, value) in parse(bytes).map_err(|_| MANAGED)? {
-        // Only settings with a known, trust-independent value shape can pass.
-        let harmless = match name.as_str() {
-            "showTurnDuration" | "alwaysThinkingEnabled" => value.is_boolean(),
-            "managedSourcesBehavior" => matches!(value.as_str(), Some("first-wins" | "merge")),
-            "wslInheritsWindowsSettings" => value.as_bool() == Some(false),
-            _ => false,
-        };
-        if !harmless {
+        if !harmless_setting(&name, &value) {
             return Err(MANAGED);
         }
     }
     Ok(())
+}
+
+/// Only settings with a known, trust-independent value shape are harmless.
+pub(crate) fn harmless_setting(name: &str, value: &Value) -> bool {
+    match name {
+        "showTurnDuration" | "alwaysThinkingEnabled" => value.is_boolean(),
+        "managedSourcesBehavior" => matches!(value.as_str(), Some("first-wins" | "merge")),
+        "wslInheritsWindowsSettings" => value.as_bool() == Some(false),
+        _ => false,
+    }
 }
 
 /// The device and user preference files of the managed policy domain.
@@ -360,6 +363,43 @@ pub(crate) fn managed_sources(
         #[cfg(target_os = "macos")]
         preferences,
     })
+}
+
+/// Where a test lays out the managed sources, None on a real computer.
+pub(crate) fn managed_fixture() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    let fixture = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let fixture = None;
+    fixture
+}
+
+/// The documents of `managed` with each preference list in its JSON form,
+/// None when they exceed the budget.
+pub(crate) async fn managed_documents(
+    managed: ManagedSources,
+    budget: Budget,
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<Option<Vec<Vec<u8>>>, crate::base::failure::Failure> {
+    #[cfg(target_os = "macos")]
+    {
+        // Converted here, so a stop returns only after the tool is gone.
+        let (mut documents, mut budget) = (managed.documents, budget);
+        for list in managed.preferences {
+            let json = plist_json(list, stop, deadline).await?;
+            if budget.take(json.len()).is_err() {
+                return Ok(None);
+            }
+            documents.push(json);
+        }
+        Ok(Some(documents))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (budget, stop, deadline);
+        Ok(Some(managed.documents))
+    }
 }
 
 /// One bounded settings file as the CLI would read it, None when nothing is

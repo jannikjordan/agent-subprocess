@@ -12,6 +12,7 @@ use crate::rules::evidence::{self, RunOptIn, RunRoute};
 use crate::providers::context;
 use crate::run::image_input;
 use crate::system::platform::{self, Platform};
+use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, check_deadline};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -31,6 +32,7 @@ struct Probe<'a> {
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
+    local_only: LocalOnly,
 }
 
 impl<'a> Probe<'a> {
@@ -41,6 +43,7 @@ impl<'a> Probe<'a> {
             self.platform,
             self.executable,
             (launches, self.help.clone()),
+            self.local_only,
             self.cwd,
             self.stop,
             self.deadline,
@@ -61,8 +64,7 @@ impl<'a> Probe<'a> {
 pub(super) async fn probe_provider(
     info: &mut ProviderInfo,
     (executable, help): (Option<&[String]>, &HelpCache),
-    include_usage: bool,
-    include_models: bool,
+    (include_usage, include_models, local_only): (bool, bool, LocalOnly),
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -72,7 +74,8 @@ pub(super) async fn probe_provider(
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;
     let provider = info.provider;
-    let probe = Probe { provider, platform, executable, help, cwd: check.path(), stop, deadline };
+    let cwd = check.path();
+    let probe = Probe { provider, platform, executable, help, cwd, stop, deadline, local_only };
     // Compatible means: account status and a prompt_only run can launch.
     let run = probe.base_run(Permission::PromptOnly, Session::Ephemeral)?;
     let mut opt_in_runs = Vec::new();
@@ -98,7 +101,13 @@ pub(super) async fn probe_provider(
     let account = account_launch(provider, probe.cwd)?;
     let (outcome, interactive) = tokio::join!(
         probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),
-        interactive_candidate(probe),
+        async {
+            // Chats are not offered in "local calls only", so nothing probes them.
+            match local_only {
+                LocalOnly::Off => interactive_candidate(probe).await,
+                LocalOnly::On(_) => None,
+            }
+        },
     );
     if let Some(mut candidate) = interactive {
         info.interactive = candidate.compatible();
@@ -137,9 +146,12 @@ async fn probe_base(
             }
         }
     }
-    let outcome = account_info(info, &mut installation, cwd, include_usage, stop, deadline).await;
+    let asked = (include_usage, probe.local_only);
+    let outcome = account_info(info, &mut installation, cwd, asked, stop, deadline).await;
     if include_models && outcome.is_ok() {
-        match crate::account::auth::inventory_models(provider, &installation.argv, cwd, stop, deadline).await {
+        let argv = &installation.argv;
+        let local_only = probe.local_only;
+        match crate::account::auth::models_of(provider, argv, cwd, local_only, stop, deadline).await {
             Ok(models) => info.models = Some(models),
             Err(error) => info.model_catalog_error = Some(error.into_failure()),
         }
@@ -264,7 +276,10 @@ impl RouteChecks<'_, '_> {
         probe: &Probe<'_>,
         version_facts: &crate::install::compat::VersionFacts,
     ) -> Result<Option<String>> {
-        if !evidence::configured(probe.provider, probe.platform) {
+        // Neither a configured run nor its probe exists in "local calls only".
+        if probe.local_only != LocalOnly::Off
+            || !evidence::configured(probe.provider, probe.platform)
+        {
             return Ok(Some(evidence::CONFIGURED_UNAVAILABLE.to_owned()));
         }
         let launch = match probe.provider {
@@ -357,7 +372,7 @@ async fn account_info(
     info: &mut ProviderInfo,
     installation: &mut Installation<'_>,
     cwd: &Path,
-    include_usage: bool,
+    (include_usage, local_only): (bool, LocalOnly),
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
@@ -376,6 +391,7 @@ async fn account_info(
         stop,
         deadline,
         usage,
+        local_only,
         &mut info.auth_source,
     )
     .await?;
