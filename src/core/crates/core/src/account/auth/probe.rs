@@ -64,8 +64,12 @@ pub(super) struct CodexAccountRead {
     pub(super) initialized: bool,
     pub(super) include_usage: bool,
     pub(super) api_key: bool,
+    /// The account reply arrived.
+    pub(super) answered: bool,
     pub(super) plan: Option<String>,
     pub(super) limits: Vec<Window>,
+    /// The home that App Server reports.
+    pub(super) home: Option<String>,
 }
 
 impl ControlProbe for CodexAccountRead {
@@ -95,6 +99,7 @@ impl ControlProbe for CodexAccountRead {
         }
         if request_id == 1 && !self.initialized {
             self.initialized = true;
+            self.home = result.get("codexHome").and_then(Value::as_str).map(str::to_owned);
             return Ok(Reply::Send(rpc(&[
                 initialized_notification(),
                 json!({ "id": 2, "method": "account/read", "params": { "refreshToken": false } }),
@@ -107,6 +112,7 @@ impl ControlProbe for CodexAccountRead {
         if request_id != 2 || !self.initialized || self.plan.is_some() {
             return Err(unverified());
         }
+        self.answered = true;
         self.api_key = codex_api_key(result);
         let plan = codex_account_plan(result)?;
         self.plan = Some(plan);

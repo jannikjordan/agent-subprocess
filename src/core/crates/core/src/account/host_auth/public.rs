@@ -79,7 +79,7 @@ fn by_code(code: &str) -> String {
 
 /// What to try after a sign-in ran out of time.
 fn hint(route: &Route, status: &Status, code: &str) -> Option<&'static str> {
-    if code != "timeout" {
+    if !table::AUTH_TIMEOUT_CODES.contains(&code) {
         return None;
     }
     let (provider, method) = (route.provider.name(), route.method?);

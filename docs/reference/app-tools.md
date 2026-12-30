@@ -64,6 +64,7 @@ detects it. An app action already handed over may finish after a cancel.
 ### MCP startup
 
 The core starts each app server in the restricted environment used for CLI launches,
+without `CLAUDE_CONFIG_DIR` and `CODEX_HOME`,
 completes its MCP handshake and reads its tool list once.
 
 A server that does not start or lacks an allowlisted tool ends the run with `app_server_startup` before Claude starts. Claude sees only the allowlisted definitions.

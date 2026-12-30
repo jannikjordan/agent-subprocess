@@ -33,6 +33,24 @@ _RFC_3339 = re.compile(
 # Inbound frames to public models -------------------------------------------
 
 
+class OperationFacts:
+    """What the transport does for one operation; an operation that differs overrides."""
+
+    __slots__ = ()
+    #: Whether the core may be killed at watchdog expiry, where the platform does that.
+    kill_core_at_expiry = True
+    #: Whether the frames may reach the trace.
+    trace_frames = True
+    #: Whether an expiry or a broken frame stays the failure, as no result can verify the cleanup.
+    unverifiable_cleanup = False
+    #: The members the request asks for once the core said hello.
+    opt_ins: tuple[str, ...] = ()
+
+    def ended(self, error: RunError, inbound: object) -> Finished:
+        """The result of a failure the transport found, given the decoder that read the frames."""
+        return self.failure(error)
+
+
 @dataclass(frozen=True, slots=True)
 class Hello:
     """The first frame of every core, already checked."""

@@ -62,9 +62,10 @@ def encode_open_session(
         "cwd": _working_directory(request.cwd),
         "permissions": request.permissions,
     }
-    if request.app_tools is None:  # a chat with app tools carries no trust and no mode
-        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
-    else:
+    frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
+    if request.app_tools is not None:
+        for name in tables.APP_SESSION_OMITTED:  # what the frame of an app tool chat may not carry
+            frame.pop(name, None)
         servers = app_tools_fields(request.app_tools)
         del servers["native_tools"]  # a chat offers app tools only
         frame["app_tools"] = servers
@@ -96,8 +97,7 @@ def encode_open_session(
         frame["trust_workspace"] = request.trust_workspace
     if request.sub_agents is not None:
         frame["sub_agents"] = _limits(request.sub_agents)
-    if request.session == "ephemeral":
-        frame["session"] = request.session
+    frame.update(tables.CHAT_SESSION_FIELDS.get(request.session, {}))
     if not _is_bool(request.acknowledge_unrestricted):  # the frame's own constraint
         raise _bad_request("The full-access acknowledgement must be true or false.")
     if request.acknowledge_unrestricted:  # absent is false; the core judges the mode
@@ -324,9 +324,6 @@ class SessionFrames:
             raise _bad_frame("The core sent an unsolicited sub-agent event.")
         if kind == "session_event" and not self._provider_turns and _of_provider_turn(frame["kind"], frame["data"]):
             raise _bad_frame("The core sent an unsolicited provider turn.")
-        if (kind == "session_event" and frame["kind"] == "tool_call" and "server" in frame["data"]
-                and not self._app_tools_multi_server):
-            raise _bad_frame("The core sent an unsolicited app server name.")
         record = frame["session"] if kind == "finished" else frame
         if (record["session_ref"], record["provider"]) != self._identity:
             raise _bad_frame("The core sent a frame for a different session.")

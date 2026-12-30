@@ -6,11 +6,14 @@ from contextlib import asynccontextmanager
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
 from _scenarios import install_fake
-from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
+from agent_subprocess import (
+    AnswerSnapshot, ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished,
+    TurnStarted,
+)
 from test_native_sessions import (
     CLAUDE_ID, claude_approval, claude_response, claude_scenario, expected, native,
 )
-from test_provider_turns import MINE, ended, notified, said, user
+from test_provider_turns import MINE, ended, notified, origin, said, user
 from test_session_agents import claude_child_approval, started, task, wait_for_path
 
 NEW_ID = "00000000-0000-4000-8000-000000000c2b"
@@ -90,6 +93,23 @@ class ClearCase(sessions.NativeSessionCase):
             if isinstance(event, TurnFinished):
                 return seen
             self.assertNotIsInstance(event, SessionFinished, f"{event!r}")
+
+    async def read(self, events, seen, *, ends, busy=False):
+        """Read on into `seen` until it has `ends` turn ends and, if asked, the text "busy". Turns overlap,
+        so their events come in no fixed order between them."""
+        while (sum(isinstance(event, TurnFinished) for event in seen) < ends
+               or busy and "busy" not in self.texts(seen)):
+            event = await anext(events)
+            self.assertNotIsInstance(event, SessionFinished, f"{event!r}")
+            seen.append(event)
+
+    def turns(self, seen):
+        """Each turn in the order it started: whether the CLI started it, its texts and its outcome."""
+        ends = {event.turn_id: event.outcome for event in seen if isinstance(event, TurnFinished)}
+        return [(started.command_id is None,
+                 self.texts([event for event in seen if getattr(event, "turn_id", None) == started.turn_id]),
+                 ends.get(started.turn_id))
+                for started in seen if isinstance(started, TurnStarted)]
 
     def states(self, seen):
         return [event.native_session_id for event in seen if isinstance(event, SessionState)]
@@ -381,6 +401,87 @@ class ClearTest(ClearCase):
             seen = await self.turn(session, events, "/clear")
             seen += await self.turn(session, events, "Next")
             self.assertEqual(self.texts(seen), ["next"])
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_result_of_a_left_run_completes_no_turn_of_the_cli(self):
+        unnamed = {"origin": {"runId": "run-1"}}
+        unknown = {"origin": {"kind": "other", "runId": "run-1"}}
+        for name, left in (("background", origin()), ("no kind", unnamed), ("unknown kind", unknown)):
+            with self.subTest(origin=name):
+                script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), init(NEW_ID),
+                          said("busy", session_id=NEW_ID), ended("late", 4, session_id=NEW_ID, **left)]
+                async with self.old_agent(script) as (_, session):
+                    events, seen = session.events(), []
+                    await self.turn(session, events, "First")
+                    await self.accepted(session.send("/clear"))
+                    await self.read(events, seen, ends=2)
+                    self.assertEqual(self.turns(seen),
+                                     [(False, [], "completed"), (True, ["busy"], "interrupted")])
+                    await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_result_of_a_left_run_neither_answers_nor_ends_a_turn_of_the_user(self):
+        other = "00000000-0000-4000-8000-00000000f00d"
+        unknown = {"origin": {"kind": "other", "runId": "run-1"}}
+        for name, left, cli in (("named, CLI turn", {**origin(), "user_message_uuid": MINE}, True),
+                                ("named", {**origin(), "user_message_uuid": MINE}, False),
+                                ("unknown kind, other ID", {**unknown, "user_message_uuid": other}, True)):
+            with self.subTest(result=name):
+                busy = [init(NEW_ID), said("busy", session_id=NEW_ID)] if cli else []
+                script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), *busy, user("Next", NEW_ID),
+                          ended("stale", 4, session_id=NEW_ID, **left),
+                          said("next", user_message_uuid=MINE, session_id=NEW_ID),
+                          ended("next", 5, user_message_uuid=MINE, session_id=NEW_ID)]
+                async with self.old_agent(script) as (_, session):
+                    events, seen = session.events(), []
+                    await self.turn(session, events, "First")
+                    await self.accepted(session.send("/clear"))
+                    await self.read(events, seen, ends=1, busy=cli)
+                    await self.accepted(session.send("Next"))
+                    await self.read(events, seen, ends=2 + cli)
+                    own = [(False, [], "completed"), (False, ["next"], "completed")]
+                    if cli:
+                        own.insert(1, (True, ["busy"], "interrupted"))
+                    self.assertEqual(self.turns(seen), own)
+                    await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_result_of_a_left_run_changes_nothing_without_a_turn_of_the_cli(self):
+        shell = {"task_id": "shell", "run_id": "run-2", "session_id": NEW_ID}
+        script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), user("Next", NEW_ID), init(NEW_ID),
+                  task("task_started", task_type="local_bash", **shell),
+                  task("task_notification", status="completed", **shell),
+                  ended("stale", 4, session_id=NEW_ID, **origin()), said("other", session_id=NEW_ID),
+                  ended("other", 5, session_id=NEW_ID, **origin("run-2")),
+                  said("next", user_message_uuid=MINE, session_id=NEW_ID),
+                  ended("next", 6, user_message_uuid=MINE, session_id=NEW_ID)]
+        async with self.old_agent(script) as (_, session):
+            events, seen = session.events(), []
+            await self.turn(session, events, "First")
+            await self.accepted(session.send("/clear"))
+            await self.read(events, seen, ends=1)
+            await self.accepted(session.send("Next"))
+            await self.read(events, seen, ends=3)
+            self.assertEqual(self.turns(seen), [(False, [], "completed"), (False, ["next"], "completed"),
+                                                (True, ["other"], "completed")])
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_foreign_result_that_names_a_left_run_ends_nothing(self):
+        foreign = ended("stale", 4, session_id=THIRD_ID, **origin())
+        turns = []
+        for number in (5, 6):
+            turns += [init(NEW_ID), said(f"busy {number}", session_id=NEW_ID), foreign,
+                      ended("done", number, session_id=NEW_ID, **origin("run-9"))]
+        script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), *turns]
+        async with self.old_agent(script) as (_, session):
+            events, seen = session.events(), []
+            await self.turn(session, events, "First")
+            await self.accepted(session.send("/clear"))
+            await self.read(events, seen, ends=3)
+            self.assertEqual(self.turns(seen), [(False, [], "completed"), (True, ["busy 5"], "completed"),
+                                                (True, ["busy 6"], "completed")])
             await self.close(session, events)
 
     @needs_debug_core

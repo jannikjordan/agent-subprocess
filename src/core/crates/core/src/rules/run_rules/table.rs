@@ -146,6 +146,7 @@ pub(crate) const AUTH_LOGOUT_ENCRYPTED_LOAD: &str = "Codex logout failed to load
 pub(crate) const AUTH_LOGOUT_PARSE: &str = "Codex logout failed to parse stored authentication.";
 pub(crate) const AUTH_LOGOUT_DENIED: &str = "Codex logout was denied access to the authentication store.";
 pub(crate) const AUTH_LOGOUT_FAILED: &str = "The Codex App Server could not complete logout (JSON-RPC error -32603).";
+pub(crate) const MODEL_OPERATION: &str = "run";
 pub(crate) const MAX_IMAGE_BYTES: usize = 1048576;
 pub(crate) const MAX_IMAGE_COUNT: usize = 4;
 pub(crate) const MAX_IMAGE_BASE64_BYTES: usize = 1572864;
@@ -220,6 +221,7 @@ pub(super) const NATIVE_INVALID_REMEDY: &str = "Pass a list of distinct register
 pub(super) const NATIVE_ARTIFACT_REMEDY: &str = "Supply a destination with image_generation or omit artifact_dir.";
 pub(crate) const NATIVE_WORKER: &str = "The core does not support native_tools. Upgrade the SDK and bundled core together.";
 pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.", false), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.", true)];
+pub(crate) const AUTH_TIMEOUT_CODES: &[&str] = &["timeout"];
 #[cfg(test)]
 pub(crate) const AUTH_ERROR_CODES: &[&str] = &["auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"];
 #[cfg(test)]

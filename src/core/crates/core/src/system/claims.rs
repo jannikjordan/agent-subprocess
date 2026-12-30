@@ -115,7 +115,7 @@ struct Binding {
 impl Binding {
     /// Whether `path` still leads to the first-use `target`.
     fn matches_first_use(&self, path: &Path, target: &Path) -> bool {
-        matches_first_use_target(path, target)
+        resolve_store_prefix(path).is_ok_and(|binding| binding.launch_path() == target)
             && match Identity::of(target) {
                 Ok(found) => {
                     let first = self.created.get_or_init(|| Identity(found.0, found.1));
@@ -190,6 +190,10 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn exists_as_bound(&self) -> bool {
+        self.binding.get().is_some_and(|binding| binding.missing_target.is_none())
     }
 
     pub(crate) fn bound_path(&self) -> Option<&Path> {
@@ -523,10 +527,6 @@ fn resolve_store_prefix(path: &Path) -> io::Result<Binding> {
         }
     }
     Err(io::Error::from(io::ErrorKind::NotFound))
-}
-
-fn matches_first_use_target(path: &Path, target: &Path) -> bool {
-    resolve_store_prefix(path).is_ok_and(|binding| binding.launch_path() == target)
 }
 
 fn resolve_path(path: &Path) -> io::Result<Binding> {

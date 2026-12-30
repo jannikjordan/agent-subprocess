@@ -51,7 +51,8 @@ What a Codex reading proves:
   unnoticed.
 - A quota reading for another account returns `auth_check_failed`. The
   core checks the age again directly before it starts the process.
-- The probe loads the user configuration and the run does not.
+- The probe loads the user configuration of the
+  [account folder](discovery-and-versions.md#account-folder) and the run does not.
 - The guard returns `auth_check_failed` if a user or project setting selects the
   credential store, the login method or workspace, an account or identity feature, the
   proxy route or a profile.

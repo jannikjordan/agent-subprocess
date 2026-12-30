@@ -10,10 +10,9 @@ from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame
 from ._codec.frame_reader import _validate, parse_frame
 from ._codec.outbound import _encode, _provider
-from ._codec.results import Finished, _decode_hello
+from ._codec.results import Finished, OperationFacts, _decode_hello
 
-# The core offers Windows recipes only to a request that names this feature.
-WINDOWS_INSTALL = "windows_install"
+
 @dataclass(frozen=True, slots=True)
 class InstallerAvailability:
     """The recipe source, or the reason the host should offer an external update."""
@@ -66,7 +65,7 @@ def availability(provider, data) -> InstallerAvailability:
 
 def known_setup(provider, url) -> bool:
     """Whether a result names no page or the provider's own, which an app may open."""
-    return url in (None, tables.INSTALL_SOURCES[provider][1])
+    return url in tables.INSTALL_SETUP_PAGES[provider]
 
 
 def decode_artifact(raw):
@@ -101,7 +100,9 @@ _FRAMES = {"hello": frames.HELLO, "finished": frames.INSTALL_FINISHED}
 
 
 @dataclass(slots=True)
-class InstallOperation:
+class InstallOperation(OperationFacts):
+    opt_ins = tables.INSTALL_OPT_INS
+
     provider: Provider
     budget: float
     custom_executable: bool

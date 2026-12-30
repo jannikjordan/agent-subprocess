@@ -118,7 +118,13 @@ The core's check of a run can raise `RunSettingError` before a run starts. See [
 
 For run resume, `session_not_found` applies only when resuming. `session_busy` can also end interactive sessions and `user_cli` runs without images or `max_used_percent`. The SDK reserves `consumer_stalled` for itself; the core never sends it.
 
-`auth_check_failed` for a missing Codex home on a fresh operation, including ephemeral configured runs: check `CODEX_HOME`. Run `codex login` in the same environment.
+`auth_check_failed` for a missing Codex home in a new chat or configured run, or without `CODEX_HOME`: check `CODEX_HOME`. Run `codex login` in the same environment.
+
+With `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set, a restricted run ends before the prompt is sent:
+
+- `unsupported_setting`: the folder cannot be used, or the `CODEX_HOME` folder does not exist.
+- `auth_check_failed`: the CLI does not report which folder it used.
+- `core_error`: the CLI reports another folder.
 
 Configured runs retain store identity and SQLite locality checks. A missing store on resume remains `session_not_found`.
 

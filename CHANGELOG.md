@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.22.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Check `CLAUDE_CONFIG_DIR` and `CODEX_HOME`: runs now use that account, not the default one.
+- Create the `CODEX_HOME` folder before a call. Restricted runs now fail with `unsupported_setting` without it.
+- In restricted runs with a folder set, handle `auth_check_failed` (CLI reports none) and `core_error` (reports another).
+- Expect the usage guard to read `.claude.json` inside `CLAUDE_CONFIG_DIR`, not in the home folder.
+- Open a new Claude chat if `/clear` ends one with `unsupported_setting`, after more than 4,096 task runs.
+- Update a separately installed core too. A 0.21 core ignores the folder in restricted runs and app tools.
+
+### Fixed
+
+- **Accounts:** Every call uses the `CLAUDE_CONFIG_DIR` or `CODEX_HOME` folder you set. [Guide](docs/guides/sign-in.md#which-account-folder-counts)
+- **Claude chats:** A late result of an old background shell ends its turn as interrupted.
+- **Claude chats:** The first tool call of a named app server no longer ends the chat with `core_error`.
+
 ## 0.21.0
 
 <!-- Generated from changes/ -->

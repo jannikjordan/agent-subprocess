@@ -386,9 +386,9 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                 return sum((entry.get("received") or {}).get("type") == "user" for entry in observations(path, "claude"))
 
             with patch.dict(os.environ, {"HOME": str(path), "USERPROFILE": str(path),
-                                         "CLAUDE_CONFIG_DIR": str(path / "conflicting"),
                                          "ANTHROPIC_CONFIG_DIR": str(path / "conflicting"),
                                          "ANTHROPIC_PROFILE": "conflicting"}):
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
                 await self.check_guard("claude", path, scenario, inference)
 
     async def test_codex_guard_reads_its_usage_before_exec(self):

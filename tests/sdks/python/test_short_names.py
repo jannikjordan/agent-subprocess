@@ -28,7 +28,7 @@ def exec_fake(root, catalog):
     """A Codex whose account check is followed by `catalog` and a run that answers."""
     handshake = [
         {"expect": {"id": 1, "method": "initialize"}},
-        {"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": str(root / "home"),
+        {"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": str(root / "home" / ".codex"),
                                       "platformFamily": "synthetic", "platformOs": "synthetic"}}},
         {"expect": {"method": "initialized"}},
     ]

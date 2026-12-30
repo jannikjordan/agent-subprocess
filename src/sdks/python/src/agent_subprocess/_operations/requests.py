@@ -10,10 +10,11 @@ from .._auth import AuthEvent, AuthOperation
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import _PROVIDERS
 from .._codec.providers import encode_list_providers
-from .._codec.results import Finished
+from .._codec.results import Finished, OperationFacts
 from .._codec.run_request import prepare_run
 from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
 from .._install import InstallOperation
+from .._protocol_tables import INVENTORY_OPT_INS, RUN_OPT_INS
 from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, SubAgents, _Inventory, _as_error, _status_of
 from .._session_events import SessionFailure, SessionResult
 from .._settings import Settings, read_chat, read_run
@@ -30,8 +31,10 @@ _DEADLINE_TOKEN = 1.2345678901234567e300
 _DEADLINE_KEY = b'"deadline_seconds":'
 _TOKEN_TEXT = _DEADLINE_KEY + repr(_DEADLINE_TOKEN).encode()
 @dataclass(frozen=True, slots=True)
-class RunOperation:
+class RunOperation(OperationFacts):
     """One run: its frame, its inbound checks and its synthesized results."""
+
+    opt_ins = RUN_OPT_INS
 
     run_id: str
     request: RunRequest
@@ -167,7 +170,7 @@ def _host_relative(program: str | None, host_cwd: str | OSError | None) -> str |
 
 
 @dataclass(frozen=True, slots=True)
-class InventoryOperation:
+class InventoryOperation(OperationFacts):
     """One provider inventory, always answered with the codex and claude entries."""
 
     include_usage: bool
@@ -175,6 +178,10 @@ class InventoryOperation:
     executables: Mapping | None = None
     operation: str | None = None
     include_models: bool = False
+
+    @property
+    def opt_ins(self) -> tuple[str, ...]:
+        return INVENTORY_OPT_INS.get(self.operation, ())
 
     @property
     def budget(self) -> object:
@@ -198,7 +205,7 @@ class InventoryOperation:
 
 
 @dataclass(frozen=True, slots=True)
-class SessionOperation:
+class SessionOperation(OperationFacts):
     """The session handshake and its distinct terminal result."""
 
     session_ref: str

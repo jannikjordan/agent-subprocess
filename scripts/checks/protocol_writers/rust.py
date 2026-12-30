@@ -38,6 +38,7 @@ def render(data: dict, model) -> str:
     lines.append(f"pub(crate) const COMPACTION_PLACES: usize = {model.load('common')['x-limits']['compaction_places']};")
     lines.append(f"pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = {rust_str(model.load('common')['x-image-cleanup-message'])};")
     lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in model.load(schema)[table].items()]
+    lines.append(f"pub(crate) const MODEL_OPERATION: &str = {rust_str(feature_tables.model_operation(model.load))};")
     images = model.load("run")["properties"]["images"]
     for name, key in (("MAX_IMAGE_BYTES", "x-decoded-bytes"), ("MAX_IMAGE_COUNT", "maxItems"),
                       ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):

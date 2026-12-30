@@ -76,29 +76,37 @@ impl Provider {
         }
     }
 
+    /// Windows names are case-insensitive.
+    pub(crate) fn is_store_variable(self, name: &OsStr) -> bool {
+        is_name(name, self.store_variable())
+    }
+
+    /// The folder `env` sets for this provider. An empty value counts as unset.
+    pub(crate) fn configured_folder(self, env: &[(OsString, OsString)]) -> Option<OsString> {
+        variable(env, self.store_variable())
+    }
+
+    /// The folder of the CLI's state file: the one the app set, else beside
+    /// Claude's default store, and Codex's store itself.
+    pub(crate) fn state_folder<'a>(self, configured: Option<&'a Path>, store: &'a Path) -> Option<&'a Path> {
+        configured.or_else(|| match self {
+            Self::Codex => Some(store),
+            Self::Claude => store.parent(),
+        })
+    }
+
     /// Locate the native store from the environment and cwd used to launch the CLI.
     pub(crate) fn store(self, env: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
-        let variable = self.store_variable();
         let directory = match self {
             Self::Claude => ".claude",
             Self::Codex => ".codex",
         };
-        let get = |name: &str| {
-            env.iter()
-                .rfind(|(key, _)| {
-                    if cfg!(windows) {
-                        key.eq_ignore_ascii_case(OsStr::new(name))
-                    } else {
-                        key == name
-                    }
-                })
-                .map(|(_, value)| value.clone())
-                .filter(|value| !value.is_empty())
-        };
+        let get = |name: &str| variable(env, name);
         // Codex 0.175.0 reads CODEX_HOME with std::env::var and ignores non-Unicode values.
         // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/home-dir/src/lib.rs
-        let configured =
-            get(variable).filter(|path| self != Self::Codex || path.to_str().is_some());
+        let configured = self
+            .configured_folder(env)
+            .filter(|path| self != Self::Codex || path.to_str().is_some());
         let path = match configured {
             Some(path) => path.into(),
             None => self.store_home(&get)?.join(directory),
@@ -128,6 +136,22 @@ impl Provider {
         };
         home.or_else(|| platform::known_folder(&FOLDERID_Profile))
     }
+}
+
+fn is_name(key: &OsStr, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
+}
+
+/// The last nonempty value of `name` in a launch environment.
+fn variable(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    env.iter()
+        .rfind(|(key, _)| is_name(key, name))
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

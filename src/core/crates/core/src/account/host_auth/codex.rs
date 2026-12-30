@@ -201,9 +201,7 @@ impl Context {
         let explicit_home = configured.is_some();
         let host_cwd = std::env::current_dir()?;
         if let Some(home) = configured {
-            if home.to_str().is_none() {
-                return Err(Failure::unsupported("CODEX_HOME must be valid Unicode.").into());
-            }
+            crate::account::folder::require_unicode(Provider::Codex, &home)?;
             env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
             env.push(("CODEX_HOME".into(), home));
         }
@@ -223,7 +221,7 @@ impl Context {
                     }
                     store
                         .bind(false, !explicit_home && action == Action::Status)
-                        .map_err(|_| Failure::unsupported("The Codex credential store could not be bound."))
+                        .map_err(|_| crate::account::folder::unbound(Provider::Codex))
                 }
             },
         );

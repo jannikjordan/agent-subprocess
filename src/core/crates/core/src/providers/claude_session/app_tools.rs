@@ -183,7 +183,8 @@ async fn prepare(
     )
     .await?;
     let env = process::restricted_environment();
-    let store = Store::new(Provider::Claude, Provider::Claude.store(&env, cwd));
+    let store = crate::account::folder::bound_store(Provider::Claude)
+        .unwrap_or_else(|| Store::new(Provider::Claude, Provider::Claude.store(&env, cwd)));
     let binding = store.clone();
     let bind = process::bounded_fs(
         hook_label!("app-tools-store-bind"),

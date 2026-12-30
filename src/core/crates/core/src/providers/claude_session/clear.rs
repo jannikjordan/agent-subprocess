@@ -8,8 +8,8 @@
 
 use super::*;
 
-/// Sub-agents and their spawning calls kept by name in one generation, and the
-/// retired ones of the whole chat.
+/// Sub-agents, their runs and their spawning calls kept by name in one
+/// generation, and the retired agents and runs of the whole chat.
 const AGENTS: usize = 4096;
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -46,7 +46,7 @@ pub(super) struct Cleared {
     /// The runs of the tasks of this generation, and of earlier ones.
     runs: HashSet<String>,
     retired_runs: HashSet<String>,
-    /// This generation had more tasks or calls than are kept by name.
+    /// This generation had more tasks, runs or calls than are kept by name.
     overflowed: bool,
     /// The agents of earlier generations that Claude was told to stop.
     stopping: HashSet<String>,
@@ -55,6 +55,17 @@ pub(super) struct Cleared {
 /// The ID of the request that stops an agent left behind.
 fn stop_id(task: &str) -> String {
     format!("clear-{task}")
+}
+
+/// Keep one name of this generation, or note that there are too many.
+fn keep(set: &mut HashSet<String>, overflowed: &mut bool, id: &Value) {
+    match id.as_str() {
+        Some(id) if set.len() < AGENTS => {
+            set.insert(id.to_owned());
+        }
+        Some(id) => *overflowed |= !set.contains(id),
+        None => {}
+    }
 }
 
 impl Cleared {
@@ -92,14 +103,23 @@ impl Cleared {
         self.stopping.remove(&task).then_some(task)
     }
 
+    /// Whether the frame names a run of a session that a reset left, whatever
+    /// its origin says it is.
+    pub(super) fn left_run(&self, frame: &Value) -> bool {
+        frame["origin"]["runId"]
+            .as_str()
+            .is_some_and(|run| self.retired_runs.contains(run))
+    }
+
     fn is_retired_session(&self, id: Option<&str>) -> bool {
         id.is_some_and(|id| self.sessions.contains(id))
     }
 
     /// Whether the frame is agent activity that no start of this generation
-    /// proves. Before the first reset everything is of this generation.
-    /// `ends_turn` marks the result of a turn of the CLI's own that is open.
-    fn is_unproven(&self, frame: &Value, ends_turn: bool) -> bool {
+    /// proves. Before the first reset everything is of this generation. A
+    /// result of a left run passes in the current session alone: the
+    /// attribution decides it first.
+    fn is_unproven(&self, frame: &Value, native: Option<&str>) -> bool {
         if self.sessions.is_empty() {
             return false;
         }
@@ -110,9 +130,11 @@ impl Cleared {
         let task = frame["task_id"].as_str().filter(|_| frame["type"] == "system");
         let parent = frame["parent_tool_use_id"].as_str();
         let of_old_agent = frame["agent_id"].as_str().is_some_and(|agent| self.retired.contains(agent));
-        let run = frame["origin"]["runId"].as_str().filter(|_| !ends_turn);
         of_old_agent
-            || run.is_some_and(|run| self.retired_runs.contains(run))
+            || self.left_run(frame)
+                && (frame["type"] != "result"
+                    || native.is_none()
+                    || frame["session_id"].as_str() != native)
             || asker.is_some_and(|agent| !self.started.contains(agent))
             || task.is_some_and(|task| {
                 self.retired.contains(task)
@@ -127,22 +149,10 @@ impl Cleared {
         if replayed || native.is_none() || frame["session_id"].as_str() != native {
             return;
         }
-        let mut keep = |calls: bool, id: &Value| {
-            let set = if calls { &mut self.calls } else { &mut self.started };
-            match id.as_str() {
-                Some(id) if set.len() < AGENTS => {
-                    set.insert(id.to_owned());
-                }
-                Some(id) => self.overflowed |= !set.contains(id),
-                None => {}
-            }
-        };
         if frame["subtype"] == "task_started" {
-            keep(false, &frame["task_id"]);
-            keep(true, &frame["tool_use_id"]);
-            if let Some(run) = frame["run_id"].as_str().filter(|_| self.runs.len() < AGENTS) {
-                self.runs.insert(run.to_owned());
-            }
+            keep(&mut self.started, &mut self.overflowed, &frame["task_id"]);
+            keep(&mut self.calls, &mut self.overflowed, &frame["tool_use_id"]);
+            keep(&mut self.runs, &mut self.overflowed, &frame["run_id"]);
         }
         let assistant = frame["type"] == "assistant";
         let blocks = frame["message"]["content"].as_array().filter(|_| assistant);
@@ -150,14 +160,14 @@ impl Cleared {
             if block["type"] == "tool_use"
                 && block["name"].as_str().is_some_and(agents::is_spawn_tool)
             {
-                keep(true, &block["id"]);
+                keep(&mut self.calls, &mut self.overflowed, &block["id"]);
             }
         }
     }
 
     /// What `frame` may do; `native` is the ID of the current session. Entries
     /// of a task list that nothing proves are taken out.
-    fn admit(&mut self, frame: &mut Value, native: Option<&str>, closing: bool, ends_turn: bool) -> Admission {
+    fn admit(&mut self, frame: &mut Value, native: Option<&str>, closing: bool) -> Admission {
         let kind = frame["type"].as_str();
         let request = kind == Some("control_request");
         let refused = if request { Admission::Deny } else { Admission::Drop };
@@ -172,7 +182,7 @@ impl Cleared {
                 _ => Admission::Hold,
             };
         }
-        if self.is_unproven(frame, ends_turn) {
+        if self.is_unproven(frame, native) {
             return refused;
         }
         self.record(frame, native);
@@ -192,7 +202,10 @@ impl Cleared {
     /// be remembered; `old` is no current session then either.
     fn accept(&mut self, old: &str) -> Result<()> {
         self.sessions.insert(old.to_owned());
-        if self.overflowed || self.retired.len() + self.started.len() > AGENTS {
+        if self.overflowed
+            || self.retired.len() + self.started.len() > AGENTS
+            || self.retired_runs.len() + self.runs.len() > AGENTS
+        {
             return Err(Failure::unsupported(
                 "The chat started too many sub-agents to be cleared.",
             )
@@ -253,8 +266,7 @@ impl Connection<'_> {
                 return Err(codec::invalid().into());
             }
         }
-        let ends_turn = kind == Some("result") && self.turns.cli_turn().is_some();
-        match self.cleared.admit(frame, self.native_id.as_deref(), closing, ends_turn) {
+        match self.cleared.admit(frame, self.native_id.as_deref(), closing) {
             Admission::Pass => return Ok(false),
             Admission::Hold => {
                 if self.deferred.len() >= CONTROL_QUEUE {
@@ -367,12 +379,12 @@ mod tests {
     }
 
     fn admit(cleared: &mut Cleared, frame: Value) -> Admission {
-        cleared.admit(&mut frame.clone(), Some("new"), false, false)
+        cleared.admit(&mut frame.clone(), Some("new"), false)
     }
 
     fn cleared_once() -> Cleared {
         let mut cleared = Cleared::default();
-        cleared.admit(&mut started("before", "old"), Some("old"), false, false);
+        cleared.admit(&mut started("before", "old"), Some("old"), false);
         cleared.accept("old").unwrap();
         cleared.attesting();
         cleared.settled();
@@ -405,7 +417,7 @@ mod tests {
         assert_eq!(admit(&mut cleared, child("call-live")), Admission::Pass);
         let mut listed = json!({"type":"system", "subtype":"background_tasks_changed",
             "session_id":"new", "tasks":[{"task_id":"ghost"}, {"task_id":"live"}]});
-        assert_eq!(cleared.admit(&mut listed, Some("new"), false, false), Admission::Pass);
+        assert_eq!(cleared.admit(&mut listed, Some("new"), false), Admission::Pass);
         assert_eq!(listed["tasks"], json!([{"task_id":"live"}]));
     }
 
@@ -421,9 +433,33 @@ mod tests {
             assert_eq!(admit(&mut cleared, frame.clone()), Admission::Hold);
         }
         assert_eq!(admit(&mut cleared, stale), Admission::Drop);
-        assert_eq!(cleared.admit(&mut text.clone(), None, true, false), Admission::Drop);
+        assert_eq!(cleared.admit(&mut text.clone(), None, true), Admission::Drop);
         assert_eq!(admit(&mut cleared, asked("any")), Admission::Deny);
         assert_eq!(admit(&mut cleared, answered), Admission::Pass);
+    }
+
+    #[test]
+    fn a_reset_that_cannot_remember_every_retired_run_ends_the_chat() {
+        // One task and call, so that only the runs pass a bound.
+        let run = |cleared: &mut Cleared, task: &str, number: usize| {
+            let mut frame = started(task, "new");
+            frame["run_id"] = json!(format!("run-{number}"));
+            admit(cleared, frame);
+        };
+        let mut cleared = Cleared::default();
+        for number in 0..=AGENTS {
+            run(&mut cleared, "task", number);
+        }
+        assert!(cleared.accept("old").is_err());
+        // Nor across two resets.
+        let mut cleared = Cleared::default();
+        run(&mut cleared, "first", 0);
+        cleared.accept("old").unwrap();
+        cleared.settled();
+        for number in 1..=AGENTS {
+            run(&mut cleared, "second", number);
+        }
+        assert!(cleared.accept("newer").is_err());
     }
 
     #[test]

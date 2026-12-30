@@ -37,12 +37,16 @@ pub(crate) async fn prepare(
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
     let profiles = ProfileDirectory::new()?;
-    let environment = isolated_claude_environment(&profiles);
+    let folder = crate::account::folder::environment(Provider::Claude, stop, startup)
+        .await
+        .map_err(Error::into_failure)?;
+    let environment = process::CHILD_ENVIRONMENT
+        .sync_scope(folder.environment.clone(), || isolated_claude_environment(&profiles));
     crate::run::operation::check_executable(request.executable.as_deref())?;
     let prepared = process::CHILD_ENVIRONMENT
         .scope(
             environment.clone(),
-            super::prepare(
+            folder.keep(super::prepare(
                 Provider::Claude,
                 Route::Session,
                 &request.selection,
@@ -52,7 +56,7 @@ pub(crate) async fn prepare(
                 Path::new(&request.cwd),
                 stop,
                 startup,
-            ),
+            )),
         )
         .await
         .map_err(Error::into_failure)?;

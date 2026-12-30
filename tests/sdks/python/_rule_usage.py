@@ -33,7 +33,8 @@ def _codex(workspace: Path, used: int) -> dict:
               "origins": {}}
     window = {"windowDurationMins": 10080, "usedPercent": used, "resetsAt": 1_950_000_000}
     script = [
-        *_rpc(1, "initialize", {}), {"expect": {"method": "initialized"}},
+        *_rpc(1, "initialize", {"codexHome": str(workspace.parent / "home" / ".codex")}),
+        {"expect": {"method": "initialized"}},
         *_rpc(2, "account/read", account), *_rpc(3, "getAuthStatus", auth), *_rpc(4, "config/read", config),
         *_rpc(5, "config/read", config), *_rpc(6, "account/read", account),
         *_rpc(7, "account/rateLimits/read",
@@ -83,8 +84,10 @@ def _signed_in(root: Path, used: int):
     (home / ".claude.json").write_text(
         json.dumps({"oauthAccount": _STORED_ACCOUNT, "cachedUsageUtilization": cached}), "utf-8")
     elsewhere = str(home / "conflicting")
-    with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": elsewhere,
+    with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home),
                                  "ANTHROPIC_CONFIG_DIR": elsewhere, "ANTHROPIC_PROFILE": "conflicting"}):
+        # The record lies beside the default store.
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         yield home
 
 

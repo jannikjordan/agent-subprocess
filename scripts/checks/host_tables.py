@@ -35,12 +35,67 @@ def sign_in_kinds(load) -> dict:
     return load("auth-event")["x-sign-in-kinds"]
 
 
+def event_kinds(load) -> dict:
+    """The kinds of event each sign-in method may send: its own challenge and the kinds that are
+    no method's challenge. None is an operation without a method, which has only the latter."""
+    kinds = sign_in_kinds(load)
+    events = dict.fromkeys(frame["properties"]["kind"]["const"] for frame in load("auth-event")["oneOf"])
+    methods = load("auth")["$defs"]["method"]["enum"]
+    challenges = set(kinds.values())
+    if set(kinds) != set(methods) or not challenges <= events.keys() or len(challenges) != len(kinds):
+        raise ValueError("x-sign-in-kinds must name a distinct event kind of each sign-in method")
+    progress = tuple(kind for kind in events if kind not in challenges)
+    return {None: progress, **{method: (*progress, kinds[method]) for method in methods}}
+
+
+def timeout_codes(load) -> tuple:
+    """The error codes of a sign-in that carry the route's timeout hint."""
+    auth = load("auth")
+    code = auth["x-auth-timeout-code"]
+    if code not in auth["$defs"]["error_code"]["enum"]:
+        raise ValueError(f"x-auth-timeout-code is no sign-in error code: {code}")
+    return (code,)
+
+
 def gui_progress(load) -> dict:
     """The route and sequence of the native GUI start event."""
     kinds = sign_in_kinds(load)
     (event,) = [frame["properties"] for frame in load("auth-event")["oneOf"]
                 if frame["properties"]["kind"]["const"] == kinds["gui"]]
     return {(event["provider"]["const"], "gui"): event["sequence"]["const"]}
+
+
+def _transport_facts(load) -> list[str]:
+    """How an SDK ends the core of a sign-in operation."""
+    auth = load("auth")
+    facts = auth.get("x-auth-transport")
+    keys = {"kill_core_at_expiry", "trace_frames", "unverifiable_cleanup_routes"}
+    if not isinstance(facts, dict) or facts.keys() != keys:
+        raise ValueError(f"x-auth-transport must contain exactly {sorted(keys)}; got {facts!r}")
+    for key in ("kill_core_at_expiry", "trace_frames"):
+        if not isinstance(facts[key], bool):
+            raise ValueError(f"x-auth-transport {key} must be a boolean")
+    routes = facts["unverifiable_cleanup_routes"]
+    if not isinstance(routes, list) or not routes:
+        raise ValueError("x-auth-transport unverifiable_cleanup_routes must be a nonempty list")
+    providers = load("common")["$defs"]["provider"]["enum"]
+    methods = auth["$defs"]["method"]["enum"]
+    unverifiable = {}
+    for route in routes:
+        if (not isinstance(route, list) or len(route) != 2
+                or route[0] not in providers or route[1] not in methods):
+            raise ValueError(f"x-auth-transport unverifiable_cleanup_routes has an unknown route: {route!r}")
+        pair = tuple(route)
+        if pair in unverifiable:
+            raise ValueError(f"x-auth-transport unverifiable_cleanup_routes has a duplicate route: {route!r}")
+        unverifiable[pair] = True
+    return [
+        "# Whether a sign-in's core is killed at watchdog expiry, and whether its frames may be traced.",
+        f"AUTH_KILL_CORE_AT_EXPIRY = {facts['kill_core_at_expiry']!r}",
+        f"AUTH_TRACE_FRAMES = {facts['trace_frames']!r}",
+        "# (provider, sign-in method) of each route whose cleanup no result of the SDK can verify.",
+        f"AUTH_UNVERIFIABLE_CLEANUP = {unverifiable!r}",
+    ]
 
 
 def addresses(load) -> tuple[dict, dict]:
@@ -112,11 +167,11 @@ def _frozen(members: list) -> str:
 
 
 def _member_lines(load) -> list[str]:
-    """The sign-in challenge of each method, and the members an installer answer may name."""
+    """The sign-in events of each method, and the members an installer answer may name."""
     definitions = load("install-cli")["$defs"]
     remedies = definitions["result"]["properties"]["remedy"]["enum"]
     return [
-        f"AUTH_SIGN_IN_KINDS = {sign_in_kinds(load)!r}",
+        f"AUTH_EVENT_KINDS = {event_kinds(load)!r}",
         f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
         f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
         f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",
@@ -144,11 +199,15 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         f"AUTH_TIMEOUT_REQUIRES_GUI = {progress!r}",
+        f"AUTH_TIMEOUT_CODES = {timeout_codes(load)!r}",
         f"AUTH_GUI_PROGRESS = {gui_progress(load)!r}",
+        *_transport_facts(load),
         f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",
         f"AUTH_CODE_UNCONFIRMED = {code_sign_in(load)['code']['unconfirmed']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
         f"INSTALL_SOURCES = {sources!r}",
+        "# The pages an installer or update result may name: none, or the provider's own.",
+        f"INSTALL_SETUP_PAGES = { {name: (None, setup) for name, (_, setup) in sources.items()}!r}",
         *_member_lines(load),
     ]
 
@@ -156,7 +215,8 @@ def python_lines(load, pointer) -> list[str]:
 def rust_lines(load, pointer, rust_str) -> list[str]:
     """The core's constants of the same tables."""
     rows = ", ".join(f"({', '.join(map(rust_str, row[:3]))}, {str(row[3]).lower()})" for row in timeout_hints(load, pointer))
-    lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[{rows}];"]
+    lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[{rows}];",
+             f"pub(crate) const AUTH_TIMEOUT_CODES: &[&str] = &[{', '.join(map(rust_str, timeout_codes(load)))}];"]
     codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
     lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
     for name, values in _installer_codes(load).items():

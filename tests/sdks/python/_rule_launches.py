@@ -14,7 +14,7 @@ from pathlib import Path
 import test_native_sessions as scripts
 from _rule_answers import UNLISTED_MODELS, error_fields, settle, tracked
 from _rule_usage import _codex as usage_dialogue
-from _rule_values import _CLAUDE_ACCOUNT, CASES, CODEX_ACCOUNT, request_fields, values
+from _rule_values import _CLAUDE_ACCOUNT, CASES, CODEX_ACCOUNT, request_fields, unreported, values
 from _rule_values import scenario as provider_scenario
 from _scenarios import install_fake, open_observations, wait_until, write_scenario
 from agent_subprocess import (
@@ -453,13 +453,15 @@ def _scenario_of(recorder, operation: str, provider: str, base_name: str, fields
     # A run without a configured profile asks the CLI once; the others hold a dialogue.
     permissions = fields.get("permissions", "prompt_only" if operation == "run" else "user_cli")
     if permissions in ("prompt_only", "workspace_read"):
+        if fields.get("max_used_percent"):
+            return unreported(provider, CASES["clis"]["current"])
         return provider_scenario(provider, CASES["clis"]["current"])
     if permissions == "app_tools":
         apps = fields.get("app_tools")
         # The app dialogue names one server, its one tool and no native tool. Other app
         # settings end at the first control request: their launch is what differs.
         if not (isinstance(apps, AppToolsConfig) and tuple(apps.allowed_tools) == ("ping",) and not apps.native_tools):
-            return provider_scenario(provider, CASES["clis"]["current"])
+            return unreported(provider, CASES["clis"]["current"])
         scenario = _claude(recorder, "manual")
         scenario["session"] = {"allow_unexpected": True, "script": _app_script(recorder.workspace)}
         return scenario

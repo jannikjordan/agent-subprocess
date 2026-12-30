@@ -37,6 +37,30 @@ pub(crate) async fn check_account(
     })
 }
 
+/// Compare the home that App Server reports with the folder the app set.
+pub(super) async fn verify_codex_home(
+    reported: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    let Some(store) = crate::account::folder::launched_store(Provider::Codex) else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(reported.ok_or_else(unverified)?);
+    crate::system::process::before_stop(
+        crate::system::process::bounded_fs(
+            "codex-reported-store",
+            deadline,
+            "The Codex credential store could not be verified.",
+            move || store.verify_reported(&path),
+        ),
+        stop,
+        deadline,
+    )
+    .await??;
+    Ok(())
+}
+
 async fn check_codex(
     argv: &[OsString],
     cwd: &Path,
@@ -50,11 +74,13 @@ async fn check_codex(
         initialized: false,
         include_usage,
         api_key: false,
+        answered: false,
         plan: None,
         limits: Vec::new(),
+        home: None,
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
-    let code = match run_control_probe(
+    let code = run_control_probe(
         &probe,
         cwd,
         &mut account,
@@ -62,8 +88,13 @@ async fn check_codex(
         stop,
         deadline,
     )
-    .await
-    {
+    .await;
+    // Before any account reading counts, signed out and API key included: the CLI
+    // must have used the folder the app set.
+    if account.answered {
+        verify_codex_home(account.home.as_deref(), stop, deadline).await?;
+    }
+    let code = match code {
         Ok(code) => code,
         Err(error) => {
             if account.api_key && error.code() == Some("subscription_required") {
@@ -192,7 +223,9 @@ pub(super) async fn claude_account_with(
     } else {
         object(&status, &CLAUDE_STATUS)?
     };
-    if let Some(store) = bound_store {
+    // A run must show that the CLI used the folder the app set, as sign-in does.
+    let launched = crate::account::folder::launched_store(Provider::Claude);
+    if let Some(store) = bound_store.or(launched.as_ref()) {
         let path = data
             .get("configDirectory")
             .and_then(Value::as_str)
