@@ -75,12 +75,8 @@ impl CheckFrame {
         })
     }
 
-    /// A refused run is its own result, a refused chat a session failure.
+    /// Refused as a result, as admission refuses a run and a chat.
     fn local_refusal(&self, local: &Result<LocalOnly, Failure>) -> Option<Refusal> {
-        let raise_as = match self.operation {
-            Operation::Run => RaiseAs::Result,
-            Operation::Chat => RaiseAs::Session,
-        };
         let failure = match local {
             Err(failure) => failure.clone(),
             // Without a provider the rules of the settings refuse.
@@ -89,7 +85,7 @@ impl CheckFrame {
                 local_only::check(*local, provider, self.asked_of_the_table()).err()?
             }
         };
-        Some(Refusal { raise_as, failure })
+        Some(Refusal { raise_as: RaiseAs::Result, failure })
     }
 
     fn asked_of_the_table(&self) -> local_only::Operation {

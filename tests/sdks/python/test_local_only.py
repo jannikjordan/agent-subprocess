@@ -105,7 +105,8 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             asked = (entry.feature_status(operation="run"), entry.feature_status(selected=("reports",)),
                      entry.feature_status(operation="run", selected=("max_turns",)))
             for statuses in asked:
-                self.assertEqual({(status.code, status.message) for status in statuses},
+                # The row `interactive` stands for a chat, which is refused for its own rule.
+                self.assertEqual({(status.code, status.message) for status in statuses if status.name != "interactive"},
                                  {(CODE, result.error.message)})
         self.assert_nothing_started()
 
