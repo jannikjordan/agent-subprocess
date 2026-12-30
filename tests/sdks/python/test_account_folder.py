@@ -46,8 +46,11 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         scenario["record_env"] = [*VARIABLES.values(), "ANTHROPIC_CONFIG_DIR"]
         if provider == "claude":
             account = scenario.setdefault("account", {"result": _CLAUDE_ACCOUNT})
-            account["result"] = {key: value for key, value in account["result"].items() if key != "configDirectory"}
-            account["report_config_dir"] = True
+            # A CLI reports the folder it was given, else its default one.
+            result = {key: value for key, value in account["result"].items() if key != "configDirectory"}
+            if not os.environ.get(VARIABLES["claude"]):
+                result["configDirectory"] = str(Path(os.environ.get("HOME", "")) / FOLDERS["claude"])
+            account.update(result=result, report_config_dir=True)
         binary = self.binaries[provider]
         if binary.exists():
             write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario,
@@ -133,7 +136,8 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         apps = self.app_tools()
         run = self.run_request("claude", "app_tools", app_tools=apps)
         yield "claude", "app tool run", app, lambda: self.run_to_end(run)
-        opened = SessionRequest("claude", str(self.workspace), permissions="app_tools", app_tools=apps)
+        opened = SessionRequest("claude", str(self.workspace), permissions="app_tools", app_tools=apps,
+                                session="ephemeral")
         yield "claude", "app tool chat", app, lambda: self.chat(opened)
         for provider in VARIABLES:
             if provider == "claude":
@@ -186,6 +190,7 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                     self.script(provider, scenario)
                     result, rows = await self.recorded(provider, call)
                     self.assertNotIsInstance(result, Exception)
+                    self.assertIsNone(getattr(result, "error", None))
                     self.assert_folder(rows, provider, None, name)
 
     async def restricted_calls(self, provider):
@@ -272,7 +277,8 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                 request = self.run_request(provider, "prompt_only")
                 result, rows = await self.recorded(provider, lambda: self.run_to_end(request))
                 self.assertIsNotNone(result.error)
-                self.assertEqual(result.error.code, "auth_check_failed")
+                self.assertEqual((result.error.code, result.error.message),
+                                 ("core_error", "The provider reported a different session store."))
                 self.assertNotIn("run", [row["kind"] for row in rows])
 
     async def test_the_folder_changes_no_isolation_flag_and_no_private_profile(self):
