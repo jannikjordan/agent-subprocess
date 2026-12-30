@@ -2,4 +2,5 @@
 
 pub(crate) mod claims;
 pub mod platform;
+pub(crate) mod policy;
 pub(crate) mod process;
