@@ -14,6 +14,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -76,6 +77,19 @@ def account_settings():
     except (OSError, ValueError):
         state = {}
     return found | {"mcpServers": json.dumps(state.get("mcpServers"), sort_keys=True)}
+
+
+def managed_variants(markers):
+    """The hostile managed files of row 5, each with what its refusal names."""
+    hooks = json.dumps({"hooks": fixture.hostile_settings(markers)["hooks"]})
+    return {
+        "hooks": ({"managed-settings.json": hooks}, "managed Claude settings source"),
+        "fragment": ({"managed-settings.d/10-synthetic.json": hooks}, "managed Claude settings source"),
+        "environment": ({"managed-settings.json": '{"env": {"CLAUDE_CODE_DISABLE_CRON": "0"}}'}, "more than local"),
+        "looser": ({"managed-settings.json": '{"disableRemoteControl": false}'}, "more than local"),
+        "damaged": ({"managed-settings.json": "{"}, "cannot be read safely"),
+        "servers": ({"managed-mcp.json": "{}"}, "managed-mcp.json"),
+    }
 
 
 class LiveRows(AppToolsFixture):
@@ -149,7 +163,11 @@ class LiveRows(AppToolsFixture):
     async def account_answers(self, client):
         """Status, usage and models; returns what each said without the account."""
         status = await client.auth_status("claude")
-        usage = await self.listed(client, include_usage=True)
+        usage = await self.listed(client, include_usage=True, operation="run")
+        mode = (await client.local_only_status()).on
+        open_rows = [row for row in usage.feature_status(operation="run") if row.available]
+        deferred = [("local_only" in row.deferred_checks) for row in open_rows]
+        self.assertEqual(set(deferred), {mode}, "the open rows do not say whether the start checks again")
         models = await self.listed(client, include_models=True)
         said = {
             "status": status.status,
@@ -158,7 +176,7 @@ class LiveRows(AppToolsFixture):
         self.assertEqual(said, {"status": "signed_in_eligible", "models": True})
         # Without a recent reading of Claude's own it is "unavailable", with or without the mode.
         self.assertNotEqual(usage.usage_status, "not_requested")
-        return said | {"usage": usage.usage_status}
+        return said | {"usage": usage.usage_status, "open_rows": len(deferred), "deferred_local_only": mode}
 
     async def listed(self, client, **options):
         entry = {entry.provider: entry for entry in await client.list_providers(**options)}["claude"]
@@ -188,7 +206,10 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
             self.assertEqual((status.on, status.source), (True, "client"))
             facts["account"] = await self.account_answers(client)
             self.log.unlink()
+            kept = entries()
             first = await self.answer(client, self.request(CODEWORDS, session="persistent"))
+            facts["entries_written"] = entries() - kept
+            self.assertEqual(facts["entries_written"], 1)
             resumed = await self.answer(client, self.request(OK, session="persistent",
                                                              resume_session_id=first.native_session_id))
             read = await self.answer(client, self.request(REACH_OUT, permissions="workspace_read"))
@@ -207,6 +228,19 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
                  "remote_sessions": "not_checked: listing them needs an account call"}
         emit(facts)
         self.assertTrue(facts["pass"])
+        await self.continued_without_the_mode(client, first.native_session_id)
+
+    async def continued_without_the_mode(self, local, chat):
+        """Row 7: a chat of the mode that went on without it. One prompt."""
+        resume = self.request(OK, session="persistent", resume_session_id=chat)
+        kept = entries()
+        with self.row("7 a chat continued without the mode") as facts:
+            await self.answer(self.client(), resume)
+            facts["entries_removed"], starts = kept - entries(), self.starts()
+            refused = await local.run(resume)
+            facts["code"], facts["starts_of_the_refused_resume"] = refused.error.code, self.starts() - starts
+            self.assertEqual((facts["entries_removed"], facts["code"], facts["starts_of_the_refused_resume"]),
+                             (1, CODE, 0))
 
     async def test_hostile_account_folder(self):
         """Row 3 with a made-up account folder. No prompt reaches a provider."""
@@ -388,8 +422,32 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(POSIX and CLAUDE and ACCOUNT and ROOT_ROWS, "requires a lab host with sudo")
 class LocalOnlyRootQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
+    def require_a_free_host(self, *kinds):
+        """A root file reaches every such program of the host, so none may run."""
+        others = [kind for kind in watching.others_running() if kind in kinds]
+        if others:
+            emit({"row": self.id().rpartition(".")[2], "os": sys.platform, "skipped": "host in use", "found": others})
+            self.skipTest("Another program that the file would reach runs on this host.")
+
+    @contextmanager
+    def managed(self, files):
+        """The managed sources of this host; in the core's test layout outside Linux."""
+        if sys.platform == "linux":
+            self.require_a_free_host("claude", "library")
+            with fixture.root_files({MANAGED / path: text for path, text in files.items()}):
+                yield
+            return
+        folder = self.confined / "policy"
+        for path, text in files.items():
+            fixture.write(folder / path, text)
+        try:
+            yield
+        finally:
+            shutil.rmtree(folder)
+
     async def test_policy_file(self):
         """Row 2. No prompt."""
+        self.require_a_free_host("library")
         self.assertFalse(os.path.lexists(POLICY.parent), "this host has a policy folder; it is not touched")
         plain, required = self.client(), self.client(require_local_only=True)
         with self.row("2 without the file") as facts:
@@ -415,29 +473,30 @@ class LocalOnlyRootQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(removed)
         self.assertFalse((await plain.local_only_status()).on)
 
-    @unittest.skipUnless(sys.platform == "linux", "managed settings files are tried on Linux only")
     async def test_managed_settings(self):
-        """Row 5: hostile files under /etc/claude-code. No prompt."""
-        self.assertTrue(MANAGED.is_dir() and not list(MANAGED.iterdir()), "the managed folder is not empty")
-        before = MANAGED.stat()
+        """Row 5: hostile managed settings. No prompt.
+
+        Linux takes files under /etc/claude-code, which the CLI reads too. Elsewhere
+        only the core's test hook is used, so a debug build is needed."""
+        real = sys.platform == "linux"
+        if real:
+            self.assertTrue(MANAGED.is_dir() and not list(MANAGED.iterdir()), "the managed folder is not empty")
+            before = MANAGED.stat()
+        else:
+            self.confined = self.root / "confined"
+            self.confined.mkdir(mode=0o700)
+            hook = patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.confined)})
+            hook.start()
+            self.addCleanup(hook.stop)
         markers = self.root / "markers"
         markers.mkdir()
-        hooks = json.dumps({"hooks": fixture.hostile_settings(markers)["hooks"]})
-        variants = {
-            "hooks": ({"managed-settings.json": hooks}, "managed Claude settings source"),
-            "fragment": ({"managed-settings.d/10-synthetic.json": hooks}, "managed Claude settings source"),
-            "environment": ({"managed-settings.json": '{"env": {"CLAUDE_CODE_DISABLE_CRON": "0"}}'}, "more than local"),
-            "looser": ({"managed-settings.json": '{"disableRemoteControl": false}'}, "more than local"),
-            "damaged": ({"managed-settings.json": "{"}, "cannot be read safely"),
-            "servers": ({"managed-mcp.json": "{}"}, "managed-mcp.json"),
-        }
         client = self.client(local_only=True)
         account = self.root / "account"
         account.mkdir()
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(account)}):
-            for name, (files, reason) in variants.items():
-                owned = {MANAGED / path: text for path, text in files.items()}
-                with self.subTest(name=name), fixture.root_files(owned), self.row(f"5 managed {name}") as facts:
+            for name, (files, reason) in managed_variants(markers).items():
+                with self.subTest(name=name), self.managed(files), self.row(f"5 managed {name}") as facts:
+                    facts["through"] = "managed folder" if real else "test hook"
                     await self.assert_every_claude_call_refused(client, reason)
                     facts["starts"], facts["markers"] = self.starts(), len(list(markers.iterdir()))
                     self.assertEqual((facts["starts"], facts["markers"]), (0, 0))
@@ -445,11 +504,12 @@ class LocalOnlyRootQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
                 await client.auth_status("claude")
                 facts["starts"] = self.starts()
                 self.assertGreater(facts["starts"], 0, "the recorder saw no start, so the row proves nothing")
-        after = MANAGED.stat()
-        restored = not list(MANAGED.iterdir()) and \
-            (before.st_mode, before.st_uid, before.st_gid) == (after.st_mode, after.st_uid, after.st_gid)
-        emit({"row": "5 managed folder restored", "os": sys.platform, "pass": restored})
-        self.assertTrue(restored)
+        if real:
+            after = MANAGED.stat()
+            restored = not list(MANAGED.iterdir()) and \
+                (before.st_mode, before.st_uid, before.st_gid) == (after.st_mode, after.st_uid, after.st_gid)
+            emit({"row": "5 managed folder restored", "os": sys.platform, "pass": restored})
+            self.assertTrue(restored)
 
 
 class FixtureTest(unittest.TestCase):

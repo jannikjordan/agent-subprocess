@@ -147,6 +147,27 @@ def mac_sockets(pids):
     return found
 
 
+def others_running():
+    """Programs of any user that a policy or managed file would reach, this
+    process and its parents aside."""
+    rows = {}
+    for line in command("ps", "-axww", "-o", "pid=,ppid=,args=").splitlines():
+        pid, ppid, args = (line.split(None, 2) + [""])[:3]
+        rows[int(pid)] = (int(ppid), args.split())
+    own, pid = set(), os.getpid()
+    while pid in rows and pid not in own:
+        own.add(pid)
+        pid = rows[pid][0]
+    found = []
+    for pid, (_, argv) in rows.items():
+        name = os.path.basename(argv[0]) if argv else ""
+        claude = name == "claude" or any("claude/versions/" in part or "claude-code" in part for part in argv[:2])
+        library = name.startswith("agent-subproces") or any("agent_subprocess" in part for part in argv)
+        if pid not in own and (claude or library):
+            found.append("claude" if claude else "library")
+    return sorted(found)
+
+
 class Watch:
     """Sample this process's descendants while a call runs."""
 
