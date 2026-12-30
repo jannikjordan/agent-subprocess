@@ -18,7 +18,7 @@ from unittest import IsolatedAsyncioTestCase, skipIf
 from unittest.mock import patch
 
 from _binaries import fake_cli, needs_debug_core, real_core
-from _rule_launches import _IMAGE_CASE, _app_script, _app_tools, _claude, _codex
+from _rule_launches import _IMAGE_CASE, _app_script, _app_tools, _claude, _codex, _entries
 from _rule_usage import _RESETS, _STORED_ACCOUNT
 from _rule_usage import _claude as claude_usage
 from _rule_usage import _codex as codex_usage
@@ -27,8 +27,6 @@ from _rule_values import scenario as provider_scenario
 from _scenarios import (
     ScopedCoreTestMixin,
     install_sidecar,
-    launches,
-    open_observations,
     workspace_directory,
     write_scenario,
 )
@@ -106,8 +104,9 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         return result, self.launched(provider)[before:]
 
     def launched(self, provider):
-        path = self.root / f"{provider}.observations.jsonl"
-        return launches(self.root, provider) if path.exists() else []
+        """A close can outrun the fake's last frame, which it records as a failure. What a call
+        returned is asserted on its own, so only the launches count here."""
+        return [entry for entry in _entries(self.root / f"{provider}.observations.jsonl") if "argv" in entry]
 
     def run_request(self, provider, permissions, **fields):
         return RunRequest(provider, str(self.workspace), Prompt.text("Synthetic."), permissions=permissions,
@@ -227,8 +226,7 @@ class AccountFolderTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         for name in ("one", "two", "one"):
             await self.assert_every_call_uses(self.account(name))
         # Windows reports the pipe that the core closes at the end as a failed read of the fake server.
-        with open_observations(self.root / "server.observations.jsonl") as log:
-            servers = [row for row in map(json.loads, log) if "env" in row]
+        servers = [row for row in _entries(self.root / "server.observations.jsonl") if "env" in row]
         self.assertTrue(servers)
         for row in servers:
             self.assertEqual(row["env"], dict.fromkeys(VARIABLES.values()))
