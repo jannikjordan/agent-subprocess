@@ -1031,7 +1031,6 @@ class FeatureTest(unittest.TestCase):
         stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
         stream.use_control_lane()
         stream.accept(dump(HELLO))
-        stream.select_credit(False)
         notice = {"type": "session_event", "session_ref": "r1", "provider": "claude", "sequence": 1,
                   "turn_id": None, "kind": "notice", "data": {"reason": "events_discarded", "count": 1}}
         with mock.patch.object(_inbound, "parse_frame", wraps=parse_frame) as first, \

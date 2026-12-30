@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -13,7 +14,7 @@ from _binaries import fake_cli, fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, checked_steps
 from agent_subprocess import Client, RunRequest, RunEvent, Prompt, _client, _protocol_tables
 from agent_subprocess._transport import locate as _locate
-from agent_subprocess._session_queue import CreditedSessionQueue
+from agent_subprocess._session_queue import SessionQueue
 from agent_subprocess._codec.errors import WireError
 from test_configured_run import RUN, control
 
@@ -101,7 +102,7 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         type="hello",
                         protocol=1,
                         core_version="0.6.0",
-                        features=[*CURRENT, "interactive_event_credit"],
+                        features=list(CURRENT),
                     )
                 },
                 *checked_steps(RUN, True),
@@ -146,7 +147,7 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                 "core.jsonl",
             )
             blocked = asyncio.Event()
-            original = CreditedSessionQueue.offer
+            original = SessionQueue.offer
 
             def observed(queue, *args, **kwargs):
                 try:
@@ -156,20 +157,13 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         blocked.set()
                     raise
 
-            negotiate = _client.Session._negotiate
-
-            def one_frame(run, enabled):
-                negotiate(run, enabled)
-                if enabled:
-                    run._credited_queue._frames = 1
-
             with (
                 patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
                 patch.object(
                     _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
                 ),
-                patch.object(CreditedSessionQueue, "offer", observed),
-                patch.object(_client.Session, "_negotiate", one_frame),
+                patch.object(SessionQueue, "offer", observed),
+                patch.object(_client, "SessionQueue", partial(SessionQueue, frames=1)),
                 patch.object(_protocol_tables, "EVENT_WINDOW_FRAMES", 1),
             ):
                 async with Client().start(
@@ -210,5 +204,4 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         self.assertIsInstance(next(event for event in events if event.kind == "answer_delta"), RunEvent)
                     self.assertEqual(sum(event.kind == "finished" for event in events), 1)
                     self.assertEqual(events[-1].result.status, "cancelled")
-                    self.assertEqual(len(run._control_sizes), 0)
                     await run._transport.closed()

@@ -9,12 +9,13 @@ from unittest.mock import Mock, patch
 from _binaries import fake_cli, needs_debug_core
 from _process_fixture import ProcessHandle, eventually, lock_held
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
-from _session_cases import BOUND, legacy_event_stream
+from _session_cases import BOUND
 from agent_subprocess import (
     AnswerDelta, AnswerSnapshot, ApprovalRequest, ApprovalResolved, ApprovalReviewCompleted,
     ApprovalReviewStarted, Client, CommandResult, SessionFailure, SessionFinished,
     SessionError, SessionNotice, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
+from agent_subprocess import _protocol_tables
 from agent_subprocess._session_queue import SessionQueue
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
@@ -1175,68 +1176,6 @@ class NativeSessionTest(NativeSessionCase):
         (self.root / "report-drift").unlink(missing_ok=True)
 
     @needs_debug_core
-    async def test_codex_review_completions_use_the_interrupt_reserve_and_close_accounting(self):
-        for closing in (False, True):
-            with self.subTest(closing=closing):
-                await self.check_codex_review_backpressure(closing)
-
-    async def check_codex_review_backpressure(self, closing):
-        full = asyncio.Event()
-        capacity = 4
-        mode = "auto_review"
-
-        class ObservedQueue(SessionQueue):
-            def __init__(self, session_ref, provider):
-                super().__init__(session_ref, provider, frames=capacity)
-
-            def can_read(self, **options):
-                reading = super().can_read(**options)
-                if not reading:
-                    full.set()
-                return reading
-
-        def verdicts(start, count):
-            return [codex_review(self.workspace, f"review-{n}", "denied") for n in range(start, start + count)]
-
-        fill, done = f"fill-reviews-{closing}", f"reviews-drained-{closing}"
-        scenario = self.codex_start(
-            *codex_ready(self.workspace), *codex_turn(7, "Fill review queue"), {"wait_for_file": fill},
-            *verdicts(0, capacity),
-            *rpc("turn/interrupt", 8, {}, exact=True, threadId=CODEX_ID, turnId=CODEX_TURN),
-            *verdicts(capacity, 6 if closing else 2),
-            {"touch": done}, codex_completed("interrupted"), mode=mode,
-        )
-        async with self.client("codex", scenario) as client:
-            with legacy_event_stream(), patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
-                session = await self.open(client, "codex", approval_mode=mode)
-            async with session:
-                events = session.events()
-                await self.until(events, SessionState)
-                await self.accepted(session.send("Fill review queue"))
-                await self.until(events, TurnStarted)
-                (self.root / fill).touch()
-                await asyncio.wait_for(full.wait(), BOUND / 2)
-                if not closing:
-                    await self.accepted(session.interrupt())
-                    await self.written(done)
-                    # Preserve the interrupt result and turn terminal in the reserve.
-                    seen = [await anext(events) for _ in range(capacity + 4)]
-                    self.assertEqual(sum(isinstance(event, TurnFinished) for event in seen), 1)
-                    self.assertEqual(sum(isinstance(event, ApprovalReviewCompleted) for event in seen), 6)
-                await self.accepted(session.close())
-                await self.written(done)
-                tail = [event async for event in events]
-                self.assertEqual(tail[-1].result.status, "closed")
-                notices = [event for event in tail if isinstance(event, SessionNotice)]
-                if closing:
-                    self.assertEqual(sum(isinstance(event, ApprovalReviewCompleted) for event in tail), 7)
-                    self.assertEqual([(event.reason, event.count, event.core_count, event.sdk_count)
-                                      for event in notices], [("events_discarded", 4, 0, 4)])
-                else:
-                    self.assertEqual(notices, [])
-        self.session_launches("codex")
-
-    @needs_debug_core
     async def test_codex_interrupt_and_close_drain_a_saturated_unread_queue(self):
         full = asyncio.Event()
 
@@ -1244,11 +1183,11 @@ class NativeSessionTest(NativeSessionCase):
             def __init__(self, session_ref, provider):
                 super().__init__(session_ref, provider, frames=8)
 
-            def can_read(self, **options):
-                reading = super().can_read(**options)
-                if not reading:
+            def offer(self, event, wire_bytes):
+                accepted = super().offer(event, wire_bytes)
+                if len(self._fifo) == 8:
                     full.set()
-                return reading
+                return accepted
 
         titles = [native("codex.thread_name_updated", params={"threadName": f"Synthetic {n}"}) for n in range(24)]
         scenario = self.codex_start(
@@ -1264,7 +1203,8 @@ class NativeSessionTest(NativeSessionCase):
         lock, pid_file = "saturated-provider.lock", "saturated-provider.pid"
         scenario["session"]["before"] = [{"hold_lock": lock}, {"write_pid": pid_file}]
         async with self.client("codex", scenario) as client:
-            with legacy_event_stream(), patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
+            with patch.object(_protocol_tables, "EVENT_WINDOW_FRAMES", 8), patch(
+                    "agent_subprocess._session_api.SessionQueue", ObservedQueue):
                 session = await self.open(client, "codex")
             async with session:
                 events = session.events()

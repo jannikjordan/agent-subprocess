@@ -7,7 +7,7 @@ from unittest.mock import patch
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
 from agent_subprocess import ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
-from _session_cases import legacy_event_stream
+from agent_subprocess import _protocol_tables
 from agent_subprocess._session_queue import SessionQueue
 from test_native_sessions import CLAUDE_ID, claude_interrupt, claude_response, expected, native
 from test_provider_turns import MINE, ended, said, user
@@ -174,23 +174,8 @@ class ClearEndsTest(ClearCase):
         await self.goes_on(session="ephemeral")
 
     @needs_debug_core
-    async def test_a_core_without_event_credit_ends_an_old_card_at_the_reset(self):
-        denied = expected(claude_response("held", {"behavior": "deny"}))
-        with legacy_event_stream():
-            async with self.old_agent([user("/clear"), reset(), denied, init(NEW_ID), cleared_result(NEW_ID)],
-                                      background_card=True) as (_, session):
-                events = session.events()
-                first = await self.turn(session, events, "First")
-                if not any(isinstance(event, ApprovalRequest) for event in first):
-                    await self.until(events, ApprovalRequest)
-                seen = await self.turn(session, events, "/clear")
-                self.assertEqual((self.states(seen), seen[-1].outcome), ([NEW_ID], "completed"))
-                await self.close(session, events)
-
-    @needs_debug_core
-    async def test_a_core_without_event_credit_goes_on_after_clear(self):
-        with legacy_event_stream():
-            await self.goes_on()
+    async def test_a_persistent_chat_goes_on_after_clear(self):
+        await self.goes_on()
 
     @needs_debug_core
     async def test_records_of_the_new_session_before_its_init_still_count(self):
@@ -240,10 +225,11 @@ class ClearEndsTest(ClearCase):
 
     @needs_debug_core
     async def test_two_identities_arrive_through_a_saturated_transport(self):
-        """A reader that does not read until the end, on the queue of a core
-        without event credit, so that the transport stops and waits."""
+        """A reader that does not read until the end, behind a small event
+        window, so that the core holds events back."""
         script = self.script(*clear(), *message("Flood", NEW_ID, 2), *clear(NEW_ID, THIRD_ID, number=3))
-        with legacy_event_stream(), patch.dict(SessionQueue.__init__.__kwdefaults__, {"frames": 4}):
+        with patch.object(_protocol_tables, "EVENT_WINDOW_FRAMES", 4), patch.dict(
+                SessionQueue.__init__.__kwdefaults__, {"frames": 4}):
             async with self.opened(script) as (_, session):
                 events = session.events()
                 await self.turn(session, events, "First")
