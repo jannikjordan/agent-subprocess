@@ -8,6 +8,7 @@ use crate::system::claims::Store;
 use crate::system::platform;
 use crate::system::process::{self, CHILD_ENVIRONMENT, Stop, restricted_environment};
 use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::path::Path;
 use tokio::time::Instant;
 
@@ -73,6 +74,23 @@ async fn bind(provider: Provider, folder: OsString, stop: &Stop, deadline: Insta
 pub(crate) fn launched_store(provider: Provider) -> Option<Store> {
     let folder = provider.configured_folder(&restricted_environment())?;
     Some(Store::new(provider, Some(folder.into())))
+}
+
+/// Run the version and help probes of a user CLI launch with its folder. They
+/// otherwise get the restricted environment, and a scope already set wins.
+pub(crate) async fn probing<T>(
+    provider: Provider,
+    launch: &[(OsString, OsString)],
+    probes: impl Future<Output = T>,
+) -> T {
+    match provider.configured_folder(launch) {
+        Some(folder) if CHILD_ENVIRONMENT.try_with(|_| ()).is_err() => {
+            let mut environment = restricted_environment();
+            environment.push((provider.store_variable().into(), folder));
+            CHILD_ENVIRONMENT.scope(environment, probes).await
+        }
+        _ => probes.await,
+    }
 }
 
 /// Spell the folder of a user CLI launch as sign-in does. Screening refuses a
