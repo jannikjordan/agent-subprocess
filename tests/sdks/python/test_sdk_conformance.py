@@ -1055,9 +1055,11 @@ class _PublicCase(_CoreCase):
         def start(core, operation, sink, **options):
             return self.start(core, operation, sink, trace=trace, **options)
 
+        # The credit follows the pace of the reader, so the fake core, which reads
+        # line by line, gets none.
         with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(
             _session_api, "CoreTransport", start,
-        ):
+        ), patch.object(_session_api._ReceiptDispatcher, "acknowledge", lambda *_: None):
             client = Client(executables=executables)
             request = session_request(self.root, case["request"])
             if "script" in case:
