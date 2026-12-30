@@ -55,6 +55,8 @@ Pass `session="ephemeral"` explicitly for ephemeral chat checks. They require th
 | Base fields | Describe the run candidate |
 | Chat fallback | Uses its own facts |
 
+With local calls only on, an open row lists `local_only` in `deferred_checks`: the start checks the mode again.
+
 Discovery grants no trust or execution authorization. Execution rechecks the selected candidate, and explicit executables never fall back.
 
 Codex reports remain absent from the flat `features` tuple. An eligible report record lists `developer_instructions` as deferred until launch.

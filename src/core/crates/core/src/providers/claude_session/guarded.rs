@@ -451,16 +451,16 @@ impl GuardedTurn {
             None => serde_json::from_slice(record).map_err(|_| invalid())?,
         };
         if let Some(proof) = &self.proof
-            && self.stage == Stage::Finished
             && changes_the_session(&message)
         {
-            return Err(proof.refuse("Claude changed its session after the result"));
+            return Err(proof.refuse("Claude changed its session after the prompt"));
         }
         if !super::codec::is_activity(&message) {
             return if self.stage == Stage::Finished { Ok(Reply::Nothing) } else { provider_record(record) };
         }
         if self.stage == Stage::Finished || message["type"] == "control_response" {
-            return Err(Failure::protocol("Claude continued after the guarded turn."));
+            let failure = Failure::protocol("Claude continued after the guarded turn.");
+            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
         }
         // The prompt is already sent. This stops a run that uses an API key,
         // it does not prevent it.
@@ -487,7 +487,8 @@ impl GuardedTurn {
         let answers = message["type"] == "assistant"
             || message["type"] == "result" && message["is_error"] == false;
         if answers && self.stage != Stage::Attested {
-            return Err(unverified());
+            let failure = unverified();
+            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
         }
         let reply = provider_record(record)?;
         if message["type"] != "result" {

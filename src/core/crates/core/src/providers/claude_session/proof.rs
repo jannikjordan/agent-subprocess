@@ -59,12 +59,12 @@ impl Proof {
 
     /// The failure of an answer that is missing, repeated or unreadable.
     pub(crate) fn unproven(&self) -> Failure {
-        self.refuse("Claude did not prove that everything is closed")
+        refused(self.function, "Claude did not prove that everything is closed")
     }
 
     /// The failure of anything that says the run is not closed.
     pub(crate) fn refuse(&self, rule: &str) -> Failure {
-        refused(self.function, rule)
+        refused(self.function, rule).contradicting()
     }
 
     fn require(&self, met: bool, rule: &str) -> Result<(), Failure> {

@@ -1,7 +1,6 @@
 //! The steps every installer recipe runs: claim, fetch, execute and verify.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::system::policy::LocalOnly;
 use super::unix as host;
 use super::verify::{self, Artifact, Context, Destination, destination_failure, failure};
 #[cfg(windows)]
@@ -10,6 +9,7 @@ use super::transport;
 use crate::base::failure::Failure;
 use crate::system::process::{self, Stop};
 use crate::providers::Provider;
+use crate::system::policy::LocalOnly;
 use host::{Account, Script};
 use serde_json::{Value, json};
 use std::path::Path;

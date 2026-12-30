@@ -337,7 +337,11 @@ pub(super) async fn send_held(
     if held.verified() {
         state.auth_source = Some(AuthSource::Subscription);
     }
-    if held.expired() {
+    // A refusal that contradicts the proof stands as it is: it takes a resumed
+    // chat's entry away, and it names the rule.
+    let contradicted = matches!(&exit, Err(crate::base::failure::Error::Fail(failure))
+        if failure.contradicts_the_proof());
+    if held.expired() && !contradicted {
         return Err(unproven.unwrap_or_else(probe_failed).into());
     }
     let exit = exit?;

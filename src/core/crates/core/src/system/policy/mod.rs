@@ -50,8 +50,7 @@ impl LocalOnly {
     /// process takes the result as a parameter.
     pub(crate) fn decide(asked: Asked) -> Result<Self, Failure> {
         #[cfg(unix)]
-        let wished = asked.local_only || asked.require;
-        let host = read::host(wished).map_err(|error| {
+        let host = read::host(asked.local_only || asked.require).map_err(|error| {
             if read::filesystem_rejected(&error) {
                 rules::policy_filesystem()
             } else {

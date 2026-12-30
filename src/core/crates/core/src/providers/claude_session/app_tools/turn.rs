@@ -1,6 +1,7 @@
 //! The state of a one-shot turn and the checks of what Claude reports.
 
 use super::*;
+use super::calls::stream_continuation;
 use tokio::sync::oneshot;
 
 pub(super) struct Turn<'a> {
@@ -136,8 +137,17 @@ pub(super) fn continues(frame: &Value) -> bool {
             frame["request"]["subtype"] != "mcp_message"
                 || frame["request"]["message"]["method"] == "tools/call"
         }
-        _ => crate::providers::claude_session::codec::is_activity(frame),
+        Some(kind) => !is_stream_ping(kind, frame) && carries_turn(kind, frame),
+        None => false,
     }
+}
+
+/// Stream pings and extensions, which take part in nothing.
+pub(super) fn is_stream_ping(kind: &str, frame: &Value) -> bool {
+    kind == "stream_event"
+        && frame["event"]["type"]
+            .as_str()
+            .is_some_and(|kind| kind != "message_start" && !stream_continuation(kind))
 }
 
 pub(super) fn check_mode(frame: &Value) -> Result<()> {

@@ -412,6 +412,7 @@ fn hold_fake_process(request: &OpenSession) -> impl Future<Output = ()> + use<> 
     let (signal, stop) = crate::system::process::stop_channel();
     let argv = request.executable.clone().unwrap_or_default();
     let cwd = PathBuf::from(&request.cwd);
+    let local_only = request.local_only;
     let task = tokio::spawn(async move {
         let mut argv: Vec<_> = argv.into_iter().map(std::ffi::OsString::from).collect();
         argv.push("exec".into());
@@ -422,7 +423,7 @@ fn hold_fake_process(request: &OpenSession) -> impl Future<Output = ()> + use<> 
             label: "session",
         };
         crate::system::process::hold_contained_fake(
-            spec,
+            (spec, local_only),
             &stop,
             Instant::now() + Duration::from_secs(120),
         )

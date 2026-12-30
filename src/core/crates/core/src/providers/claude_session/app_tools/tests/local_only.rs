@@ -215,15 +215,16 @@ async fn activity_after_the_result_ends_a_proven_app_tools_run() {
     for harmless in [
         json!({"type":"system","subtype":"ui_invalidate"}),
         json!({"type":"keep_alive"}),
+        json!({"type":"system","subtype":"status","status":"requesting"}),
+        json!({"type":"stream_event","event":{"type":"ping"}}),
     ] {
         assert!(receive(harmless.clone()).is_ok(), "{harmless}");
     }
     for record in [
-        json!({"type":"system","subtype":"status","status":"requesting"}),
         json!({"type":"system","subtype":"init"}),
         json!({"type":"system","subtype":"task_started"}),
         json!({"type":"assistant"}),
-        json!({"type":"stream_event","event":{"type":"ping"}}),
+        json!({"type":"stream_event","event":{"type":"message_start"}}),
         json!({"type":"control_request","request":{"subtype":"can_use_tool"}}),
         json!({"type":"control_request","request":{"subtype":"mcp_message",
             "message":{"method":"tools/call"}}}),
@@ -231,6 +232,12 @@ async fn activity_after_the_result_ends_a_proven_app_tools_run() {
         let error = receive(record.clone()).err().expect("refusal");
         assert_eq!(error.code(), Some("local_only_refused"), "{record}");
     }
+    // A mode change after the result fails too, and contradicts the proof.
+    let changed = json!({"type":"system","subtype":"status","permissionMode":"plan"});
+    let Some(crate::base::failure::Error::Fail(failure)) = receive(changed).err() else {
+        panic!("refusal");
+    };
+    assert!(failure.contradicts_the_proof());
 }
 
 /// The session start itself, past the admission that refuses chats.

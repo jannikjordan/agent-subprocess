@@ -4,16 +4,16 @@
 //! send what it returns. They keep their own prompt release, events and exit.
 
 use crate::providers::decode::starts_background_work;
-use super::calls::{Calls, stream_continuation};
+use super::calls::Calls;
 use super::relay::Relay;
 use stops::Stops;
 use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
     check_mode, check_provenance, codec, complete_provenance, configured, mismatch, same_names, server, server_error,
     startup_unattested, status_limit, status_matches,
-    turn::continues,
+    turn::{continues, is_stream_ping},
 };
-use crate::base::failure::{Failure, Result};
+use crate::base::failure::{Error, Failure, Result};
 use crate::providers::claude_session::proof::Proof;
 use crate::system::platform;
 use crate::wire::protocol::ModelSelection;
@@ -299,17 +299,13 @@ impl<'a> Guard<'a> {
                 None => self.control_reply(frame, lost),
             };
         }
-        check_mode(frame)?;
+        self.reported(check_mode(frame))?;
         if let Some(proof) = &self.proof
             && frame.as_object().is_some_and(starts_background_work)
         {
             return Err(proof.refuse("Claude started background work").into());
         }
-        if kind == "stream_event"
-            && frame["event"]["type"]
-                .as_str()
-                .is_some_and(|kind| kind != "message_start" && !stream_continuation(kind))
-        {
+        if is_stream_ping(kind, frame) {
             // Stream pings and extensions do not contribute to the record cap.
             return Ok(Step::Settled);
         }
@@ -328,6 +324,14 @@ impl<'a> Guard<'a> {
         self.record(kind, frame, replies)
     }
 
+    /// In a proven run, what Claude reports otherwise than asked contradicts the proof.
+    fn reported<T>(&self, checked: Result<T>) -> Result<T> {
+        checked.map_err(|error| match error {
+            Error::Fail(failure) if self.proof.is_some() => failure.contradicting().into(),
+            error => error,
+        })
+    }
+
     fn control_reply(&mut self, frame: &Value, lost: bool) -> Result<Step> {
         if self.control.overdue() {
             self.proven_or_refused()?;
@@ -343,7 +347,7 @@ impl<'a> Guard<'a> {
             self.proven_or_refused()?;
         }
         let (subtype, body) = reply?;
-        check_mode(body)?;
+        self.reported(check_mode(body))?;
         if subtype == "initialize" {
             self.initial_model = match body.get("model") {
                 Some(model) => Some(
@@ -403,7 +407,8 @@ impl<'a> Guard<'a> {
         if let Some(proof) = &self.proof {
             proof.own_setup(frame)?;
         }
-        let inventory = self.attest_init(frame)?;
+        let attested = self.attest_init(frame);
+        let inventory = self.reported(attested)?;
         let sourced = inventory.mcp_servers.iter().all(|server| server.source.is_some());
         self.whole_origin(sourced)?;
         self.calls.finish_record(frame)?;

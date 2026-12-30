@@ -449,6 +449,7 @@ pub(crate) async fn run(
         (Err(_), Err(crate::base::failure::Error::Fail(failure)))
             if lost.get()
                 && failure.reason().is_none()
+                && !failure.contradicts_the_proof()
                 && matches!(failure.code, "provider_error" | "protocol_error") =>
         {
             Err(server_error(true).into())

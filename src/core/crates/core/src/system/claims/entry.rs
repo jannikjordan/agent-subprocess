@@ -9,7 +9,7 @@ use crate::base::failure::Failure;
 use crate::rules::local_only::refused;
 use crate::system::platform::{self, Identity};
 use crate::providers::Provider;
-use crate::system::process::{self, Stop, check_deadline};
+use crate::system::process::{Stop, check_deadline};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -105,6 +105,14 @@ impl StartedChat {
         });
     }
 
+    /// A run that resumed this chat saw its proof contradicted: the mode vouches
+    /// for it no longer. The run keeps its refusal if the entry stays.
+    pub(crate) fn forget_contradicted(&self, claim: &Claim) {
+        if self.resumed.is_some() {
+            let _ = self.store.forget(claim);
+        }
+    }
+
     /// Write the entry of the chat whose writer claim is held.
     fn keep(&self, claim: &Claim) -> Result<(), Failure> {
         self.unchanged()?;
@@ -124,7 +132,7 @@ impl StartedChat {
     fn entry(&self, id: &str) -> Result<(PathBuf, Entry), Failure> {
         let store = self.store.binding.get().ok_or_else(not_started_here)?;
         let provider = self.store.provider;
-        let name = entry_name(provider, &store.identity, id);
+        let name = name(provider, &store.identity, id);
         let directory = self.store.claim_directory().map_err(|_| not_started_here())?;
         let entry = Entry {
             provider: provider.name().to_owned(),
@@ -139,35 +147,13 @@ impl StartedChat {
 }
 
 impl Store {
-    /// A run or chat without the mode goes on with the chat `id`, whose writer
-    /// claim it holds: the mode can no longer vouch for it. Where there is no
-    /// entry, nothing is written. An entry that stays ends the run.
-    pub(crate) async fn forget_started(
-        &self,
-        id: &str,
-        stop: &Stop,
-        deadline: Instant,
-    ) -> crate::base::failure::Result<()> {
-        let (store, id) = (self.clone(), id.to_owned());
-        let removed = process::bounded_fs("session-entry", deadline, UNREMOVED, move || {
-            Ok(store.remove_entry(&id))
-        });
-        Ok(process::before_stop(removed, stop, deadline).await???)
-    }
-
+    /// Remove the entry of the chat whose writer claim is held. Where there is
+    /// none, nothing is written.
     #[cfg(unix)]
-    fn remove_entry(&self, id: &str) -> Result<(), Failure> {
+    pub(super) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
         let kept = || Failure::new("core_error", UNREMOVED);
-        let resolved;
-        let binding = match self.binding.get() {
-            Some(binding) => binding,
-            None => {
-                resolved = self.resolve(true)?;
-                &resolved
-            }
-        };
         let directory = self.claim_directory().map_err(|_| kept())?;
-        let path = directory.join(entry_name(self.provider, &binding.identity, id));
+        let path = directory.join(&claim.entry);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             // Only a verifiably missing entry is as good as a removed one.
@@ -180,7 +166,7 @@ impl Store {
 
     // Windows keeps no entries.
     #[cfg(not(unix))]
-    fn remove_entry(&self, _: &str) -> Result<(), Failure> {
+    pub(super) fn forget(&self, _: &Claim) -> Result<(), Failure> {
         Ok(())
     }
 
@@ -195,7 +181,7 @@ impl Store {
     }
 }
 
-fn entry_name(provider: Provider, store: &Identity, id: &str) -> String {
+pub(super) fn name(provider: Provider, store: &Identity, id: &str) -> String {
     format!("{}.entry", session_key(provider, store, id))
 }
 

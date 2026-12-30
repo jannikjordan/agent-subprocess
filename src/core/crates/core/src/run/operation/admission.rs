@@ -266,9 +266,7 @@ async fn command_line(
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = crate::account::folder::store(provider, &restricted_environment(), cwd);
-        state.claim = Some(store.claim(id, true, stop, deadline).await?);
-        // Without the mode: it can no longer resume this chat.
-        store.forget_started(id, stop, deadline).await?;
+        state.claim = Some(store.claim_without_mode(id, stop, deadline).await?);
     }
     let mut command = command(argv, prepared.launch.argv());
     if let (Some(schema), Some(operand)) = (&state.schema, prepared.schema_operand.take()) {
