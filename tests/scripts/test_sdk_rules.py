@@ -49,6 +49,38 @@ if set(REQUIRED_FEATURES) <= set(features): pass
             self.assertEqual(sdk_rules.python_lines(text, words), {1, 2})
             self.assertEqual(sdk_rules.brace_lines('if (provider === tables.CUTOFF_PROVIDER) {}', words), {1})
 
+    def test_a_table_that_answers_is_no_decision(self):
+        words = sdk_rules.vocabulary()
+        text = """found = (provider, method) in tables.AUTH_TERMINAL_ROUTES
+if url not in tables.INSTALL_SETUP_PAGES[provider]: pass
+if kind in tables.AUTH_EVENT_KINDS[method]: pass
+if operation not in tuple(tables.INVENTORY_OPERATIONS): pass
+"""
+        self.assertEqual(sdk_rules.python_lines(text, words), set())
+
+    def test_only_a_collection_read_by_the_sdks_own_value_answers(self):
+        words = sdk_rules.vocabulary()
+        for decision in (
+            'if permissions in (tables.APP_TOOLS_PERMISSION,): pass',
+            'if permissions in tables.APP_TOOLS_PERMISSION: pass',
+            'if permissions == tables.APP_TOOLS_PERMISSION: pass',
+            'if tables.APP_TOOLS_PERMISSION in tables.AUTH_TERMINAL_ROUTES: pass',
+            'if "claude" in tables.AUTH_TERMINAL_ROUTES: pass',
+            'if url in tables.INSTALL_SETUP_PAGES["claude"]: pass',
+            'if url in tables.INSTALL_SOURCES[provider][0]: pass',
+            'if kind in tables.AUTH_EVENT_KINDS["gui"]: pass',
+            'if name in tables.INVENTORY_OPT_INS.get(operation, tables.DISCOVERY_FEATURES): pass',
+            'if kind in tables.AUTH_EVENT_KINDS.get(method, ("gui",)): pass',
+            'if kind in tables.AUTH_EVENT_KINDS.get(method, tables.APP_TOOLS_PERMISSION): pass',
+            'if url in (None, tables.INSTALL_SOURCES[provider][1]): pass',
+            'if tables.AUTH_TERMINAL_ROUTES: pass',
+            'from .. import _protocol_tables as _tables\nif permissions in (_tables.APP_TOOLS_PERMISSION,): pass',
+            'from . import _protocol_tables as other\nif provider == other.APP_TOOLS_PERMISSION: pass',
+            'from .._protocol_tables import APP_TOOLS_PERMISSION as APP\nif permissions in (APP,): pass',
+        ):
+            with self.subTest(decision):
+                self.assertEqual(sdk_rules.python_lines(decision, words), {decision.count("\n") + 1})
+
     def test_policies_features_and_imported_constants(self):
         words = sdk_rules.vocabulary()
         for text in ('if policy == "auto_deny": pass', 'if name == "output_schema": pass',

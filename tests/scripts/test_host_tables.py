@@ -1,8 +1,10 @@
 """Check that the generator refuses invalid authentication transport facts."""
 
+import copy
 import unittest
 
 from scripts.checks import gen_protocol_tables as generator
+from scripts.checks.gen_protocol_tables import python_writer
 
 
 class TransportFactsTest(unittest.TestCase):
@@ -42,3 +44,46 @@ class TransportFactsTest(unittest.TestCase):
         ):
             with self.subTest(routes=routes):
                 self.assert_refused({**facts, "unverifiable_cleanup_routes": routes}, message)
+
+
+def changed(name, change):
+    """The schema reader with `change` applied to a copy of one schema."""
+    def load(wanted):
+        schema = copy.deepcopy(generator.load(wanted))
+        if wanted == name:
+            change(schema)
+        return schema
+
+    return load
+
+
+def chat_selection(schema):
+    return schema["$defs"]["chat_selection"]
+
+
+class SdkTableFactsTest(unittest.TestCase):
+    def test_refused_facts(self):
+        cases = [(python_writer.opt_in_lines, name, change) for name, change in (
+            ("run", lambda s: s.update({"x-sdk-opt-ins": []})),
+            ("run", lambda s: s["x-sdk-opt-ins"].append("run_usage")),
+            ("run", lambda s: s.update({"x-sdk-opt-ins": ["provider"]})),
+            ("run", lambda s: s["required"].append("run_usage")),
+            ("run", lambda s: s["properties"].update(run_usage={"const": 1})),
+            ("run", lambda s: s["properties"].update(run_usage={"type": "boolean", "const": False})),
+            ("run", lambda s: s["properties"].update(run_usage={"type": "boolean", "enum": [False]})),
+            ("list-providers", lambda s: s.update({"x-sdk-opt-ins": {"run": ["windows_install"]}})),
+        )] + [(python_writer.chat_request_lines, name, change) for name, change in (
+            ("check", lambda s: chat_selection(s)["x-left-out-while-unset"].append("sub_agents")),
+            ("check", lambda s: chat_selection(s).update({"x-left-out-while-unset": ["session"]})),
+            ("check", lambda s: chat_selection(s)["properties"]["session"].update(default="other")),
+        )] + [(python_writer.policy_reply_lines, "session-command",
+               lambda s: s["x-policy-reply"].update(message="")),
+              (python_writer.policy_reply_lines, "session-command",
+               lambda s: s["x-policy-reply"].update(message=1)),
+              (generator.host_tables.event_kinds, "auth-event",
+               lambda s: s["x-sign-in-kinds"].update(browser="device_challenge")),
+              (generator.host_tables.event_kinds, "auth-event",
+               lambda s: s["x-sign-in-kinds"].update(gui="unknown"))]
+        for number, (table, name, change) in enumerate(cases):
+            with self.subTest(number=number, schema=name), self.assertRaises(ValueError):
+                table(changed(name, change))

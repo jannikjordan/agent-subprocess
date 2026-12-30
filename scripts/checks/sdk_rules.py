@@ -4,8 +4,9 @@ permission, mode, sign-in method or CLI feature. The decision belongs in src/cor
 sdk_rules.json, beside this script, lists the lines that do so today as a count
 per file. The counts may only shrink, down to an empty list. Generated files and
 test code are not read. A line counts when its condition or comparison names one of
-the protocol's own values or asks for a feature. C# and TypeScript are read line
-by line, not parsed. The check guides reviewers and people who cooperate.
+the protocol's own values or asks for a feature; in Python, asking a generated table
+whether it holds a value of the SDK's own is no decision. C# and TypeScript are read
+line by line, not parsed. The check guides reviewers and people who cooperate.
 """
 
 import ast
@@ -58,7 +59,7 @@ def strings(value):
 
 
 @lru_cache(maxsize=1)
-def constants() -> dict[str, set[str]]:
+def literals() -> dict:
     """Read literal generated tables without executing the SDK."""
     path = ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py"
     result = {}
@@ -69,43 +70,77 @@ def constants() -> dict[str, set[str]]:
         if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "frozenset" and len(value.args) == 1:
             value = value.args[0]
         try:
-            result[node.targets[0].id] = strings(ast.literal_eval(value))
+            result[node.targets[0].id] = ast.literal_eval(value)
         except (ValueError, TypeError):
             continue
     return result
 
 
+@lru_cache(maxsize=1)
+def constants() -> dict[str, set[str]]:
+    """The strings each generated table holds."""
+    return {name: strings(value) for name, value in literals().items()}
+
+
+# A module bound to this name, not one of its constants.
+MODULE = "*"
+
+
 def imported(tree: ast.AST) -> dict[str, str]:
-    """The local names of the generated constants a module imports by name."""
-    return {alias.asname or alias.name: alias.name for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_protocol_tables")
-            for alias in node.names}
+    """What a module's local names are bound to: a generated constant, or their module."""
+    names = dict.fromkeys(("tables", "_protocol_tables"), MODULE)
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        for alias in node.names:
+            if alias.name.split(".")[-1] == "_protocol_tables":
+                names[alias.asname or alias.name] = MODULE
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_protocol_tables"):
+                names[alias.asname or alias.name] = alias.name
+    return names
 
 
 def constant_name(node: ast.AST, names: dict[str, str]) -> str:
     """The generated constant `node` reads, or nothing."""
     if isinstance(node, ast.Name):
-        return names.get(node.id, "")
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in {"tables", "_protocol_tables"}:
+        found = names.get(node.id, "")
+        return "" if found == MODULE else found
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and names.get(node.value.id) == MODULE:
         return node.attr
     return ""
 
 
 def constant_decision(node: ast.AST, words: frozenset, names: dict[str, str]) -> bool:
-    """Recognize generated constants except complete-set membership validation."""
+    """Recognize generated constants that hold one of `words`."""
     return bool(constants().get(constant_name(node, names), set()) & words)
 
 
-def validation(node: ast.AST, names: dict[str, str]) -> bool:
-    """Allow membership tests against a complete public value group."""
-    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.In, ast.NotIn)):
-        return False
-    target = node.comparators[0]
-    if isinstance(target, ast.Call) and len(target.args) == 1:  # tuple(tables.NAME)
-        target = target.args[0]
-    name = target.attr if isinstance(target, ast.Attribute) else constant_name(target, names)
-    operations = [constants().get(table) for table in ("QUERY_OPERATIONS", "INVENTORY_OPERATIONS")]
-    return constants().get(name, set()) in [*groups(), *operations]
+def is_container(value: object) -> bool:
+    return isinstance(value, (tuple, list, set, frozenset, dict))
+
+
+def own(node: ast.AST, names: dict[str, str]) -> bool:
+    """Whether `node` is a value of the SDK's own: no literal and no generated constant."""
+    return not any(isinstance(part, ast.Constant) or constant_name(part, names) for part in ast.walk(node))
+
+
+def container(node: ast.AST, names: dict[str, str]) -> bool:
+    """Whether `node` reads a generated collection: a table, or the collection a table holds
+    under a value of the SDK's own."""
+    if name := constant_name(node, names):
+        return is_container(literals().get(name))
+    if isinstance(node, ast.Subscript):
+        entries = literals().get(constant_name(node.value, names))
+        return isinstance(entries, dict) and all(map(is_container, entries.values())) and own(node.slice, names)
+    return (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tuple" and len(node.args) == 1
+            and container(node.args[0], names))
+
+
+def lookup(node: ast.AST, names: dict[str, str]) -> bool:
+    """A test whether a generated collection holds a value of the SDK's own. The table holds
+    the decision."""
+    return (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn))
+            and own(node.left, names) and container(node.comparators[0], names))
 
 
 def reads_frame(node: ast.AST) -> bool:
@@ -165,8 +200,6 @@ def python_lines(text: str, words: frozenset) -> set[int]:
     tree = ast.parse(text)
     local = imported(tree)
     for condition in _conditions(tree):
-        if validation(condition, local):
-            continue
         skipped = {id(node) for parent in ast.walk(condition) for part in not_values(parent)
                    for node in ast.walk(part) if isinstance(node, ast.Constant)}
         names = {node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}
@@ -177,7 +210,8 @@ def python_lines(text: str, words: frozenset) -> set[int]:
             if id(node) in skipped:
                 continue
             if _decides(node, words) or (constant_decision(node, words, local) and not any(
-                validation(parent, local) and node in ast.walk(parent) for parent in ast.walk(condition))):
+                lookup(parent, local) and node in ast.walk(parent.comparators[0])
+                for parent in ast.walk(condition))):
                 lines.add(node.lineno)
     return lines
 

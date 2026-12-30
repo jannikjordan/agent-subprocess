@@ -51,6 +51,7 @@
       }
     },
     "chat_selection": {
+      "x-left-out-while-unset": ["context_window", "sub_agents"],
       "type": "object",
       "additionalProperties": false,
       "properties": {

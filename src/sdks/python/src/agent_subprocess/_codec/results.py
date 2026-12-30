@@ -34,7 +34,7 @@ _RFC_3339 = re.compile(
 
 
 class OperationFacts:
-    """How the transport ends one operation's core; an operation that differs overrides."""
+    """What the transport does for one operation; an operation that differs overrides."""
 
     __slots__ = ()
     #: Whether the core may be killed at watchdog expiry, where the platform does that.
@@ -43,6 +43,8 @@ class OperationFacts:
     trace_frames = True
     #: Whether an expiry or a broken frame stays the failure, as no result can verify the cleanup.
     unverifiable_cleanup = False
+    #: The members the request asks for once the core said hello.
+    opt_ins: tuple[str, ...] = ()
 
     def ended(self, error: RunError, inbound: object) -> Finished:
         """The result of a failure the transport found, given the decoder that read the frames."""

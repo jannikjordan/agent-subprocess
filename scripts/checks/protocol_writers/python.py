@@ -38,6 +38,10 @@ def sdk_lines(load) -> list[str]:
         lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     lines += run_request_lines(load)
+    lines += opt_in_lines(load)
+    lines += chat_request_lines(load)
+    lines += model_request_lines(load)
+    lines += policy_reply_lines(load)
     lines += status_query_lines(load)
     return lines
 
@@ -47,9 +51,7 @@ def run_request_lines(load) -> list[str]:
     run = load("run")
     session = run["properties"]["session"]
     default = session["default"]
-    if default not in session["enum"]:
-        raise ValueError("The default run session must be a session value")
-    fields = {value: {} if value == default else {"session": value} for value in session["enum"]}
+    fields = session_fields("run", session["enum"], default)
     variants = run["$defs"]["app_tools_request"]["oneOf"]
     nested = []
     for variant in variants:
@@ -64,6 +66,72 @@ def run_request_lines(load) -> list[str]:
             f"RUN_SESSION_FIELDS = {fields!r}",
             f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}",
             f"RUN_NESTED_OPT_INS = {tuple(nested)!r}"]
+
+
+def session_fields(name: str, values: list, default: str) -> dict:
+    """What a frame carries for each session value: nothing for the default."""
+    if default not in values:
+        raise ValueError(f"The default {name} session must be a session value")
+    return {value: {} if value == default else {"session": value} for value in values}
+
+
+def chat_request_lines(load) -> list[str]:
+    """What the frame of a chat and the check of its settings leave out."""
+    schema = load("open-session")
+    forbidden = {name for rule in schema["then"]["not"]["anyOf"] for name in rule["required"]}
+    # The encoder writes what a chat of the user's CLI requires, and drops these of an app tool chat.
+    omitted = tuple(name for name in schema["else"]["required"] if name in forbidden)
+    settings = load("check")["$defs"]["chat_selection"]
+    left_out, members = settings["x-left-out-while-unset"], settings["properties"]
+    if len(set(left_out)) != len(left_out) or any(
+            name not in members or members[name]["default"] is not None for name in left_out):
+        raise ValueError("x-left-out-while-unset must name distinct chat settings that are null while unset")
+    sessions = session_fields("chat", schema["properties"]["session"]["enum"], members["session"]["default"])
+    return [f"APP_SESSION_OMITTED = {omitted!r}",
+            f"CHAT_SESSION_FIELDS = {sessions!r}",
+            f"CHECK_CHAT_LEFT_OUT = {tuple(left_out)!r}"]
+
+
+def model_request_lines(load) -> list[str]:
+    """The inventory operations that may ask for the model catalog, and the one it is asked as."""
+    operation = feature_tables.model_operation(load)
+    return [f"MODEL_OPERATIONS = {(None, operation)!r}", f"MODEL_OPERATION = {operation!r}"]
+
+
+def policy_reply_lines(load) -> list[str]:
+    """The refusal of an app's own reply while a policy answers the approvals."""
+    reply = load("session-command")["x-policy-reply"]
+    if reply["code"] not in load("common")["$defs"]["error_code"]["enum"] or not (isinstance(reply["message"], str) and reply["message"]):
+        raise ValueError(f"x-policy-reply must name an error code and say why: {reply}")
+    return [f"POLICY_MANUAL_REPLY = {(reply['code'], reply['message'])!r}"]
+
+
+def opt_in_lines(load) -> list[str]:
+    """The members an SDK asks for on a request: distinct optional members that may be true."""
+    def members(name: str, names: list) -> tuple:
+        schema = load(name)
+        if not names or len(set(names)) != len(names) or any(
+                member in schema["required"] or not _may_be_true(schema["properties"].get(member, {}))
+                for member in names):
+            raise ValueError(f"x-sdk-opt-ins of {name} must name distinct optional boolean members: {names}")
+        return tuple(names)
+
+    inventory = load("list-providers")
+    condition, allowed = inventory["if"]["anyOf"], inventory["then"]["properties"]["operation"]["const"]
+    gated = {member for rule in condition for member in rule["required"]}
+    by_operation = {}
+    for operation, names in inventory["x-sdk-opt-ins"].items():
+        if operation not in inventory["properties"]["operation"]["enum"] or gated & set(names) and operation != allowed:
+            raise ValueError(f"x-sdk-opt-ins of list-providers asks {operation} for what it does not allow")
+        by_operation[operation] = members("list-providers", names)
+    return [f"RUN_OPT_INS = {members('run', load('run')['x-sdk-opt-ins'])!r}",
+            f"INVENTORY_OPT_INS = {by_operation!r}",
+            f"INSTALL_OPT_INS = {members('install-cli', load('install-cli')['x-sdk-opt-ins'])!r}"]
+
+
+def _may_be_true(member: dict) -> bool:
+    return (("type" in member or "const" in member) and member.get("type", "boolean") == "boolean"
+            and member.get("const", True) is True and True in member.get("enum", [True]))
 
 
 def status_query_lines(load) -> list[str]:

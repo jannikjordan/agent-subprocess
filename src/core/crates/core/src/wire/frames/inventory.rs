@@ -1,6 +1,7 @@
 //! The `list_providers` request.
 
 use super::Inbound;
+use crate::rules::run_rules::table;
 use crate::wire::fields::{deadline, executable};
 use crate::wire::members::{Field, Projection, plain};
 use serde_json::{Map, Value};
@@ -66,10 +67,10 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
         };
         let include_models = match frame.get("include_models") {
             None => false,
-            Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
+            Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some(table::MODEL_OPERATION)),
         };
         let requested_operation = operation.clone();
-        let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
+        let operation = if include_models && operation.is_none() { Some(table::MODEL_OPERATION.into()) } else { operation };
         let model_names = match frame.get("model_names") {
             None => false,
             Some(value) => value.as_bool().ok_or(())?,

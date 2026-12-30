@@ -178,6 +178,15 @@ RUN_SESSION_DEFAULT = 'ephemeral'
 RUN_SESSION_FIELDS = {'ephemeral': {}, 'persistent': {'session': 'persistent'}}
 RUN_SESSION_ERROR = 'Choose an ephemeral or persistent session.'
 RUN_NESTED_OPT_INS = (('app_tools', ('servers',), 'app_tools_multi_server'),)
+RUN_OPT_INS = ('run_usage', 'tool_inventory')
+INVENTORY_OPT_INS = {'auth': ('operation_facts_v1', 'windows_install')}
+INSTALL_OPT_INS = ('windows_install',)
+APP_SESSION_OMITTED = ('workspace_trusted', 'approval_mode')
+CHAT_SESSION_FIELDS = {'persistent': {}, 'ephemeral': {'session': 'ephemeral'}}
+CHECK_CHAT_LEFT_OUT = ('context_window', 'sub_agents')
+MODEL_OPERATIONS = (None, 'run')
+MODEL_OPERATION = 'run'
+POLICY_MANUAL_REPLY = ('invalid_request', 'Manual replies are unavailable while approval_policy is active.')
 QUERY_RETENTION_PAIRS = {None: (('ephemeral', False), ('persistent', False), ('persistent', True), (None, False)), 'run': (('ephemeral', False), ('persistent', False), ('persistent', True), (None, False)), 'interactive': (('ephemeral', False), ('persistent', False), ('persistent', True), (None, False), (None, True))}
 QUERY_DISCOVERY = {'run': ((None, 'run'), True), 'interactive': ((None, 'chat'), False)}
 QUERY_PROFILE_SELECTION_ORDER = {'app_tools': ('app_tools_multi_server', 'app_tools_system_prompt', 'sub_agents', 'turn_usage', 'context_usage', 'compact', 'context_window', 'text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage', 'run_usage', 'live_usage', 'max_turns', 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases')}
@@ -189,6 +198,7 @@ AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
 AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
 AUTH_TIMEOUT_REQUIRES_GUI = {('codex', 'device'): False, ('claude', 'gui'): True}
+AUTH_TIMEOUT_CODES = ('timeout',)
 AUTH_GUI_PROGRESS = {('claude', 'gui'): 2}
 # Whether a sign-in's core is killed at watchdog expiry, and whether its frames may be traced.
 AUTH_KILL_CORE_AT_EXPIRY = False
@@ -199,7 +209,9 @@ AUTH_CODE_NOT_AWAITED = 'No sign-in code is awaited now.'
 AUTH_CODE_UNCONFIRMED = "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
-AUTH_SIGN_IN_KINDS = {'code': 'code_challenge', 'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
+# The pages an installer or update result may name: none, or the provider's own.
+INSTALL_SETUP_PAGES = {'claude': (None, 'https://code.claude.com/docs/en/setup'), 'codex': (None, 'https://developers.openai.com/codex/cli/')}
+AUTH_EVENT_KINDS = {None: ('started', 'code_answer'), 'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})

@@ -14,6 +14,7 @@ from .._codec.results import Finished, OperationFacts
 from .._codec.run_request import prepare_run
 from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
 from .._install import InstallOperation
+from .._protocol_tables import INVENTORY_OPT_INS, RUN_OPT_INS
 from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, SubAgents, _Inventory, _as_error, _status_of
 from .._session_events import SessionFailure, SessionResult
 from .._settings import Settings, read_chat, read_run
@@ -32,6 +33,8 @@ _TOKEN_TEXT = _DEADLINE_KEY + repr(_DEADLINE_TOKEN).encode()
 @dataclass(frozen=True, slots=True)
 class RunOperation(OperationFacts):
     """One run: its frame, its inbound checks and its synthesized results."""
+
+    opt_ins = RUN_OPT_INS
 
     run_id: str
     request: RunRequest
@@ -175,6 +178,10 @@ class InventoryOperation(OperationFacts):
     executables: Mapping | None = None
     operation: str | None = None
     include_models: bool = False
+
+    @property
+    def opt_ins(self) -> tuple[str, ...]:
+        return INVENTORY_OPT_INS.get(self.operation, ())
 
     @property
     def budget(self) -> object:
