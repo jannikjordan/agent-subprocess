@@ -591,13 +591,23 @@ class PackageTest(unittest.TestCase):
 
     def test_argument_gate_rejects_a_descendant_that_holds_stdout(self):
         directory = Path(tempfile.mkdtemp())
-        core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 8000}]}}, {"exit": 2}, directory=directory)
+        core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 60_000}]}}, {"exit": 2}, directory=directory)
         started = time.monotonic()
         with self.assertRaisesRegex(ValueError, "left stdout open"):
             self.check_argument_gate(core, _binaries.fake_cli())
         self.assertLess(time.monotonic() - started, package.ARGUMENT_GATE_SECONDS + 2)
-        # A live descendant would hold its executable open on Windows.
-        shutil.rmtree(directory)
+        # A live descendant would hold its executable open on Windows. Ending the
+        # job returns before Windows released the file of a killed one, so the
+        # delete gets a bound far below the descendant's sleep.
+        give_up = time.monotonic() + 10
+        while True:
+            try:
+                shutil.rmtree(directory)
+                break
+            except PermissionError:
+                if time.monotonic() > give_up:
+                    raise
+                time.sleep(0.05)
 
     def test_staging_checks_a_core_from_a_relative_release_directory(self):
         triple = "x86_64-pc-windows-msvc" if os.name == "nt" else "x86_64-unknown-linux-musl"
