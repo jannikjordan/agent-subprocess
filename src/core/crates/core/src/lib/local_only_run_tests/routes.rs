@@ -167,9 +167,11 @@ async fn route_answer_deltas() {
     assert_run_route(json!({"answer_deltas":true}), unchanged).await;
 }
 
+// Turn limits exist only for workspace reads on macOS.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn route_turn_limit() {
-    assert_run_route(json!({"max_turns":2}), unchanged).await;
+    assert_run_route(json!({"max_turns":2, "permissions":"workspace_read"}), unchanged).await;
 }
 
 #[tokio::test]
@@ -178,6 +180,7 @@ async fn route_run_usage() {
 }
 
 /// The CLI stops the turn at its limit and exits unsuccessfully.
+#[cfg(target_os = "macos")]
 fn cut_off(script: &mut Vec<Value>) {
     let result = &mut script.last_mut().unwrap()["send"];
     result["subtype"] = json!("error_max_turns");
@@ -186,6 +189,7 @@ fn cut_off(script: &mut Vec<Value>) {
 }
 
 /// A cutoff surfaces as the turn limit with and without the usage guard.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_turn_cutoff_ends_the_run_as_the_turn_limit() {
     for guarded in [false, true] {
@@ -195,7 +199,7 @@ async fn a_turn_cutoff_ends_the_run_as_the_turn_limit() {
             }
             cut_off(script);
         });
-        let mut extra = json!({"max_turns":2});
+        let mut extra = json!({"max_turns":2, "permissions":"workspace_read"});
         if guarded {
             write_claude_state(&fake, |_| ());
             extra["max_used_percent"] = json!({"weekly":80});
