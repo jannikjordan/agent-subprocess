@@ -10,10 +10,14 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
 use std::io::{self, Write};
 
-const MAX_CONTAINERS: usize = 32;
-const MAX_VALUES: usize = 65_536;
-const MAX_NUMBER_BYTES: usize = 64;
-const MAX_DIGITS: usize = 34;
+// A path, so the conformance tests can compile this file on its own.
+#[path = "exact_limits.rs"]
+mod limits;
+use limits::{
+    MAX_EXACT_ADJUSTED, MAX_EXACT_CONTAINERS as MAX_CONTAINERS, MAX_EXACT_DIGITS as MAX_DIGITS,
+    MAX_EXACT_EXPONENT, MAX_EXACT_NEGATIVE_ADJUSTED, MAX_EXACT_NUMBER_BYTES as MAX_NUMBER_BYTES,
+    MAX_EXACT_VALUES as MAX_VALUES,
+};
 pub(crate) const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -56,7 +60,7 @@ impl Decimal {
             }
             None => (unsigned, 0),
         };
-        if !(-999..=999).contains(&exponent) {
+        if exponent.unsigned_abs() as usize > MAX_EXACT_EXPONENT {
             return None;
         }
         let (whole, fraction) = match mantissa.split_once('.') {
@@ -82,11 +86,12 @@ impl Decimal {
         let exponent =
             exponent + (significant.len() - trimmed.len()) as i16 - fraction.len() as i16;
         let adjusted = exponent + trimmed.len() as i16 - 1;
-        if trimmed.len() > MAX_DIGITS || !(-308..=18).contains(&adjusted) {
+        let range = -(MAX_EXACT_NEGATIVE_ADJUSTED as i16)..=MAX_EXACT_ADJUSTED as i16;
+        if trimmed.len() > MAX_DIGITS || !range.contains(&adjusted) {
             return None;
         }
         let coefficient = trimmed.parse::<u128>().ok()?;
-        if adjusted == 18 {
+        if adjusted == MAX_EXACT_ADJUSTED as i16 {
             // Compare against a scaled integer endpoint, so a fractional
             // excess over that endpoint cannot disappear by rounding.
             let endpoint = i64::MAX as u128 + u128::from(negative);

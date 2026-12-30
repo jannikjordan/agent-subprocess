@@ -16,6 +16,7 @@ use std::path::PathBuf;
 const FIXTURE_BUDGET: Duration = Duration::from_secs(120);
 
 /// The longest line read from a CLI in a configured run.
+#[cfg(test)]
 const NATIVE_RECORD_LIMIT: usize = 1024 * 1024;
 
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.

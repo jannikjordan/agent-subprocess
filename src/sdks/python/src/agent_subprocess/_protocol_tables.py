@@ -162,6 +162,13 @@ MAX_RUN_TAG_VALUE_BYTES = 256
 MAX_RUN_TAGS_BYTES = 2048
 MAX_COMPACTION_PLACES = 32
 MAX_PROMPT_BYTES = 1048576
+MAX_EXACT_CONTAINERS = 32
+MAX_EXACT_VALUES = 65536
+MAX_EXACT_NUMBER_BYTES = 64
+MAX_EXACT_DIGITS = 34
+MAX_EXACT_EXPONENT = 999
+MAX_EXACT_ADJUSTED = 18
+MAX_EXACT_NEGATIVE_ADJUSTED = 308
 PROTOCOL_VERSION = 1
 WIRE_ID_PATTERN = '[A-Za-z0-9._:-]{1,128}'
 IDENTIFIER_PATTERN = '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'
@@ -175,6 +182,48 @@ MAX_IMAGE_BYTES = 1048576
 MAX_IMAGE_COUNT = 4
 MAX_IMAGE_BASE64_BYTES = 1572864
 APP_TOOLS_PERMISSION = 'app_tools'
+INPUT_MESSAGES = {
+    'attested_removed': 'App tools no longer run under an attested supervisor. Build the request again.',
+    'image_bytes': 'An image must contain between 1 byte and 1 MiB.',
+    'image_count': 'Attach at most four images.',
+    'image_total': 'The encoded images exceed the 1.5 MiB limit.',
+    'image_object': 'Images must be bounded ImageInput objects.',
+    'image_text': 'Supply nonempty text without NUL characters with images.',
+    'prompt_rejected': 'The prompt or image attachments are invalid.',
+    'executables': 'Use a trusted codex or claude command with an absolute executable path.',
+    'executable_path': 'The executable override needs a nonempty path.',
+    'inventory_operation': 'operation must be run, interactive or auth.',
+    'question_operation': 'operation must be run or interactive.',
+    'native_tools_operation': 'native_tools requires operation="run" or operation="interactive".',
+    'run_features': 'selected must be a tuple of registered run feature names.',
+    'features': 'selected must be a tuple of registered feature names.',
+    'session_resume': 'Invalid session or resume selector.',
+    'permissions_selector': 'Invalid permissions selector.',
+    'approval_mode_selector': 'Invalid approval_mode selector.',
+    'auth_provider': 'provider must be codex or claude.',
+    'auth_method': 'method must be browser, code, device, gui or terminal.',
+    'run_id': 'The run ID must be 1 to 128 safe characters.',
+    'session_ref': 'The session reference must be 1 to 128 safe characters.',
+    'command_id': 'The command ID must be 1 to 128 safe characters.',
+    'session_command': 'Unknown session command.',
+    'frame_limit': 'The request exceeds the 8 MiB frame limit.',
+    'request_too_large': 'The {request} request is too large.',
+    'command_too_large': 'The session command is too large.',
+    'provider': 'The provider must be codex or claude.',
+    'provider_launch': 'Choose the codex or claude provider.',
+    'permission_profile': 'Unknown permission profile.',
+    'approval_mode': 'The approval mode must be an identifier.',
+    'acknowledgement': 'The full-access acknowledgement must be true or false.',
+    'payload': 'The request payload must be a strict JSON object within its limits.',
+    'prompt_file_size': 'The prompt exceeds the 1 MiB limit.',
+    'prompt': 'Supply a Prompt with text for the provider.',
+    'model_literal': 'model_literal must be a boolean.',
+    'report_spec': 'Describe reports with a ReportSpec of named ReportType entries.',
+    'unencodable': 'The request cannot be encoded as UTF-8 JSON.',
+    'trust_token': 'Invalid workspace trust preview token.',
+    'auth_bad_frame': 'The core sent an invalid authentication frame.',
+}
+CHECK_LONG_BYTES = 65536
 RUN_SESSION_DEFAULT = 'ephemeral'
 RUN_SESSION_FIELDS = {'ephemeral': {}, 'persistent': {'session': 'persistent'}}
 RUN_SESSION_ERROR = 'Choose an ephemeral or persistent session.'

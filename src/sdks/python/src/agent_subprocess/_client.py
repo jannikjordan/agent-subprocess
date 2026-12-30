@@ -84,7 +84,7 @@ class Session:
             try:
                 prompt = Prompt(prompt.content, images=prompt.images)
             except (TypeError, ValueError, AttributeError):
-                raise RunSettingError("invalid_request", "The prompt or image attachments are invalid.") from None
+                raise RunSettingError("invalid_request", _protocol_tables.INPUT_MESSAGES["prompt_rejected"]) from None
             request = replace(request, prompt=prompt)
         try:
             self._tags, tags_fit = _snapshot_tags(request.tags), True
@@ -329,7 +329,7 @@ class Client:
 
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
         self._executables = {}
-        refusal = "Use a trusted codex or claude command with an absolute executable path."
+        refusal = _protocol_tables.INPUT_MESSAGES["executables"]
         try:
             overrides = [(provider, executable) for provider, executable in (executables or {}).items()]
         except Exception:  # the caller's object; its own text stays out
@@ -354,7 +354,7 @@ class Client:
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
         if operation is not None and operation not in tuple(_protocol_tables.INVENTORY_OPERATIONS):
-            raise ValueError("operation must be run, interactive or auth.")
+            raise ValueError(_protocol_tables.INPUT_MESSAGES["inventory_operation"])
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
         try:
@@ -379,7 +379,7 @@ class Client:
     def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float,
               include_identity: bool = False) -> AuthSession:
         if not isinstance(provider, str) or provider not in _protocol_tables.PROVIDERS:
-            raise ValueError("provider must be codex or claude.")
+            raise ValueError(_protocol_tables.INPUT_MESSAGES["auth_provider"])
         try:
             _deadline(seconds)
         except WireError as error:
@@ -397,7 +397,7 @@ class Client:
         (device code authorization). The library cannot enable it.
         """
         if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
-            raise ValueError("method must be browser, code, device, gui or terminal.")
+            raise ValueError(_protocol_tables.INPUT_MESSAGES["auth_method"])
         session = self._auth(provider, "sign_in", method, deadline_seconds)
         try:
             yield session
