@@ -61,10 +61,10 @@ use run::CleanupNotice;
 #[cfg(test)]
 pub(crate) use run::{TEST_SPAWN_REPLY_DELAY, TEST_UNCONFIRMED_CLEANUP};
 pub use run::{Exit, Output, run_child};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use spawn::TEST_CHECKED_STARTS;
 pub(crate) use run::{run_child_in, run_child_with_settlement};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use options::copy_program;
 #[cfg(all(test, unix))]
 pub(crate) use options::marker_program;

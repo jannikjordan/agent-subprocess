@@ -60,7 +60,11 @@ class Refused(unittest.IsolatedAsyncioTestCase):
                             {"permissions": "user_cli", "workspace_trusted": True}):
                 with self.subTest(provider=provider, **options):
                     result = await self.client().run(RunRequest(provider, self.folder, Prompt.text("Hi"), **options))
-                    self.assertEqual((result.status, result.error.code), ("failed", CODE))
+                    # Only macOS offers Claude's workspace reads, so the others answer as
+                    # they do without the mode.
+                    elsewhere = (provider, options.get("permissions")) == ("claude", "workspace_read")
+                    code = "unsupported_setting" if elsewhere and sys.platform != "darwin" else CODE
+                    self.assertEqual((result.status, result.error.code), ("failed", code))
         self.assert_nothing_started()
 
     async def test_a_chat(self):

@@ -8,7 +8,9 @@ use super::*;
 use crate::providers::claude_session::app_tools::complete_provenance;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
+#[cfg(unix)]
 use crate::system::policy::Asked;
+#[cfg(unix)]
 use std::fs;
 use std::ffi::OsString;
 
