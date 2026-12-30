@@ -16,7 +16,7 @@ from _repository import REPOSITORY
 from _rule_approvals import approval_cases, written
 from _rule_answers import SYSTEM, settle, tracked
 from _rule_facts import _HELLO, _READ, _RUN_ID, _SENT, FakeCore, check_steps, complete, control_lane, core_read
-from _rule_older_core import CURRENT_HELLOS, REFUSED_RUNS
+from _rule_older_core import CURRENT_HELLO, REFUSED_RUNS
 from _rule_public import reduce
 from _rule_values import CASES, request_fields
 from agent_subprocess import Client, RunRequest, SessionRequest, _auth, _install, _session_api, _trust, _update
@@ -217,7 +217,7 @@ async def _replayed(recorder, cases, features: list | None = None, writes: bool 
             hello, steps = dict(_HELLO, features=extra), (_READ,)
         else:
             hello, steps = dict(_HELLO, features=features), (_READ, *extra)
-        older = features is None and not name.endswith(CURRENT_HELLOS)
+        older = features is None and not name.endswith(CURRENT_HELLO)
         if lane is not None and not older:
             steps = (*check_steps(lane), *steps)
         core, client = await cores.get()
