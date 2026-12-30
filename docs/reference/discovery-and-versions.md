@@ -161,15 +161,21 @@ effort. If only the usage read needs a missing option, usage is `unavailable`.
 login, settings and sessions. Every call reads them from your app's environment
 when it starts: sign-in, sign-out, status, the inventory, runs and chats.
 
-- Unset or empty means the CLI's default folder under the home directory. The
-  library then adds no variable.
+- Unset means the CLI's default folder under the home directory. The library
+  then adds no variable.
+- An empty value counts as unset for sign-in, status, the inventory, restricted
+  runs and chats. Configured runs and [workspace trust](workspace-trust.md)
+  refuse it.
 - A relative folder counts from the working directory of your app.
-- The CLI gets the folder as an absolute path with links followed, the same
-  string as at sign-in. A configured run refuses a relative folder or a link.
+- Restricted runs and chats give the CLI the folder as sign-in does: an absolute
+  path with links followed. A configured run refuses a relative folder or a link.
 - Restricted runs, sign-in and status refuse a folder that is not valid Unicode
-  or cannot be resolved. A Codex folder must exist, Claude Code creates its own.
-- A restricted run or check fails if the CLI reports another folder. No prompt
-  is sent.
+  or cannot be resolved. Chats and configured runs refuse a `CODEX_HOME`
+  that is not valid Unicode. A Codex folder must exist, Claude Code creates
+  its own.
+- With a variable set, a restricted run or check needs the CLI to report the
+  folder: Claude Code as `configDirectory`, Codex as `codexHome`. It fails if the
+  CLI reports another folder or none, and no prompt is sent.
 - The flags that restrict a run are the same with any folder. Files in the folder
   count as the files of the default folder do.
 - The MCP servers of [app tools](app-tools.md) do not get the variables.
