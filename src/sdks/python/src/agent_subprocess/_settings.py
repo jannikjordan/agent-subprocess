@@ -28,8 +28,6 @@ from ._models import (
 )
 from ._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
-# Text beyond this goes as its length; the frame schema's `$long` minimum.
-_LONG_BYTES = 64 * 1024
 # Far above every limit of a setting, so a longer or deeper value is refused
 # by the core whether or not the rest of it is read.
 _MOST_ENTRIES = 1024
@@ -236,7 +234,7 @@ def _text(value: str) -> object:
         size = len(str.encode(value))
     except UnicodeEncodeError:
         return {"$invalid": "text", **nul}
-    if size > _LONG_BYTES:
+    if size > _tables.CHECK_LONG_BYTES:
         return {"$long": size, **nul}
     return value if type(value) is str else {"$text": str.__str__(value)}
 

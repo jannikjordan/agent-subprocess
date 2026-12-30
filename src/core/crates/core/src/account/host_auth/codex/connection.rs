@@ -5,6 +5,7 @@ use super::{
     account_method_missing, failed,
 };
 pub(super) use crate::account::host_auth::address::browser_url;
+use crate::account::auth::SignInDetails;
 use crate::account::host_auth::{Method, Progress, Snapshot, Status};
 use crate::base::failure::{Failure, Result};
 use crate::providers::codex_app_server::rpc::{self, Message, Received, RequestId};
@@ -101,13 +102,13 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         }
     }
 
-    pub(super) async fn snapshot(&mut self) -> Result<Snapshot> {
+    pub(super) async fn snapshot(&mut self, include_identity: bool) -> Result<Snapshot> {
         let id = self
             .writer
             .request("account/read", json!({"refreshToken":false}))
             .map_err(|_| failed())?;
         let data = self.reply(&id, ReplyFor::Other).await?;
-        parse_snapshot(&data).ok_or_else(|| failed().into())
+        parse_snapshot(&data, include_identity).ok_or_else(|| failed().into())
     }
 
     pub(super) async fn sign_out(&mut self, op: &Exchange<'_>, snapshot: &mut Snapshot) -> Result<()> {
@@ -124,7 +125,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         // Confirm the account even if its status lags the logout reply.
         let verify = async {
             loop {
-                let current = self.snapshot().await?;
+                let current = self.snapshot(false).await?;
                 if current.status == Status::Out {
                     *snapshot = current;
                     return Ok(());
@@ -185,7 +186,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 }
                 Completion::Invalid => return Err(failed().into()),
             }
-            *snapshot = op.until(self.snapshot()).await??;
+            *snapshot = op.until(self.snapshot(false)).await??;
             settled = true;
             if snapshot.status != Status::Eligible {
                 return Err(Failure::new(
@@ -304,7 +305,7 @@ pub(super) fn challenge(method: Method, answer: &Value) -> Option<Progress> {
     }
 }
 
-fn parse_snapshot(data: &Value) -> Option<Snapshot> {
+fn parse_snapshot(data: &Value, include_identity: bool) -> Option<Snapshot> {
     use crate::account::auth::AuthSource;
     let required = data["requiresOpenaiAuth"].as_bool()?;
     let account = data.get("account")?;
@@ -329,10 +330,14 @@ fn parse_snapshot(data: &Value) -> Option<Snapshot> {
                 } else {
                     Status::Ineligible
                 };
+                let details = (status == Status::Eligible)
+                    .then(|| SignInDetails::codex(account, include_identity))
+                    .unwrap_or_default();
                 return Some(Snapshot {
                     auth_source: (status == Status::Eligible).then_some(AuthSource::Subscription),
                     status,
                     plan: public_plan,
+                    details,
                 });
             }
             _ => return None,
@@ -341,6 +346,7 @@ fn parse_snapshot(data: &Value) -> Option<Snapshot> {
     Some(Snapshot {
         status,
         plan: None,
+        details: Default::default(),
         auth_source: crate::account::auth::codex_api_key(data.as_object()?).then_some(AuthSource::ApiKey),
     })
 }

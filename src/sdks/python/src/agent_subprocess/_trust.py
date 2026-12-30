@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from . import _protocol_frames as frames
+from . import _protocol_frames as frames, _protocol_tables as tables
 from ._install import accept_operation
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
@@ -94,7 +94,7 @@ class TrustOperation(OperationFacts):
                      maintenance_window=self.maintenance_window, dry_run=self.dry_run, consent=self.consent)
         if self.preview_token is not None:
             if not isinstance(self.preview_token, str):
-                raise _bad_request("Invalid workspace trust preview token.")
+                raise _bad_request(tables.INPUT_MESSAGES["trust_token"])
             frame["preview_token"] = self.preview_token
         if self.executable is not None:
             frame["executable"] = self.executable
