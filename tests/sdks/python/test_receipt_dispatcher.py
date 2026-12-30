@@ -50,12 +50,12 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
     async def test_registration_precedes_writability_and_immediate_receipt(self):
         pending = await self.dispatcher.register("c1", b"one")
         await self.transport.entered.wait()
-        self.assertTrue(self.dispatcher)
+        self.assertTrue(self.dispatcher._pending)
         self.assertEqual(self.transport.writes, [])
         self.transport.on_write = lambda frame: self.dispatcher.consume(receipt("c1"))
         self.transport.writable.set()
         self.assertEqual((await asyncio.wait_for(pending, 1)).outcome, "accepted")
-        self.assertFalse(self.dispatcher)
+        self.assertFalse(self.dispatcher._pending)
         self.assertEqual(self.transport.writes, [b"one"])
 
     async def test_abandoned_waiter_does_not_cancel_submission_or_lose_rejected_receipt(self):
@@ -72,7 +72,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(pending, 1)
         self.assertEqual(result.outcome, "rejected")
         self.assertEqual(self.dispatcher._bytes, 0)
-        self.assertFalse(self.dispatcher)
+        self.assertFalse(self.dispatcher._pending)
 
     async def test_loss_before_write_settles_all_waiters_and_cancels_writer(self):
         pending = [await self.dispatcher.register(str(i), b"frame") for i in range(3)]
@@ -155,7 +155,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([outcome.code for outcome in outcomes], ["core_error"] * 2)
         self.assertNotIn("private", outcomes[0].message)
         self.assertEqual(self.transport.writes, [b"frame"])
-        self.assertFalse(self.dispatcher)
+        self.assertFalse(self.dispatcher._pending)
         self.assertFalse(self.dispatcher._queued)
 
     async def test_close_withdraws_queued_reply_while_preserving_the_close_write(self):
@@ -169,7 +169,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.transport.writable.set()
         await asyncio.wait_for(close, 1)
         self.assertEqual(self.transport.writes, [b"close"])
-        self.assertFalse(self.dispatcher)
+        self.assertFalse(self.dispatcher._pending)
 
     async def test_pipelined_limit_bounds_tracking_and_settles_unadmitted_suffix(self):
         from agent_subprocess._codec.session import SessionFrames
