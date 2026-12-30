@@ -90,6 +90,8 @@ class SelectionTest(unittest.TestCase):
         notice = accept(dict(type='session_event', session_ref='r', provider='codex', sequence=1,
                              turn_id=None, kind='notice', data=dict(reason='events_discarded', count=2)))
         self.assertEqual(notice['data']['count'], 2)
+        accept(dict(type='commands_done', session_ref='r', provider='codex', last_sequence=1, ordinary_count=0,
+                    close_id=None, status='cancelled', error_code='cancelled'))
         result = accept(dict(type='finished', result=dict(run_id='r', provider='codex', status='cancelled',
                         text=None, error=dict(code='cancelled', message='Cancelled.'))))
         self.assertEqual(result.result.status, 'cancelled')
@@ -120,6 +122,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
                         *([] if missing else checked_steps('d', True)),
                         {'read_stdin': {'lines': 1}},
+                        {'emit': dict(type='commands_done', session_ref='d', provider=provider, last_sequence=0, ordinary_count=0, close_id=None, status='closed', error_code=None)},
                         {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
                     ]}, 'observed.jsonl')
                     with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
