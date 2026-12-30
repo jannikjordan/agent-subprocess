@@ -1,9 +1,10 @@
 //! The host's policy file. It is read through held descriptors from `/`
 //! without following a link, and every component must be owned by root and
 //! closed to writes of others. The file is looked at before it is opened.
-//! Anything that cannot be verified is an error. The filesystem counts only
-//! where there is a file or the application asks for the mode: elsewhere a
-//! host without a policy stays as it was.
+//! Anything that cannot be verified is an error, with one exception: a host
+//! that has no policy folder and an application that asks for nothing stay as
+//! they were. The filesystem counts only where there is a file or the
+//! application asks for the mode.
 
 use crate::system::platform::schema_file::{
     look_entry, open_entry, open_search_root, policy_mount_accepted,
@@ -13,7 +14,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The components below `/`. macOS keeps `/etc` as a link to `/private/etc`.
 const COMPONENTS: &[&str] = if cfg!(target_os = "macos") {
@@ -44,10 +45,26 @@ pub(super) fn host(wished: bool) -> io::Result<Option<bool>> {
     if let Ok(root) = TEST_ROOT.try_with(Clone::clone) {
         // SAFETY: getuid takes no arguments.
         let owner = unsafe { libc::getuid() };
-        return read_at(open_search_root(&root)?, COMPONENTS, Walk::new(owner, wished));
+        return read_host(&root, COMPONENTS, Walk::new(owner, wished));
     }
-    let root = open_search_root(Path::new("/"))?;
-    read_at(root, COMPONENTS, Walk::new(ROOT_UID, wished))
+    read_host(Path::new("/"), COMPONENTS, Walk::new(ROOT_UID, wished))
+}
+
+/// [`read_at`] below the folder `root`. A failed walk means "no policy" where
+/// nothing asks for the mode and the policy folder verifiably does not exist,
+/// whatever the folders above it look like.
+fn read_host(root: &Path, components: &[&str], walk: Walk) -> io::Result<Option<bool>> {
+    match open_search_root(root).and_then(|held| read_at(held, components, walk)) {
+        Err(_) if !walk.wished && no_folder(root, components) => Ok(None),
+        other => other,
+    }
+}
+
+/// One plain look at the policy folder. Only "not found" says it is missing.
+fn no_folder(root: &Path, components: &[&str]) -> bool {
+    let folders = components.len().saturating_sub(1);
+    let folder = root.join(components[..folders].iter().collect::<PathBuf>());
+    matches!(std::fs::symlink_metadata(folder), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 /// Whether `error` says that the filesystem is why the policy cannot be used.

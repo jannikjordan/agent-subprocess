@@ -279,3 +279,67 @@ fn an_unknown_filesystem_is_recognised() {
     assert_eq!(read(false).unwrap(), None, "{pseudo}");
     assert!(filesystem_rejected(&read(true).unwrap_err()), "{pseudo}");
 }
+
+/// What a host reads that looks as `prepare` made it, without a policy folder,
+/// with one, and with the application asking for the mode.
+fn broken_above(prepare: impl Fn(&Root) -> u32) {
+    for (folder, wished) in [(false, false), (true, false), (false, true)] {
+        let root = Root::new();
+        if folder {
+            root.folder("etc/agent-subprocess");
+        } else {
+            root.folder("etc");
+        }
+        let owner = prepare(&root);
+        let read = read_host(&root.base, PATH, Walk::new(owner, wished));
+        if folder || wished {
+            assert!(read.is_err(), "folder {folder}, wished {wished}");
+        } else {
+            assert_eq!(read.unwrap(), None);
+        }
+    }
+}
+
+fn me() -> u32 {
+    // SAFETY: getuid takes no arguments.
+    unsafe { libc::getuid() }
+}
+
+#[test]
+fn folders_above_that_fail_the_walk_count_only_with_a_policy_folder_or_an_option() {
+    // A foreign owner.
+    broken_above(|_| me() + 1);
+    // A parent that the group may write.
+    broken_above(|root| {
+        root.chmod("etc", 0o775);
+        me()
+    });
+    // `etc` as a link.
+    broken_above(|root| {
+        fs::rename(root.path("etc"), root.path("real")).unwrap();
+        symlink(root.path("real"), root.path("etc")).unwrap();
+        me()
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_above_counts_only_with_a_policy_folder_or_an_option() {
+    broken_above(|root| {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow write"])
+            .arg(root.path("etc"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        me()
+    });
+}
+
+#[test]
+fn a_policy_folder_that_cannot_be_looked_at_is_not_missing() {
+    let root = Root::new();
+    // A file where `etc` belongs: the look fails, but not with "not found".
+    fs::write(root.path("etc"), "").unwrap();
+    assert!(read_host(&root.base, PATH, Walk::new(me(), false)).is_err());
+}
