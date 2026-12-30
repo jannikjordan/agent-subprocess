@@ -60,7 +60,7 @@ fn defaults(facts: &Facts, platform: Platform, local: &Result<LocalOnly, Failure
         .map(|(key, query)| {
             // A question without native tools is never refused.
             let mut rows = answer(&query, facts, platform).unwrap_or_default();
-            close(&mut rows, &query, facts.provider, local);
+            close(&mut rows, &query, facts, local);
             let rows: Vec<usize> = rows
                 .iter()
                 .map(|status| {

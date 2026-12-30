@@ -45,7 +45,7 @@ impl StatusFrame {
     pub(crate) fn answer_under(&self, local: &Result<LocalOnly, Failure>) -> Value {
         let (refusal, features) = match answer(&self.query, &self.facts, self.platform) {
             Ok(mut features) => {
-                close(&mut features, &self.query, self.facts.provider, local);
+                close(&mut features, &self.query, &self.facts, local);
                 (None, features)
             }
             Err(refusal) => (Some(refusal.to_json()), Vec::new()),

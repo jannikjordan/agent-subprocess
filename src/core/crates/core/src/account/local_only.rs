@@ -19,21 +19,13 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
-const PLANS: [&str; 2] = ["pro", "max"];
 const CACHE: &str = "the organization settings cached in the account folder (remote-settings.json) are not empty";
 const UNREADABLE: &str = "a managed Claude settings source or the account folder cannot be read safely; each must be a plain file or folder reached without links";
 const LOOSER: &str = "a managed Claude settings source of this computer sets more than local calls allow";
 const SERVERS: &str = "this computer has a managed-mcp.json, which Claude Code does not combine with the closed MCP configuration of this mode";
 const CHANGED: &str = "a settings source or the account folder changed before the start";
 
-/// Only personal subscriptions run: an organization's settings can arrive
-/// during startup.
-pub(crate) fn check_plan(local_only: LocalOnly, plan: &str) -> std::result::Result<(), Failure> {
-    if local_only == LocalOnly::Off || PLANS.contains(&plan) {
-        return Ok(());
-    }
-    Err(refused("Claude", "only a Pro or Max subscription is offered"))
-}
+pub(crate) use crate::rules::local_only::check_plan;
 
 /// Check every managed source before one Claude process of `function` starts.
 /// The account folder is the one that process is given. Nothing is changed.
@@ -46,7 +38,7 @@ pub(crate) async fn admit_start(
     deadline: Instant,
 ) -> Result<StartGate> {
     if local_only == LocalOnly::Off {
-        return Ok(StartGate::outside_local_only());
+        return Ok(StartGate::never_in_local_only(local_only, function));
     }
     let profile = Provider::Claude
         .store(&restricted_environment(), cwd)
