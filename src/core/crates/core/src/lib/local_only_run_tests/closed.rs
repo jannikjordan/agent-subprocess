@@ -92,7 +92,13 @@ async fn sign_out(fake: &Fake) -> Value {
         crate::account::host_auth::Codes::default(),
         LocalOnly::On(Source::Client),
     );
-    process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), run).await;
+    // A sign-out takes the account's one credential claim.
+    let claims = fake.root.path().join("claims");
+    if !claims.exists() {
+        crate::system::platform::create_private_directory(&claims).unwrap();
+    }
+    let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), run);
+    crate::system::claims::TEST_NAMESPACE.scope(claims, run).await;
     writer.take_finished_for_test().expect("expected terminal frame")
 }
 
