@@ -47,7 +47,6 @@ impl ProviderEvents {
         dispatch: approval::Dispatch,
         mut write: impl FnMut(&mut std::task::Context<'_>, ApprovalWrite<'_>) -> Poll<Result<()>>,
     ) -> Result<()> {
-        use approval::Outcome;
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let instance = dispatch.reply.key.instance;
         let mut changes = self.approval_changes();
@@ -60,106 +59,8 @@ impl ProviderEvents {
                 let mut state = self.gate.lock().unwrap();
                 let close = self.close.borrow();
                 self.stop.with_reason(|stop| {
-                    let reply = &dispatch.reply;
-                    let outcome = match state
-                        .live
-                        .iter()
-                        .position(|live| live.key.same_native(&reply.key))
-                    {
-                        None => Outcome::Gone,
-                        Some(index) if state.live[index].key != reply.key => Outcome::Replaced,
-                        Some(index) => {
-                            let expired = dispatch.deadline.is_some_and(|at| Instant::now() >= at);
-                            let reason = if state.draining || stop.is_some() || close.is_some() {
-                                "draining"
-                            } else if expired {
-                                "timed_out"
-                            } else if dispatch.reason == "answered"
-                                && (state.closed(&reply.key)
-                                    || !state.live[index].accepts(reply))
-                            {
-                                "turn_ended"
-                            } else {
-                                dispatch.reason
-                            };
-                            let refusal;
-                            let reply = if reason == "answered" {
-                                reply
-                            } else {
-                                refusal = approval::Reply {
-                                    key: reply.key.clone(),
-                                    decision: state.live[index].refusal().to_owned(),
-                                    fields: Map::new(),
-                                    credit: None,
-                                };
-                                &refusal
-                            };
-                            // Denial must settle even when legacy chat has no timer.
-                            let refusing = reason != "answered"
-                                || matches!(reply.decision.as_str(), "deny" | "decline" | "cancel");
-                            let refusal_expired = refusing && {
-                                let timer = refusal_timer.get_or_insert_with(|| {
-                                    Box::pin(sleep(if reason == "timed_out" {
-                                        APPROVAL_REFUSAL_WRITE_TIMEOUT
-                                    } else {
-                                        CONTROL_TIMEOUT
-                                    }))
-                                });
-                                if reason == "timed_out" {
-                                    let cutoff = Instant::now() + APPROVAL_REFUSAL_WRITE_TIMEOUT;
-                                    if cutoff < timer.deadline() {
-                                        timer.as_mut().reset(cutoff);
-                                    }
-                                }
-                                Instant::now() >= timer.deadline()
-                                    || timer.as_mut().poll(cx).is_ready()
-                            };
-                            let attempt = if refusal_expired {
-                                Poll::Ready(Err(Failure::timeout()))
-                            } else {
-                                write(cx, ApprovalWrite::Reply(reply))
-                            };
-                            let written = match attempt {
-                                Poll::Pending if expired && !refusing => Err(Failure::timeout()),
-                                Poll::Pending => return Poll::Pending,
-                                Poll::Ready(result) => result,
-                            };
-                            if let Err(failure) = written {
-                                state.live.swap_remove(index);
-                                if let Some(ticket) = reply.key.ticket {
-                                    state.ledger.answered(ticket, false);
-                                }
-                                state.stop_turn_grants(&reply.key);
-                                state.approvals_changed.send_replace(());
-                                return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
-                            }
-                            state.writing = Some(WritingApproval {
-                                instance,
-                                replacement: None,
-                            });
-                            let next_mode = reply.plan_exit_mode();
-                            let ends = reply.decision == "cancel" || next_mode.is_some();
-                            if let Some(ticket) = reply.key.ticket {
-                                // Before the CLI can use the ID again.
-                                state.ledger.answered(ticket, ends);
-                            }
-                            if ends {
-                                // Freeze the old turn before another reply can reach stdin.
-                                // The reopen still requires the completed write receipt.
-                                state.end_authority(&reply.key);
-                            }
-                            if next_mode.is_some() {
-                                // An accepted plan replaces the CLI process.
-                                state.ledger.process_ended();
-                            }
-                            if let Some(mode) = next_mode {
-                                Outcome::PlanAccepted(mode)
-                            } else {
-                                Outcome::Applied(reason, reply.decision.clone())
-                            }
-                        }
-                    };
-                    Poll::Ready((outcome, Ok(())))
+                    let closing = stop.is_some() || close.is_some();
+                    attempt_reply(&mut state, &dispatch, closing, cx, &mut refusal_timer, &mut write)
                 })
             });
             tokio::pin!(writing);
