@@ -130,16 +130,10 @@ def container(node: ast.AST, names: dict[str, str]) -> bool:
     if name := constant_name(node, names):
         return is_container(literals().get(name))
     if isinstance(node, ast.Subscript):
-        table, key, defaults = node.value, node.slice, []
-    elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "get" and node.args and not node.keywords:
-        table, key, defaults = node.func.value, node.args[0], node.args[1:]
-    elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tuple" and len(node.args) == 1:
-        return container(node.args[0], names)
-    else:
-        return False
-    entries = literals().get(constant_name(table, names))
-    return (isinstance(entries, dict) and all(map(is_container, entries.values())) and own(key, names)
-            and all(container(default, names) for default in defaults))
+        entries = literals().get(constant_name(node.value, names))
+        return isinstance(entries, dict) and all(map(is_container, entries.values())) and own(node.slice, names)
+    return (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tuple" and len(node.args) == 1
+            and container(node.args[0], names))
 
 
 def lookup(node: ast.AST, names: dict[str, str]) -> bool:
