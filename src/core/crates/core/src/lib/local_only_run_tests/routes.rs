@@ -18,7 +18,7 @@ pub(super) fn launcher(fake: &Fake) -> PathBuf {
     if !launcher.exists() {
         let binary = evidence::schema_fake_cli();
         if fs::hard_link(&binary, &launcher).is_err() {
-            fs::copy(&binary, &launcher).unwrap();
+            process::copy_program(&binary, &launcher);
         }
     }
     let scenario = fake.root.path().join("scenario.json");

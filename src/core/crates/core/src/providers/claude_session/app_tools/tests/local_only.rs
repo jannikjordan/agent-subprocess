@@ -144,7 +144,7 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     let launcher = fake.directory.join("claude");
     let binary = fake.request["executable"][0].as_str().unwrap().to_owned();
     if fs::hard_link(&binary, &launcher).is_err() {
-        fs::copy(&binary, &launcher).unwrap();
+        process::copy_program(binary.as_ref(), &launcher);
     }
     fs::copy(fake.directory.join("scenario.json"), fake.directory.join("claude.scenario.json"))
         .unwrap();

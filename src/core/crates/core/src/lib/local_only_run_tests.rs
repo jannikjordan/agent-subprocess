@@ -8,6 +8,7 @@ use crate::run::image_input::TEST_ACCEPTANCE_LIMIT;
 use crate::system::policy::{LocalOnly, Source};
 
 mod closed;
+#[cfg(unix)]
 mod gates;
 #[cfg(unix)]
 mod resume;

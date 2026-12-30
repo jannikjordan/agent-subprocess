@@ -187,3 +187,15 @@ pub(crate) fn marker_program(root: &std::path::Path) -> (Vec<OsString>, PathBuf)
     std::fs::write(&script, ": > \"$0.ran\"\n").unwrap();
     (vec!["/bin/sh".into(), script.into()], root.join("program.ran"))
 }
+
+/// Copy a program for a test. `cp` writes it, so no process that this test run
+/// forks meanwhile holds it open for writing, which would refuse its start.
+#[cfg(test)]
+pub(crate) fn copy_program(from: &std::path::Path, to: &std::path::Path) {
+    if cfg!(unix) {
+        let copied = std::process::Command::new("cp").arg(from).arg(to).status().unwrap();
+        assert!(copied.success(), "{to:?}");
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
