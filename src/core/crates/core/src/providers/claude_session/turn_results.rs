@@ -142,7 +142,12 @@ impl Connection<'_> {
         }
         if self.turns.init_by.is_some_and(|by| by <= now) {
             self.turns.init_by = None;
-            if let Some(turn) = self.open_turn().map(|turn| turn.id) {
+            let open = self.open_turn().map(|turn| (turn.id, turn.interrupt.is_some()));
+            if let Some((_, true)) = open {
+                // The app's stop ends the turn, once Claude has answered it.
+                self.turn.as_mut().expect("open turn").outcome = Some("interrupted");
+                self.finish_turn().await?;
+            } else if let Some((turn, false)) = open {
                 // A late answer must not reach the next message.
                 let request = format!("unassigned-{turn}");
                 self.send(codec::control(&request, "interrupt"))?;

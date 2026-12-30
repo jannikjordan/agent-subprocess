@@ -88,8 +88,8 @@ impl<'a> Connection<'a> {
                     .attest_by
                     .unwrap_or_else(|| control_deadline(hook_label!("claude-attestation")));
                 self.turns.init();
-                self.repeat_lost_interrupt()?;
                 self.observe_init(&frame, deadline)?;
+                self.repeat_lost_interrupt()?;
                 self.publish_inventory(&frame).await?;
             }
             Some("control_response") if self.unassigned_settled(&frame).await? => {}

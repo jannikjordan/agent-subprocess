@@ -5,6 +5,7 @@
 
 use super::calls::{Calls, stream_continuation};
 use super::relay::Relay;
+use stops::Stops;
 use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
     check_mode, check_provenance, codec, configured, mismatch, same_names, server, server_error,
@@ -18,6 +19,8 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
+
+mod stops;
 
 /// What a frame meant for the caller.
 pub(super) enum Step {
@@ -59,7 +62,7 @@ pub(super) struct Guard<'a> {
     startup: Instant,
     deadline: Option<Instant>,
     control: Control,
-    interrupt: Option<String>,
+    stops: Stops,
     next_status: Option<Instant>,
     retry: Duration,
     /// Claude reads stdin in order. Only a status request sent after the MCP
@@ -93,7 +96,7 @@ impl<'a> Guard<'a> {
             startup,
             deadline,
             control: Control::default(),
-            interrupt: None,
+            stops: Stops::default(),
             next_status: None,
             retry: FIRST_MCP_RETRY,
             status_follows_handshake: false,
@@ -194,7 +197,7 @@ impl<'a> Guard<'a> {
         let by = now + INIT_TIMEOUT;
         self.phase = Phase::Prompted(self.deadline.map_or(by, |deadline| deadline.min(by)));
         self.revoked = false;
-        self.interrupt = None;
+        self.stops.turn_ended();
         self.next_status = (self.control.outstanding.is_none()).then_some(now + POLL);
         Ok(())
     }
@@ -207,7 +210,7 @@ impl<'a> Guard<'a> {
     /// Withdraw the turn's calls and expect the reply to this interrupt.
     pub(super) fn interrupt(&mut self, request: &str) -> Vec<Value> {
         self.revoked = true;
-        self.interrupt = Some(request.to_owned());
+        self.stops.sent(request);
         self.relay.end_turn(&mut self.calls, self.events)
     }
 
@@ -250,13 +253,10 @@ impl<'a> Guard<'a> {
             return Ok(Step::Settled);
         }
         if kind == "control_response" {
-            let id = frame["response"]["request_id"].as_str();
-            let Some(id) = id.filter(|id| id.starts_with("interrupt-")) else {
-                return self.control_reply(frame, lost);
+            return match self.stops.answer(frame) {
+                Some(step) => Ok(step),
+                None => self.control_reply(frame, lost),
             };
-            // An older, repeated or replayed answer to a stop settles nothing.
-            let current = |sent: &mut String| sent == id && frame["isReplay"] != true;
-            return Ok(self.interrupt.take_if(current).map_or(Step::Settled, |_| Step::Record));
         }
         check_mode(frame)?;
         if kind == "stream_event"

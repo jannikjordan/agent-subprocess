@@ -2,6 +2,7 @@
 
 use super::super::checked_tests::{ID, answers, chat, init, open, question};
 use super::super::*;
+use crate::screening::user_cli::screen::Screen;
 use crate::session::ProviderEvent;
 use serde_json::{Value, json};
 
@@ -23,6 +24,16 @@ async fn started(connection: &mut Connection<'_>) {
     connection.receive(init(), false).await.unwrap();
     connection.verification = None;
     connection.attested = true;
+}
+
+fn given_up(answered: bool) -> attribution::Failing {
+    attribution::Failing {
+        request: "unassigned-1".into(),
+        by: control_deadline(hook_label!("claude-unassigned")),
+        turn: 1,
+        answered,
+        ended: false,
+    }
 }
 
 fn answer(request: &str, subtype: &str) -> Value {
@@ -91,24 +102,43 @@ async fn a_stop_before_init_is_repeated_and_only_the_repeats_answer_ends_the_tur
         child["request"]["agent_id"] = json!("agent");
         connection.receive(child, false).await.unwrap();
         // Superseded, duplicate, unknown and replayed answers settle nothing.
-        let mut replay = answer("interrupt-1-again", "success");
+        let mut replay = answer("interrupt-1-again-1", "success");
         replay["isReplay"] = json!(true);
         for stale in [answer("interrupt-1", "success"), answer("interrupt-1", "success"),
             answer("interrupt-1", "error"), answer("interrupt-9", "success"), replay]
         {
             connection.receive(stale, false).await.unwrap();
         }
-        connection.receive(aborted(), false).await.unwrap();
-        // Another `init` of this turn sends nothing more.
+        // Any further `init` gets a further stop, and only its answer counts.
         connection.receive(init(), false).await.unwrap();
+        connection.receive(aborted(), false).await.unwrap();
+        connection.receive(answer("interrupt-1-again-1", "success"), false).await.unwrap();
         assert!(finished(&mut received).is_empty(), "{answered_first}");
-        connection.receive(answer("interrupt-1-again", "success"), false).await.unwrap();
+        connection.receive(answer("interrupt-1-again-2", "success"), false).await.unwrap();
         assert_eq!(finished(&mut received), ["interrupted"]);
         assert_eq!(
             written(connection, peer).await,
-            ["interrupt-1", "interrupt-1-again", "main:deny", "child:deny"],
+            ["interrupt-1", "interrupt-1-again-1", "main:deny", "child:deny", "interrupt-1-again-2"],
         );
     }
+}
+
+/// A record of background work or of an earlier prompt, before the turn's own.
+#[tokio::test]
+async fn another_init_before_the_own_one_does_not_use_up_the_repeat() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    let (mut connection, peer) = starting(&settings, &events, &store);
+    connection.interrupt(1).await.unwrap();
+    let mut earlier = init();
+    earlier["user_message_uuid"] = json!("prompt-0");
+    connection.receive(earlier, false).await.unwrap();
+    started(&mut connection).await;
+    assert_eq!(
+        written(connection, peer).await,
+        ["interrupt-1", "interrupt-1-again-1", "interrupt-1-again-2"],
+    );
 }
 
 #[tokio::test]
@@ -119,7 +149,6 @@ async fn a_stop_after_init_is_written_once() {
     let (mut connection, peer) = starting(&settings, &events, &store);
     started(&mut connection).await;
     connection.interrupt(1).await.unwrap();
-    connection.receive(init(), false).await.unwrap();
     assert_eq!(written(connection, peer).await, ["interrupt-1"]);
 }
 
@@ -132,7 +161,7 @@ async fn the_turn_of_compact_gets_the_repeat_too() {
     connection.turn.as_mut().unwrap().requested = Some(Default::default());
     connection.interrupt(1).await.unwrap();
     started(&mut connection).await;
-    assert_eq!(written(connection, peer).await, ["interrupt-1", "interrupt-1-again"]);
+    assert_eq!(written(connection, peer).await, ["interrupt-1", "interrupt-1-again-1"]);
 }
 
 #[tokio::test]
@@ -143,22 +172,25 @@ async fn a_rejected_repeat_fails_as_a_rejected_stop_does() {
     let (mut connection, _peer) = starting(&settings, &events, &store);
     connection.interrupt(1).await.unwrap();
     started(&mut connection).await;
-    let rejected = connection.receive(answer("interrupt-1-again", "error"), false).await;
+    let rejected = connection.receive(answer("interrupt-1-again-1", "error"), false).await;
     assert_eq!(rejected.unwrap_err().code(), Some("provider_error"));
 }
 
-/// A close, a failure (also a configured run's policy failure) or the turn's
-/// own result came first.
+/// A close, a failure (also a configured run's policy failure), the turn's own
+/// result, or the result of a turn given up as unassigned came first.
 #[tokio::test]
 async fn an_init_after_the_turn_was_given_up_sends_nothing() {
-    for case in ["close", "failed", "result"] {
+    for case in ["close", "failed", "result", "unassigned"] {
         let settings = chat();
         let store = Store::new(Provider::Claude, None);
         let (events, _received) = ProviderEvents::for_test();
         let (mut connection, peer) = starting(&settings, &events, &store);
         connection.interrupt(1).await.unwrap();
         connection.failed = case == "failed";
-        if case == "result" {
+        if case == "unassigned" {
+            connection.turns.failing = Some(given_up(false));
+        }
+        if case == "result" || case == "unassigned" {
             connection.receive(aborted(), false).await.unwrap();
         }
         connection.receive(init(), case == "close").await.unwrap();
@@ -167,7 +199,7 @@ async fn an_init_after_the_turn_was_given_up_sends_nothing() {
 }
 
 #[tokio::test]
-async fn a_reset_session_gets_no_second_repeat() {
+async fn the_init_of_a_reset_session_gets_the_stop_too() {
     let settings = chat();
     // The reset claims the session it leaves.
     let root = crate::system::platform::TemporaryDirectory::for_test();
@@ -190,9 +222,12 @@ async fn a_reset_session_gets_no_second_repeat() {
     let mut end = aborted();
     end["session_id"] = json!(NEXT);
     connection.receive(end, false).await.unwrap();
-    connection.receive(answer("interrupt-1-again", "success"), false).await.unwrap();
+    connection.receive(answer("interrupt-1-again-2", "success"), false).await.unwrap();
     assert_eq!(finished(&mut received), ["interrupted"]);
-    assert_eq!(written(connection, peer).await, ["interrupt-1", "interrupt-1-again"]);
+    assert_eq!(
+        written(connection, peer).await,
+        ["interrupt-1", "interrupt-1-again-1", "interrupt-1-again-2"],
+    );
 }
 
 /// A turn that is being given up as unassigned keeps the next prompt back until
@@ -203,18 +238,83 @@ async fn an_unassigned_turn_is_not_released_while_the_repeat_is_out() {
     let store = Store::new(Provider::Claude, None);
     let (events, mut received) = ProviderEvents::for_test();
     let (mut connection, _peer) = starting(&settings, &events, &store);
-    connection.turns.failing = Some(attribution::Failing {
-        request: "unassigned-1".into(),
-        by: control_deadline(hook_label!("claude-unassigned")),
-        turn: 1,
-        answered: true,
-        ended: false,
-    });
+    connection.turns.failing = Some(given_up(true));
     connection.interrupt(1).await.unwrap();
     started(&mut connection).await;
     connection.receive(aborted(), false).await.unwrap();
     assert!(finished(&mut received).is_empty());
     assert!(connection.turn.is_some());
-    connection.receive(answer("interrupt-1-again", "success"), false).await.unwrap();
+    connection.receive(answer("interrupt-1-again-1", "success"), false).await.unwrap();
     assert_eq!(finished(&mut received), ["unassigned"]);
+}
+
+/// The turn waits for its own `init` after a result that nobody could place.
+#[tokio::test]
+async fn a_stopped_turn_that_waits_for_its_init_stays_open_for_it() {
+    for comes in [true, false] {
+        let settings = chat();
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        let (mut connection, peer) = starting(&settings, &events, &store);
+        connection.turns.await_init();
+        connection.interrupt(1).await.unwrap();
+        connection.receive(answer("interrupt-1", "success"), false).await.unwrap();
+        assert!(finished(&mut received).is_empty(), "{comes}");
+        let expected = if comes {
+            started(&mut connection).await;
+            connection.receive(aborted(), false).await.unwrap();
+            connection.receive(answer("interrupt-1-again-1", "success"), false).await.unwrap();
+            vec!["interrupt-1", "interrupt-1-again-1"]
+        } else {
+            connection.turns.init_by = Some(Instant::now());
+            connection.expire_attribution().await.unwrap();
+            vec!["interrupt-1"]
+        };
+        assert_eq!(finished(&mut received), ["interrupted"], "{comes}");
+        assert!(connection.turns.failing.is_none());
+        assert_eq!(written(connection, peer).await, expected);
+    }
+}
+
+/// The wait for the `init` runs out while the stop still owes its answer.
+#[tokio::test]
+async fn an_init_that_never_comes_leaves_the_turn_open_until_the_stop_is_answered() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (mut connection, _peer) = starting(&settings, &events, &store);
+    connection.turns.await_init();
+    connection.interrupt(1).await.unwrap();
+    connection.turns.init_by = Some(Instant::now());
+    connection.expire_attribution().await.unwrap();
+    assert!(finished(&mut received).is_empty() && connection.turn.is_some());
+    connection.receive(answer("interrupt-1", "success"), false).await.unwrap();
+    assert_eq!(finished(&mut received), ["interrupted"]);
+}
+
+/// A one-shot run with an approval policy shares the rule.
+#[tokio::test]
+async fn a_configured_session_repeats_the_stop_too() {
+    let mut settings = chat();
+    let environment = crate::system::platform::Environment::default();
+    settings.configured = Some(configured::Policy::new(
+        None,
+        Arc::new(Screen::new(Provider::Claude, environment.clone(), Instant::now() + CONTROL_TIMEOUT)),
+        &environment,
+    ));
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (mut connection, peer) = starting(&settings, &events, &store);
+    connection.interrupt(1).await.unwrap();
+    let mut own = init();
+    for (key, value) in [("apiKeySource", json!("none")), ("tools", json!([])), ("mcp_servers", json!([]))] {
+        own[key] = value;
+    }
+    connection.receive(own, false).await.unwrap();
+    connection.verification = None;
+    connection.attested = true;
+    connection.receive(aborted(), false).await.unwrap();
+    connection.receive(answer("interrupt-1-again-1", "success"), false).await.unwrap();
+    assert_eq!(finished(&mut received), ["interrupted"]);
+    assert_eq!(written(connection, peer).await, ["interrupt-1", "interrupt-1-again-1"]);
 }

@@ -76,10 +76,6 @@ impl<'a> Connection<'a> {
             if turn.interrupt.is_some() {
                 return Ok(());
             }
-            // Nothing else would end a turn that waits for its own `init`.
-            if self.turns.init_by.take().is_some() {
-                turn.outcome = Some("interrupted");
-            }
             // The interrupt covers the sub-agents too.
             let withdrawn = self.write_stop(&format!("interrupt-{id}"))?;
             let awaited = self
@@ -98,16 +94,22 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    /// Claude acknowledges but ignores a stop that comes before the `init` of a
-    /// later turn, so such a stop is written once more when that `init` arrives.
-    /// Call before the `init` marks the turn as started.
+    /// Claude acknowledges but ignores a stop that comes before the `init` of
+    /// the turn it is meant for, and nothing tells whose an `init` is. So every
+    /// one that arrives while the stopped turn is open gets a further stop.
     pub(super) fn repeat_lost_interrupt(&mut self) -> Result<()> {
-        let Some(turn) = self.turn.as_ref().filter(|turn| {
-            !turn.initialized && turn.outcome.is_none() && turn.interrupt.is_some()
+        // A turn given up as unassigned may have had its result already.
+        if self.turns.failing.as_ref().is_some_and(|failing| failing.ended) {
+            return Ok(());
+        }
+        let Some((id, sent)) = self.open_turn().and_then(|turn| {
+            Some((turn.id, turn.interrupt.as_deref()?))
         }) else {
             return Ok(());
         };
-        let withdrawn = self.write_stop(&format!("interrupt-{}-again", turn.id))?;
+        let count = sent.rsplit_once("-again-").and_then(|(_, count)| count.parse::<u64>().ok());
+        let request = format!("interrupt-{id}-again-{}", count.unwrap_or(0) + 1);
+        let withdrawn = self.write_stop(&request)?;
         self.send_all(withdrawn)
     }
 

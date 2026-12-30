@@ -16,7 +16,7 @@ fn lost_stop(delay_ms: u64) -> Vec<Value> {
     ]);
     steps.extend(interrupt(2));
     steps.extend([json!({"sleep_ms":delay_ms}), init("default")]);
-    steps.push(expect(json!({"type":"control_request","request_id":"interrupt-2-again",
+    steps.push(expect(json!({"type":"control_request","request_id":"interrupt-2-again-1",
         "request":{"subtype":"interrupt"}})));
     steps
 }
@@ -44,7 +44,7 @@ fn claude_repeats_a_stop_it_ignored_before_init() {
     let mut steps = lost_stop(0);
     steps.extend([
         send(json!({"$template":"claude.control_success",
-            "response":{"request_id":"interrupt-2-again"}})),
+            "response":{"request_id":"interrupt-2-again-1"}})),
         send(json!({"$template":"claude.result_interrupted"})),
         user("three", ID),
         init("default"),

@@ -254,21 +254,22 @@ async fn lose_a_server(interactive: bool, finished: bool, server: &str) {
     session::assert_named_servers_gone(&fake);
 }
 
-/// Only the answer to the stop in force settles. An older, repeated or replayed
-/// one must not consume the status request that is out.
+/// Only the answer to the newest stop settles. A replaced or replayed one must
+/// not consume the status request that is out; a stop never written still fails.
 #[tokio::test(start_paused = true)]
 async fn only_the_stop_in_force_settles_and_no_other_reaches_the_inventory() {
-    let mut rig = Rig::waiting(false, None).await;
-    rig.guard.interrupt("interrupt-1");
-    rig.guard.interrupt("interrupt-1-again");
     let answer = |id: &str, replayed: bool| {
         json!({"type":"control_response", "isReplay":replayed,
             "response":{"request_id":id, "subtype":"success"}})
     };
-    for stale in [answer("interrupt-1", false), answer("interrupt-1-again", true)] {
+    let mut rig = Rig::waiting(false, None).await;
+    rig.guard.interrupt("interrupt-1");
+    rig.guard.interrupt("interrupt-1-again-1");
+    for stale in [answer("interrupt-1", false), answer("interrupt-1-again-1", true)] {
         assert!(matches!(rig.receive(&stale).unwrap(), Step::Settled));
     }
-    assert!(matches!(rig.receive(&answer("interrupt-1-again", false)).unwrap(), Step::Record));
-    assert!(matches!(rig.receive(&answer("interrupt-1-again", false)).unwrap(), Step::Settled));
+    assert!(matches!(rig.receive(&answer("interrupt-1-again-1", false)).unwrap(), Step::Record));
+    assert!(matches!(rig.receive(&answer("interrupt-1", false)).unwrap(), Step::Settled));
     assert!(matches!(rig.reply(servers()).unwrap(), Step::Settled));
+    assert!(rig.receive(&answer("interrupt-9", false)).is_err());
 }
