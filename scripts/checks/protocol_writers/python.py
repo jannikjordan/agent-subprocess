@@ -40,6 +40,7 @@ def sdk_lines(load) -> list[str]:
     lines += run_request_lines(load)
     lines += opt_in_lines(load)
     lines += chat_request_lines(load)
+    lines += model_request_lines(load)
     lines += status_query_lines(load)
     return lines
 
@@ -85,6 +86,15 @@ def chat_request_lines(load) -> list[str]:
     return [f"APP_SESSION_OMITTED = {omitted!r}",
             f"CHAT_SESSION_FIELDS = {session_fields('chat', schema['properties']['session'])!r}",
             f"CHECK_CHAT_LEFT_OUT = {tuple(left_out)!r}"]
+
+
+def model_request_lines(load) -> list[str]:
+    """The inventory operations that may ask for the model catalog, and the one it is asked as."""
+    inventory = load("list-providers")
+    operation = inventory["x-model-operations"]["asked_without_or_with"]
+    if operation not in inventory["properties"]["operation"]["enum"]:
+        raise ValueError(f"x-model-operations names no inventory operation: {operation}")
+    return [f"MODEL_OPERATIONS = {(None, operation)!r}", f"MODEL_OPERATION = {operation!r}"]
 
 
 def opt_in_lines(load) -> list[str]:

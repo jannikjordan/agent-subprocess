@@ -18,6 +18,13 @@ from .outbound import _PROVIDERS, _argv, _deadline, _encode, _provider
 from .results import _rate_limit, _run_error
 
 
+def model_request(operation: str | None, include_models: bool) -> tuple[str | None, bool]:
+    """The operation a model catalog is asked under, and whether this inventory asks for one."""
+    if include_models and operation in tables.MODEL_OPERATIONS:
+        return tables.MODEL_OPERATION, True
+    return operation, False
+
+
 def encode_list_providers(
     include_usage: bool,
     deadline_seconds: float,
@@ -36,12 +43,12 @@ def encode_list_providers(
     }
     if status_answers:
         frame["status_answers"] = True
-    if include_models and operation in (None, "run"):
+    operation, include_models = model_request(operation, include_models)
+    if include_models:
         frame["include_models"] = True
         frame["model_names"] = True
-        operation = "run"
     if operation is not None:
-        if operation not in ("run", "interactive", "auth"):
+        if operation not in tuple(tables.INVENTORY_OPERATIONS):
             raise _bad_request("operation must be run, interactive or auth.")
         frame["operation"] = operation
     if executables is not None and not isinstance(executables, Mapping):
