@@ -402,6 +402,11 @@ pub(crate) async fn auth_mutation(
             }
             // Claude can create an explicit store on first login. The provider
             // claim also excludes other auth mutations while it has no identity.
+            // Parallel tests would otherwise share the account's one lock.
+            #[cfg(test)]
+            if let Some(base) = &store.test_namespace {
+                return lock_auth_keys(&keys, |key| open_claim_in(base.clone(), base, key));
+            }
             lock_auth_keys(&keys, open_claim)
         },
     );
