@@ -35,16 +35,16 @@ def sign_in_kinds(load) -> dict:
     return load("auth-event")["x-sign-in-kinds"]
 
 
-def event_kinds(load) -> dict:
-    """The kinds of event a core may send, by the sign-in method of the operation. None is an
-    operation without a sign-in."""
-    progress = load("auth-event")["x-progress-kinds"]
+def event_kinds(load) -> tuple[tuple, dict]:
+    """The kinds every sign-in operation may send, and those of each method: the same and the
+    method's challenge. The first are the kinds no method has as its challenge."""
     kinds = sign_in_kinds(load)
-    frames = {frame["properties"]["kind"]["const"] for frame in load("auth-event")["oneOf"]}
+    events = dict.fromkeys(frame["properties"]["kind"]["const"] for frame in load("auth-event")["oneOf"])
     methods = load("auth")["$defs"]["method"]["enum"]
-    if set(kinds) != set(methods) or not {*progress, *kinds.values()} <= frames:
-        raise ValueError("x-progress-kinds and x-sign-in-kinds must name event kinds of each method")
-    return {None: tuple(progress), **{method: (*progress, kinds[method]) for method in methods}}
+    if set(kinds) != set(methods) or not set(kinds.values()) <= events.keys():
+        raise ValueError("x-sign-in-kinds must name an event kind of each sign-in method")
+    progress = tuple(kind for kind in events if kind not in kinds.values())
+    return progress, {method: (*progress, kinds[method]) for method in methods}
 
 
 def timeout_codes(load) -> tuple:
@@ -170,7 +170,8 @@ def _member_lines(load) -> list[str]:
     definitions = load("install-cli")["$defs"]
     remedies = definitions["result"]["properties"]["remedy"]["enum"]
     return [
-        f"AUTH_EVENT_KINDS = {event_kinds(load)!r}",
+        f"AUTH_PROGRESS_KINDS = {event_kinds(load)[0]!r}",
+        f"AUTH_EVENT_KINDS = {event_kinds(load)[1]!r}",
         f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
         f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
         f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",
@@ -205,6 +206,8 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_CODE_UNCONFIRMED = {code_sign_in(load)['code']['unconfirmed']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
         f"INSTALL_SOURCES = {sources!r}",
+        "# The pages an installer or update result may name: none, or the provider's own.",
+        f"INSTALL_SETUP_PAGES = { {name: (None, setup) for name, (_, setup) in sources.items()}!r}",
         *_member_lines(load),
     ]
 
@@ -212,7 +215,8 @@ def python_lines(load, pointer) -> list[str]:
 def rust_lines(load, pointer, rust_str) -> list[str]:
     """The core's constants of the same tables."""
     rows = ", ".join(f"({', '.join(map(rust_str, row[:3]))}, {str(row[3]).lower()})" for row in timeout_hints(load, pointer))
-    lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[{rows}];"]
+    lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[{rows}];",
+             f"pub(crate) const AUTH_TIMEOUT_CODES: &[&str] = &[{', '.join(map(rust_str, timeout_codes(load)))}];"]
     codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
     lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
     for name, values in _installer_codes(load).items():

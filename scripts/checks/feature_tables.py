@@ -21,6 +21,15 @@ def discovery_scopes(load) -> dict:
     return scopes
 
 
+def model_operation(load) -> str:
+    """The inventory operation that a request for models without one, or with it, is asked as."""
+    inventory = load("list-providers")
+    operation = inventory["x-model-operations"]["asked_without_or_with"]
+    if operation not in inventory["properties"]["operation"]["enum"]:
+        raise ValueError(f"x-model-operations names no inventory operation: {operation}")
+    return operation
+
+
 # The provider and profiles that a launch and decoder mapping exist for.
 NATIVE_TOOL_MAPPINGS = {
     "web_search": ("claude", ("prompt_only", "workspace_read")),

@@ -65,7 +65,7 @@ def availability(provider, data) -> InstallerAvailability:
 
 def known_setup(provider, url) -> bool:
     """Whether a result names no page or the provider's own, which an app may open."""
-    return url in (None, tables.INSTALL_SOURCES[provider][1])
+    return url in tables.INSTALL_SETUP_PAGES[provider]
 
 
 def decode_artifact(raw):

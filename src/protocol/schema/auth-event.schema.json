@@ -5,7 +5,6 @@
   "type": "object",
   "x-unique": true,
   "x-sign-in-kinds": {"code": "code_challenge", "browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"},
-  "x-progress-kinds": ["started", "code_answer"],
   "additionalProperties": false,
   "allOf": [
     {
