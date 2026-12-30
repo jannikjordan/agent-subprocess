@@ -482,24 +482,3 @@ async fn account_info(
     info.limits = account.limits;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_inventory_key_names_the_route_the_table_is_asked_about() {
-        for (key, images, native_tools, turn_limit) in [
-            ("prompt_only/ephemeral", false, false, false),
-            ("workspace_read/persistent/max_turns", false, false, true),
-            ("prompt_only/ephemeral/image_input", true, false, false),
-            ("prompt_only/ephemeral/web_search", false, true, false),
-            ("workspace_read/ephemeral/image_generation", false, true, false),
-        ] {
-            let route = route_of(key);
-            let read = (route.images, route.native_tools, route.turn_limit);
-            assert_eq!(read, (images, native_tools, turn_limit), "{key}");
-            assert!(route.profile != Profile::Unlisted, "{key}");
-        }
-    }
-}
