@@ -7,6 +7,7 @@ use std::ffi::{OsStr, OsString};
 
 pub(super) mod claude;
 pub(super) mod codex;
+pub(super) mod local_only;
 pub(super) mod select;
 
 /// One CLI invocation. It drives both the argv and the options to verify.
