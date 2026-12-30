@@ -39,7 +39,11 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         launcher = Path(self.folder, "cli")
         launcher.write_text(f"#!/bin/sh\n: > '{self.marker}'\n")
         launcher.chmod(0o700)
-        patcher = patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(real_core())})
+        # Cached organization settings refuse every Claude process the mode would
+        # start, so that the offered Claude calls end before the launcher too.
+        Path(self.folder, "remote-settings.json").write_text('{"hooks": {}}')
+        patcher = patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(real_core()),
+                                          "CLAUDE_CONFIG_DIR": self.folder})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.executables = dict.fromkeys(PROVIDERS, str(launcher))

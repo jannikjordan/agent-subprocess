@@ -25,12 +25,20 @@ fn parsed(line: &str) -> Inbound {
 }
 
 #[test]
-fn a_wish_refuses_every_operation_in_its_own_shape() {
-    for line in REQUESTS {
-        let writer = Writer::new();
-        assert!(admit(&parsed(line), WISHED, &writer).is_none(), "{line}");
-        let finished = writer.take_finished_for_test().expect(line).to_string();
-        assert!(finished.contains("local_only_refused"), "{finished}");
+fn a_wish_refuses_what_the_table_does_not_offer_in_its_own_shape() {
+    // The Claude run and status; everything of Codex is refused.
+    for (index, line) in REQUESTS.iter().enumerate() {
+        for provider in ["claude", "codex"] {
+            let line = line.replace("claude", provider);
+            let offered = provider == "claude" && [0, 2].contains(&index);
+            let writer = Writer::new();
+            let admitted = admit(&parsed(&line), WISHED, &writer);
+            assert_eq!(admitted.is_some(), offered, "{line}");
+            if !offered {
+                let finished = writer.take_finished_for_test().expect(&line).to_string();
+                assert!(finished.contains("local_only_refused"), "{finished}");
+            }
+        }
     }
 }
 

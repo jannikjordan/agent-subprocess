@@ -8,7 +8,6 @@ use crate::providers::{
     config_path, run_launch,
 };
 use crate::rules::evidence::RunOptIn;
-use crate::rules::local_only::refused;
 use crate::system::policy::LocalOnly;
 use crate::providers::claude_session::guarded::Hold;
 use crate::providers::restrict_launch;
@@ -63,10 +62,6 @@ pub(super) async fn execute(
             .map_err(Into::into);
     }
     let mut checked = request::check(request)?;
-    // Images have no held exchange with a proof, so nothing may start one.
-    if local_only != LocalOnly::Off && !request.images.is_empty() {
-        return Err(refused("Image input", "it has no proof before the prompt").into());
-    }
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
         return Box::pin(claude_session::app_tools::run(

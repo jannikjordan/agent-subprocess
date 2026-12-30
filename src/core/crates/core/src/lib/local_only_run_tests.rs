@@ -7,6 +7,9 @@ use crate::providers::claude_session::proof::tests::{in_force, initialize_reply,
 use crate::run::image_input::TEST_ACCEPTANCE_LIMIT;
 use crate::system::policy::{LocalOnly, Source};
 
+#[cfg(unix)]
+mod routes;
+
 /// The fake of a Claude run that answers every question of the proof.
 /// `change` edits its scripted turn.
 fn proven(plan: &str, change: impl FnOnce(&mut Vec<Value>)) -> (Fake, RunFrame) {

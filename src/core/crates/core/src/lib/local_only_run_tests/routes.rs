@@ -1,0 +1,302 @@
+//! Every Claude route the table offers, through the dispatcher: it asks the
+//! mode, checks the settings sources before each process and proves the
+//! process before a prompt. A refused route starts nothing.
+
+use super::*;
+use crate::system::claims::TEST_NAMESPACE;
+use crate::system::platform::create_private_directory;
+use crate::system::policy::Asked;
+use std::path::PathBuf;
+
+/// The fake under one executable word, as the table asks for in the mode. It
+/// reads the scenario that lies beside it.
+pub(super) fn launcher(fake: &Fake) -> PathBuf {
+    let launcher = fake.root.path().join("claude");
+    if !launcher.exists() {
+        let binary = evidence::schema_fake_cli();
+        if fs::hard_link(&binary, &launcher).is_err() {
+            fs::copy(&binary, &launcher).unwrap();
+        }
+    }
+    let scenario = fake.root.path().join("scenario.json");
+    fs::copy(scenario, fake.root.path().join("claude.scenario.json")).unwrap();
+    launcher
+}
+
+pub(super) fn claims(fake: &Fake) -> PathBuf {
+    let claims = fake.root.path().join("claims");
+    if !claims.exists() {
+        create_private_directory(&claims).unwrap();
+    }
+    claims
+}
+
+/// Send one frame to the dispatcher and give what it finished with.
+pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Value {
+    process::start_test_spawner();
+    let writer = Writer::new();
+    let first = crate::wire::protocol::parse_frame(frame.to_string().as_bytes(), true);
+    let asked = Asked { local_only, require: false };
+    let serve = crate::serve(|_, sender: mpsc::Sender<Inbound>, _, _| {
+        if local_only {
+            sender.try_send(Inbound::LocalOnly(asked)).expect("send wishes");
+        }
+        sender.try_send(first).expect("send request");
+        Ok((writer.clone(), move || drop(sender)))
+    });
+    let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), with_guard_route(serve));
+    let routes = evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run));
+    let code = tokio::time::timeout(Duration::from_secs(30), routes).await.expect("no end");
+    assert_eq!(code, 0);
+    let frame = writer.take_finished_for_test().expect("expected terminal frame");
+    frame.get("result").cloned().unwrap_or(frame)
+}
+
+fn routes() -> Vec<RunRoute> {
+    [Permission::PromptOnly, Permission::WorkspaceRead]
+        .into_iter()
+        .flat_map(|permission| {
+            [Retention::Ephemeral, Retention::Persistent, Retention::Resume]
+                .map(|retention| route(Provider::Claude, permission, retention))
+        })
+        .collect()
+}
+
+/// A run frame of `fake`; `extra` adds and replaces members.
+pub(super) fn run_frame(fake: &Fake, extra: &Value) -> Value {
+    let mut frame = json!({"type":"run", "run_id":"route", "provider":"claude",
+        "cwd":fake.workspace, "prompt":PROMPT, "permissions":"prompt_only",
+        "deadline_seconds":18.0, "executable":[launcher(fake)]});
+    frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    frame
+}
+
+/// Organization settings that Claude cached in the account folder.
+fn cache_organization_settings(fake: &Fake) {
+    fs::write(fake.root.path().join(".claude/remote-settings.json"), r#"{"hooks":{}}"#).unwrap();
+}
+
+fn kinds(fake: &Fake) -> Vec<String> {
+    fake.observations()
+        .iter()
+        .filter(|row| row["argv"].is_array())
+        .filter_map(|row| row["kind"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn assert_switched(argv: &[String]) {
+    let settings = settings_of(argv);
+    for name in ["disableRemoteControl", "disableAgentView", "disableAllHooks"] {
+        assert_eq!(settings[name], true, "{name}: {argv:?}");
+    }
+}
+
+type Change = fn(&mut Vec<Value>);
+
+/// One offered run route: it succeeds behind the proof, a looser answer keeps
+/// its prompt back, and a cached organization setting starts nothing.
+async fn assert_run_route(extra: Value, change: Change) {
+    let (fake, _) = proven("max", change);
+    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(prompts(&fake), 1);
+    assert_switched(&argv_of(&fake, "session"));
+
+    let (fake, _) = proven("max", |script| {
+        change(script);
+        let settings = script.iter_mut()
+            .find(|step| step["send"]["response"]["request_id"] == "settings")
+            .unwrap();
+        settings["send"]["response"]["response"]["effective"]["disableAllHooks"] = json!(false);
+    });
+    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert_eq!(prompts(&fake), 0);
+
+    let (fake, _) = proven("max", change);
+    cache_organization_settings(&fake);
+    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(fake.observations().is_empty(), "no process may start");
+}
+
+fn unchanged(_: &mut Vec<Value>) {}
+
+#[tokio::test]
+async fn route_prompt_only() {
+    assert_run_route(json!({}), unchanged).await;
+}
+
+#[tokio::test]
+async fn route_workspace_read() {
+    assert_run_route(json!({"permissions":"workspace_read"}), unchanged).await;
+}
+
+#[tokio::test]
+async fn route_persistent_chat() {
+    assert_run_route(json!({"session":"persistent"}), unchanged).await;
+}
+
+#[tokio::test]
+async fn route_answer_deltas() {
+    assert_run_route(json!({"answer_deltas":true}), unchanged).await;
+}
+
+#[tokio::test]
+async fn route_output_schema() {
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    assert_run_route(json!({"output_schema":schema}), |script| {
+        let at = script.len() - 2;
+        script[at]["send"]["tools"] = json!(["StructuredOutput"]);
+        script[at + 1]["send"]["structured_output"] = json!({"n": 9223372036854775807_i64});
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn route_reports() {
+    let reports = json!({"reports":[{"name":"checks_finished","fields":{"passed":"boolean"}}]});
+    assert_run_route(json!({"reports":reports}), unchanged).await;
+}
+
+/// The guard reads the account from the first answer and asks for the usage
+/// after the proof.
+pub(super) fn guard_script(script: &mut Vec<Value>) {
+    let ready = script.iter_mut()
+        .find(|step| step["send"]["response"]["request_id"] == "initialize")
+        .unwrap();
+    let ready = &mut ready["send"]["response"]["response"];
+    ready["account"] = json!({"email":"user@example.test", "organization":"Synthetic",
+        "subscriptionType":"max", "apiProvider":"firstParty"});
+    ready["stored_login_organization_uuid"] = json!("synthetic-organization");
+    let at = script.iter().position(|step| step["expect"]["type"] == "user").unwrap();
+    let usage = json!({"rate_limits_available":true, "rate_limits":{"five_hour":null,
+        "seven_day":{"utilization":40, "resets_at":"2031-01-01T00:00:00Z"}}});
+    script.splice(at..at, [
+        json!({"expect":{"type":"control_request","request_id":"usage",
+            "request":{"subtype":"get_usage"}}}),
+        json!({"send":{"type":"control_response",
+            "response":{"subtype":"success","request_id":"usage","response":usage}}}),
+    ]);
+}
+
+#[tokio::test]
+async fn route_usage_guard() {
+    let extra = json!({"max_used_percent":{"weekly":80}});
+    let change: Change = |script| guard_script(script);
+    let (fake, _) = proven("max", change);
+    write_claude_state(&fake, |_| ());
+    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_switched(&argv_of(&fake, "session"));
+
+    let (fake, _) = proven("max", change);
+    write_claude_state(&fake, |_| ());
+    cache_organization_settings(&fake);
+    let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(fake.observations().is_empty(), "no process may start");
+}
+
+/// The fake of the account operations, with each subcommand's own help.
+fn account_host() -> Fake {
+    let (fake, _) = proven("max", |_| ());
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["help"] = json!({});
+    scenario["run"] = json!({"steps":[]});
+    fs::write(path, scenario.to_string()).unwrap();
+    fake
+}
+
+fn auth_frame(fake: &Fake, extra: Value) -> Value {
+    let mut frame = json!({"type":"auth", "auth_id":"route", "provider":"claude",
+        "deadline_seconds":18.0, "executable":[launcher(fake)]});
+    frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    frame
+}
+
+async fn assert_cache_refuses_account_route(extra: Value) {
+    let fake = account_host();
+    cache_organization_settings(&fake);
+    let result = dispatch(&fake, auth_frame(&fake, extra), true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(fake.observations().is_empty(), "no process may start");
+}
+
+#[tokio::test]
+async fn route_auth_status() {
+    let fake = account_host();
+    let result = dispatch(&fake, auth_frame(&fake, json!({"action":"status"})), true).await;
+    assert_eq!(result["outcome"], "succeeded", "{result}");
+    assert_switched(&argv_of(&fake, "account"));
+    assert_cache_refuses_account_route(json!({"action":"status"})).await;
+}
+
+/// The argument list of the process that was asked to sign in or out.
+fn mutation_argv(fake: &Fake, action: &str) -> Vec<String> {
+    fake.observations()
+        .iter()
+        .filter_map(|row| serde_json::from_value::<Vec<String>>(row["argv"].clone()).ok())
+        .find(|argv| argv.ends_with(&["auth".to_owned(), action.to_owned()]))
+        .unwrap_or_else(|| panic!("no {action} process: {:?}", kinds(fake)))
+}
+
+#[tokio::test]
+async fn route_sign_out() {
+    let fake = account_host();
+    dispatch(&fake, auth_frame(&fake, json!({"action":"sign_out"})), true).await;
+    assert_switched(&mutation_argv(&fake, "logout"));
+    assert_cache_refuses_account_route(json!({"action":"sign_out"})).await;
+}
+
+#[tokio::test]
+async fn route_sign_in_by_code() {
+    let fake = account_host();
+    let frame = auth_frame(&fake, json!({"action":"sign_in", "method":"code"}));
+    dispatch(&fake, frame, true).await;
+    assert_switched(&mutation_argv(&fake, "login"));
+    assert_cache_refuses_account_route(json!({"action":"sign_in", "method":"code"})).await;
+}
+
+fn inventory_frame(fake: &Fake) -> Value {
+    let launcher = [launcher(fake)];
+    json!({"type":"list_providers", "include_usage":true, "deadline_seconds":18.0,
+        "executables":{"claude":launcher, "codex":launcher}})
+}
+
+#[tokio::test]
+async fn route_status_of_the_inventory() {
+    let fake = account_host();
+    let result = dispatch(&fake, inventory_frame(&fake), true).await;
+    let entry = |name: &str| {
+        let entries = result["providers"].as_array().unwrap_or_else(|| panic!("{result}"));
+        entries.iter().find(|entry| entry["provider"] == name).unwrap().clone()
+    };
+    assert_eq!(entry("claude")["error"], Value::Null, "{result}");
+    assert_eq!(entry("codex")["error"]["code"], "local_only_refused");
+    assert_switched(&argv_of(&fake, "account"));
+
+    let fake = account_host();
+    cache_organization_settings(&fake);
+    dispatch(&fake, inventory_frame(&fake), true).await;
+    assert!(fake.observations().is_empty(), "no process may start");
+}
+
+/// Fails when the table refuses nothing: these would reach a CLI.
+#[tokio::test]
+async fn an_unlisted_route_is_refused_before_anything_starts() {
+    let cases = [
+        json!({"max_turns":2, "permissions":"workspace_read"}),
+        json!({"run_usage":true}),
+        json!({"tool_inventory":true}),
+        json!({"native_tools":["web_search"]}),
+        json!({"provider":"codex"}),
+    ];
+    for extra in cases {
+        let (fake, _) = proven("max", |_| ());
+        let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+        assert_eq!(result["error"]["code"], "local_only_refused", "{extra}: {result}");
+        assert!(fake.observations().is_empty(), "{extra}: no process may start");
+    }
+}

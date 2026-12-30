@@ -7,7 +7,8 @@ use super::relay::{config, fence};
 use super::*;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
-use crate::system::policy::{LocalOnly, Source};
+use crate::system::policy::Asked;
+use std::fs;
 use std::ffi::OsString;
 
 fn guard() -> (Guard<'static>, impl Sized) {
@@ -76,9 +77,9 @@ async fn a_looser_answer_ends_the_app_tools_start() {
     }
 }
 
-/// A whole app tools run in the mode, handed to the operation as the
-/// dispatcher will hand it. The script ends once the prompt arrived.
-async fn run_in_mode(change: impl FnOnce(&mut Value)) -> (Value, bool) {
+/// A whole app tools run in the mode, through the dispatcher. The script ends
+/// once the prompt arrived.
+async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, Vec<Value>) {
     let mut settings = settings_reply();
     let mut flags = settings["effective"].clone();
     flags["autoMemoryEnabled"] = json!(false);
@@ -91,46 +92,57 @@ async fn run_in_mode(change: impl FnOnce(&mut Value)) -> (Value, bool) {
         answered..=answered,
         [response(initialize_reply()), expect("get_settings"), response(settings)],
     );
-    let fake = Fake::new(script);
+    let mut fake = Fake::new(script);
     process::start_test_spawner();
     update(&fake, |scenario| {
         let script = &mut scenario["session"]["script"];
         *script = with_notices(script.as_array().unwrap()).into();
     });
-    let Inbound::Run(request) =
-        crate::wire::protocol::parse_frame(fake.request.to_string().as_bytes(), true)
-    else {
-        panic!("run frame");
-    };
+    if cached {
+        fs::write(fake.store.join("remote-settings.json"), r#"{"hooks":{}}"#).unwrap();
+    }
+    // The table takes one executable word, so the scenario lies beside it.
+    let launcher = fake.directory.join("claude");
+    let binary = fake.request["executable"][0].as_str().unwrap().to_owned();
+    if fs::hard_link(&binary, &launcher).is_err() {
+        fs::copy(&binary, &launcher).unwrap();
+    }
+    fs::copy(fake.directory.join("scenario.json"), fake.directory.join("claude.scenario.json"))
+        .unwrap();
+    fake.request["executable"] = json!([launcher]);
+    let frame = crate::wire::protocol::parse_frame(fake.request.to_string().as_bytes(), true);
     let writer = Writer::new();
-    let (_handle, stop) = process::stop_channel();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let run = async {
-        let local_only = LocalOnly::On(Source::Client);
-        let mut outcome =
-            crate::run::operation::run(request, &writer, &stop, deadline, local_only).await;
-        let cleanup = outcome.settle(&writer, &stop, deadline).await;
-        outcome.finish(&writer, &stop, cleanup, deadline);
-    };
-    crate::rules::evidence::APP_TOOLS_TEST_MINIMUM
-        .scope([2, 1, 353], process::CHILD_ENVIRONMENT.scope(fake.environment(), run))
-        .await;
+    let wished = Asked { local_only: true, require: false };
+    let serve = crate::serve(|_, sender, _, _| {
+        sender.try_send(Inbound::LocalOnly(wished)).unwrap();
+        sender.try_send(frame).unwrap();
+        Ok((writer.clone(), move || drop(sender)))
+    });
+    let run = process::CHILD_ENVIRONMENT.scope(fake.environment(), Box::pin(serve));
+    let code = crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope([2, 1, 353], run).await;
+    assert_eq!(code, 0);
     let result = writer.take_finished_for_test().unwrap()["result"].clone();
-    let prompted = fake.observed().iter().any(|row| row["received"]["type"] == "user");
-    (result, prompted)
+    (result, fake.observed())
+}
+
+fn prompted(rows: &[Value]) -> bool {
+    rows.iter().any(|row| row["received"]["type"] == "user")
 }
 
 #[tokio::test]
-async fn an_app_tools_run_sends_its_prompt_only_after_the_proof() {
-    let (result, prompted) = run_in_mode(|_| ()).await;
-    assert!(prompted, "{result}");
+async fn route_app_tools() {
+    let (result, rows) = run_in_mode(|_| (), false).await;
+    assert!(prompted(&rows), "{result}");
     for (field, value) in [
         ("served_settings_state", json!("pending")),
         ("sources", json!([])),
         ("remote_control_policy_lock_reason", Value::Null),
     ] {
-        let (result, prompted) = run_in_mode(|reply| reply[field] = value).await;
+        let (result, rows) = run_in_mode(|reply| reply[field] = value, false).await;
         assert_eq!(result["error"]["code"], "local_only_refused", "{field}: {result}");
-        assert!(!prompted, "{field}");
+        assert!(!prompted(&rows), "{field}");
     }
+    let (result, rows) = run_in_mode(|_| (), true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(!rows.iter().any(|row| row["argv"].is_array()), "no process may start: {rows:?}");
 }

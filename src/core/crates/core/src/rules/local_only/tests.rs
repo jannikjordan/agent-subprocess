@@ -35,13 +35,21 @@ fn without_the_mode_no_operation_is_refused() {
 }
 
 #[test]
-fn every_operation_is_refused_until_the_proof_is_built() {
+fn the_table_offers_claude_runs_status_and_code_sign_in_only() {
     for local in ON {
         for provider in Provider::ALL {
             for operation in operations() {
-                let failure = check(local, provider, operation).unwrap_err();
-                assert_eq!(failure.code, "local_only_refused", "{operation:?}");
-                assert!(failure.message.contains("is not available with local calls only: "));
+                let offered = provider == Provider::Claude
+                    && !matches!(
+                        operation,
+                        Operation::Chat | Operation::Trust | Operation::Install | Operation::Update
+                    );
+                let checked = check(local, provider, operation);
+                assert_eq!(checked.is_ok(), offered, "{provider:?} {operation:?}");
+                if let Err(failure) = checked {
+                    assert_eq!(failure.code, "local_only_refused", "{operation:?}");
+                    assert!(failure.message.contains("is not available with local calls only: "));
+                }
             }
         }
     }
