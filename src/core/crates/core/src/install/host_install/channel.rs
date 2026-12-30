@@ -1,6 +1,8 @@
 //! The release channel the native Claude updater follows.
 
-use super::verify::{bounded, stage_failure};
+use super::verify::bounded;
+#[cfg(target_os = "macos")]
+use super::verify::stage_failure;
 use crate::base::failure::Failure;
 use crate::system::process::Stop;
 use crate::account::trust::{Budget, managed_documents, managed_fixture, managed_sources, read_document};
@@ -42,6 +44,8 @@ async fn effective(
         Ok(Some(documents)) => documents,
         Ok(None) => return Ok(None),
         Err(error) => {
+            // Only the macOS preference conversion can fail.
+            #[cfg(target_os = "macos")]
             let error = stage_failure(error, Failure::preferences_unreadable());
             return match error.code {
                 "core_error" => Ok(None),
