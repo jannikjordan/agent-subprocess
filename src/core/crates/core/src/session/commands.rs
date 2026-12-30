@@ -173,7 +173,7 @@ impl<'a> Session<'a> {
     /// Hold a message or a compaction until the adapter can take it.
     fn queue_turn(&mut self, command: Command, kind: &str, frame: &Map<String, Value>) -> Result<()> {
         let text = frame.get("text").and_then(Value::as_str).filter(|text| {
-            !text.is_empty() && text.len() <= TEXT_LIMIT && !text.contains('\0')
+            !text.is_empty() && text.len() <= MAX_PROMPT_BYTES && !text.contains('\0')
         });
         let pending = if kind == "send" {
             text.map(|text| Some(text.to_owned())).ok_or_else(invalid)
