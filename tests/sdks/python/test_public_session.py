@@ -226,9 +226,18 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 aborting.set()
             return original(transport)
 
-        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", 2.0), patch.object(
+        write_frame = _core_transport.CoreTransport.write_frame
+
+        def expire_behind_the_open_frame(transport, frame):
+            """Let the handshake limit run from the write on, so no core start counts."""
+            write_frame(transport, frame)
+            if len(frame) > 1 << 20:  # the open frame, not the small check before it
+                transport._facts.deadline = transport._loop.time() + 0.1
+                transport._evaluate()
+
+        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", 4 * _BUDGET), patch.object(
             _core_transport.CoreTransport, "_give_up_stdin", observe_abort,
-        ):
+        ), patch.object(_core_transport.CoreTransport, "write_frame", expire_behind_the_open_frame):
             async with asyncio.timeout(_BUDGET):
                 # The fake does not read until the SDK aborts a buffered write.
                 opening = asyncio.create_task(self.open(script, title="x" * (4 << 20)))
