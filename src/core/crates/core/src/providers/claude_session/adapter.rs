@@ -148,42 +148,15 @@ impl Claude {
     ) -> Result<()> {
         let mut advisory_busy = false;
         loop {
-            let store = self.store.clone();
-            let stage = hook_label!(if probe.is_some() {
-                "claude-store-probe"
-            } else if settings.generation == 1 {
-                "claude-store-spawn"
-            } else {
-                "claude-store-reopen"
-            });
-            tokio::select! {
-                biased;
-                command = controls.recv() => return events.closed_before_spawn(command, codec::invalid()).await,
-                () = stop.wait() => return Ok(()),
-                checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || {
-                    store.verify_launch_path()?;
-                    #[cfg(debug_assertions)]
-                    if stage == "claude-store-reopen" {
-                        crate::base::hooks::exit_gate("claude-reopen-config-checked");
-                    }
-                    Ok(())
-                }) => checked?,
+            let store = self.verify_store(store_stage(&probe, settings.generation), startup);
+            match unless_ended(events, controls, stop, store).await {
+                Ok(checked) => checked?,
+                Err(ended) => return ended,
             }
             if let Some(probe) = probe.take() {
-                let active = tokio::select! {
-                    biased;
-                    command = controls.recv() => return events.closed_before_spawn(command, codec::invalid()).await,
-                    () = stop.wait() => return Ok(()),
-                    active = probe.active(startup) => active,
-                };
-                advisory_busy = active == Some(true);
-                if active.is_none() {
-                    events
-                        .send(ProviderEvent::SessionEvent(
-                            "notice",
-                            json!({"reason":"claim_check_unavailable"}),
-                        ))
-                        .await?;
+                match unless_ended(events, controls, stop, probe.active(startup)).await {
+                    Ok(active) => advisory_busy = claimed(events, active).await?,
+                    Err(ended) => return ended,
                 }
                 continue;
             }
@@ -194,50 +167,10 @@ impl Claude {
                 )
                 .into());
             }
-            let selection = if let Some(policy) = &settings.configured {
-                policy.check().await?;
-                policy.selection(&settings.selection)
-            } else {
-                settings.selection.clone()
-            };
-
-            let (spec, pinned) = self.spec(&settings, &selection);
-            let initialized = AtomicBool::new(false);
-            if settings.configured.is_some() {
-                process::with_one_turn_child(spec, stop, startup, |stdin, stdout| {
-                    Connection::new(&settings, events, &self.store, pinned, stdin, stdout).exchange(
-                        controls,
-                        startup,
-                        &initialized,
-                    )
-                })
-                .await?;
-                events.close_input(|| {}).await?;
-                return Ok(());
-            }
-            let outcome = process::with_session_child_diagnostics(
-                spec,
-                stop,
-                startup,
-                |stdin, stdout| {
-                    Connection::new(&settings, events, &self.store, pinned, stdin, stdout).exchange(
-                        controls,
-                        startup,
-                        &initialized,
-                    )
-                },
-                |next| match next {
-                    Next::Close => events.graceful_close_deadline(),
-                    Next::Reopen { .. } => None,
-                },
-                None,
-                |error, diagnostic| {
-                    let initialized = initialized.load(Ordering::Relaxed);
-                    startup_failure(error, diagnostic, initialized, settings.resume.as_deref())
-                },
-            )
-            .await;
-            match outcome? {
+            match self
+                .run_process(&settings, startup, controls, events, stop)
+                .await?
+            {
                 Next::Close => {
                     events.close_input(|| {}).await?;
                     return Ok(());
@@ -259,4 +192,112 @@ impl Claude {
             }
         }
     }
+
+    /// Check off the runtime that the store is still where the claim bound it.
+    async fn verify_store(&self, stage: &'static str, startup: Instant) -> Result<()> {
+        let store = self.store.clone();
+        process::bounded_fs(stage, startup, STORE_FAILURE, move || {
+            store.verify_launch_path()?;
+            #[cfg(debug_assertions)]
+            if stage == "claude-store-reopen" {
+                crate::base::hooks::exit_gate("claude-reopen-config-checked");
+            }
+            Ok(())
+        })
+        .await
+        .map_err(Error::from)
+    }
+
+    /// One CLI process of the session, from its launch to what comes next.
+    async fn run_process(
+        &self,
+        settings: &Settings,
+        startup: Instant,
+        controls: &mut mpsc::Receiver<Control>,
+        events: &Arc<ProviderEvents>,
+        stop: &Stop,
+    ) -> Result<Next> {
+        let selection = if let Some(policy) = &settings.configured {
+            policy.check().await?;
+            policy.selection(&settings.selection)
+        } else {
+            settings.selection.clone()
+        };
+
+        let (spec, pinned) = self.spec(settings, &selection);
+        let initialized = AtomicBool::new(false);
+        if settings.configured.is_some() {
+            process::with_one_turn_child(spec, stop, startup, |stdin, stdout| {
+                Connection::new(settings, events, &self.store, pinned, stdin, stdout).exchange(
+                    controls,
+                    startup,
+                    &initialized,
+                )
+            })
+            .await?;
+            return Ok(Next::Close);
+        }
+        process::with_session_child_diagnostics(
+            spec,
+            stop,
+            startup,
+            |stdin, stdout| {
+                Connection::new(settings, events, &self.store, pinned, stdin, stdout).exchange(
+                    controls,
+                    startup,
+                    &initialized,
+                )
+            },
+            |next| match next {
+                Next::Close => events.graceful_close_deadline(),
+                Next::Reopen { .. } => None,
+            },
+            None,
+            |error, diagnostic| {
+                let initialized = initialized.load(Ordering::Relaxed);
+                startup_failure(error, diagnostic, initialized, settings.resume.as_deref())
+            },
+        )
+        .await
+    }
+}
+
+/// The hook label of the store check before the next process.
+fn store_stage(probe: &Option<handoff::Probe>, generation: u64) -> &'static str {
+    hook_label!(if probe.is_some() {
+        "claude-store-probe"
+    } else if generation == 1 {
+        "claude-store-spawn"
+    } else {
+        "claude-store-reopen"
+    })
+}
+
+/// The output of `step`, or how the session ended while no process was there
+/// to hear the command or the stop.
+async fn unless_ended<T>(
+    events: &ProviderEvents,
+    controls: &mut mpsc::Receiver<Control>,
+    stop: &Stop,
+    step: impl Future<Output = T>,
+) -> std::result::Result<T, Result<()>> {
+    tokio::select! {
+        biased;
+        command = controls.recv() => Err(events.closed_before_spawn(command, codec::invalid()).await),
+        () = stop.wait() => Err(Ok(())),
+        output = step => Ok(output),
+    }
+}
+
+/// Whether the listing shows an active writer; say when it could not be read.
+async fn claimed(events: &ProviderEvents, active: Option<bool>) -> Result<bool> {
+    if active.is_none() {
+        events
+            .send(ProviderEvent::SessionEvent(
+                "notice",
+                json!({"reason":"claim_check_unavailable"}),
+            ))
+            .await?;
+    }
+    Ok(active == Some(true))
 }
