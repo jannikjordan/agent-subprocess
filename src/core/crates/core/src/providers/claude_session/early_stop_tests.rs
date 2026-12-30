@@ -186,7 +186,7 @@ async fn a_reset_session_gets_no_second_repeat() {
     assert_eq!(connection.native_id.as_deref(), Some(NEXT));
     // The new session's records wait until it is attested.
     connection.verification = None;
-    connection.complete_verification().await.unwrap();
+    connection.cleared.settled();
     let mut end = aborted();
     end["session_id"] = json!(NEXT);
     connection.receive(end, false).await.unwrap();

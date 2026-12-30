@@ -75,5 +75,6 @@ fn claude_unanswered_repeat_ends_the_session_at_the_first_stops_deadline() {
         }
     };
     assert_eq!(ended["session"]["error"]["code"], "provider_error", "{ended}");
-    assert!(stopped.elapsed() < std::time::Duration::from_secs(38), "{:?}", stopped.elapsed());
+    // Below 29 s the session ended for another reason than the limit.
+    assert!((29..38).contains(&stopped.elapsed().as_secs()), "{:?}", stopped.elapsed());
 }
