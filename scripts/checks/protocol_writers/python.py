@@ -38,6 +38,7 @@ def sdk_lines(load) -> list[str]:
         lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     lines += run_request_lines(load)
+    lines += opt_in_lines(load)
     lines += status_query_lines(load)
     return lines
 
@@ -64,6 +65,25 @@ def run_request_lines(load) -> list[str]:
             f"RUN_SESSION_FIELDS = {fields!r}",
             f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}",
             f"RUN_NESTED_OPT_INS = {tuple(nested)!r}"]
+
+
+def opt_in_lines(load) -> list[str]:
+    """The members an SDK asks for on a request, each a boolean member of that request."""
+    def members(schema: str, names: list) -> tuple:
+        properties = load(schema)["properties"]
+        if not names or any(not {"boolean", True} & {properties.get(name, {}).get("type"),
+                                                    properties.get(name, {}).get("const")} for name in names):
+            raise ValueError(f"x-sdk-opt-ins of {schema} must name boolean members: {names}")
+        return tuple(names)
+
+    inventory = load("list-providers")
+    operations = inventory["x-sdk-opt-ins"]
+    if not set(operations) <= set(inventory["properties"]["operation"]["enum"]):
+        raise ValueError("x-sdk-opt-ins of list-providers must be keyed by an inventory operation")
+    by_operation = {operation: members("list-providers", names) for operation, names in operations.items()}
+    return [f"RUN_OPT_INS = {members('run', load('run')['x-sdk-opt-ins'])!r}",
+            f"INVENTORY_OPT_INS = {by_operation!r}",
+            f"INSTALL_OPT_INS = {members('install-cli', load('install-cli')['x-sdk-opt-ins'])!r}"]
 
 
 def status_query_lines(load) -> list[str]:

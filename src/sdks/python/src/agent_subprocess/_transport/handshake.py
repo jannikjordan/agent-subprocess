@@ -10,7 +10,7 @@ from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
 from .._codec.session import (AGENT_APPROVALS_FEATURE, CHAT_CONTEXT_FEATURE, PROVIDER_TURNS_FEATURE, SessionFrames,
                               SessionOpenEncodings)
-from .._install import WINDOWS_INSTALL, InstallOperation
+from .._install import InstallOperation
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
 from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
@@ -110,11 +110,9 @@ class Handshake:
         self._greeted = True
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = hello
-            if (self._operation.operation == "auth"
-                    and not self._opt_in(["operation_facts_v1", WINDOWS_INSTALL], "inventory")):
+            if self._operation.opt_ins and not self._opt_in(self._operation.opt_ins, "inventory"):
                 return
-        if (isinstance(self._operation, InstallOperation)
-                and not self._opt_in([WINDOWS_INSTALL], "installer")):
+        if isinstance(self._operation, InstallOperation) and not self._opt_in(self._operation.opt_ins, "installer"):
             return
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
@@ -127,7 +125,7 @@ class Handshake:
 
     def _write_request(self, hello: Hello, budget: float) -> None:
         """Add what the hello allows to the request frame and write it."""
-        if isinstance(self._operation, RunOperation) and not self._opt_in(["run_usage", "tool_inventory"], "run"):
+        if isinstance(self._operation, RunOperation) and not self._opt_in(self._operation.opt_ins, "run"):
             return
         if isinstance(self._operation, RunOperation) and self._lane:
             enabled = "interactive_event_credit" in hello.features
@@ -169,7 +167,7 @@ class Handshake:
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
 
-    def _opt_in(self, names: list[str], request: str) -> bool:
+    def _opt_in(self, names: tuple[str, ...], request: str) -> bool:
         """Add the members the core's hello allows to the waiting request frame."""
         assert isinstance(self._request, RequestFrame)
         extension = "".join(f',"{name}":true' for name in names).encode() + b"}\n"

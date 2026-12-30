@@ -3,6 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/list-providers.schema.json",
   "title": "list_providers",
   "description": "SDK to core. Reads installation and account snapshots for both providers without inference.",
+  "x-sdk-opt-ins": {"auth": ["operation_facts_v1", "windows_install"]},
   "type": "object",
   "required": [
     "type",

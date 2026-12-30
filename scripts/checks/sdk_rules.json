@@ -1,6 +1,5 @@
 {
   "src/sdks/python/src/agent_subprocess/_codec/providers.py": 1,
   "src/sdks/python/src/agent_subprocess/_codec/session.py": 1,
-  "src/sdks/python/src/agent_subprocess/_settings.py": 1,
-  "src/sdks/python/src/agent_subprocess/_transport/handshake.py": 1
+  "src/sdks/python/src/agent_subprocess/_settings.py": 1
 }
