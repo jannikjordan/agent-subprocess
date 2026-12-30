@@ -12,8 +12,7 @@ use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, c
 use crate::run::artifacts::Staging;
 use crate::run::image_input::{self, validator};
 use crate::system::process::{
-    InputGate,
-    CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
+    CHILD_ENVIRONMENT, Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
 };
 use crate::wire::protocol::RunEvent;
 use std::ffi::OsString;

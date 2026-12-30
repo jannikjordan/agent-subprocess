@@ -334,6 +334,17 @@ async fn a_missing_account_folder_refuses_the_run_and_is_not_created() {
     }
 }
 
+#[tokio::test]
+async fn an_unusable_claim_folder_is_a_refusal_of_the_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fake, first) = started(true, |_| ()).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let [outer, inner] = crate::system::claims::CLAIM_DIRECTORY_COMPONENTS;
+    let folder = claims(&fake).join(outer).join(inner);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_refused_unstarted(&fake, json!({})).await;
+}
+
 /// Replace `name` after admission, right before the session process starts.
 async fn assert_not_started(name: &'static str, resumed: bool) {
     let (fake, first) = started(true, |_| ()).await;

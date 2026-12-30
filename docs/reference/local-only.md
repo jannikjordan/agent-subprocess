@@ -42,7 +42,7 @@ Only personal Claude plans run in the mode. Organization settings can override t
 
 ## Resume
 
-The mode resumes only a chat that it started itself. When a persistent run in the mode succeeds, the core keeps an entry beside its session claims: provider, account folder, workspace, permissions and session ID, never any content. A resume needs the same values, and they are checked again before the prompt goes out. A chat from before, from another tool or without the mode is refused with `local_only_refused`, and so is one whose first run failed or was stopped. An entry lasts as long as the claims do.
+The mode resumes only a chat that it started itself. When a persistent run in the mode succeeds, the core keeps an entry beside its session claims: provider, account folder, workspace, permissions and session ID, never any content. A persistent run needs an existing account folder, which a signed-in account has. A resume needs the same values, and they are checked again before the process starts and before the prompt goes out. A chat from before, from another tool or without the mode is refused with `local_only_refused`, and so is one whose first run failed or was stopped. An entry lasts as long as the claims do.
 
 The entry keeps foreign sessions out. It is no protection against code that runs as the same user.
 
