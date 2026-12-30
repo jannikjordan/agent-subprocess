@@ -14,6 +14,7 @@ from unittest.mock import patch
 from _repository import CURRENT
 from _binaries import fake_core
 from _session_cases import small_window
+from test_core_startup import Clock
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
     AppToolsConfig,
@@ -227,18 +228,24 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             return original(transport)
 
         write_frame = _core_transport.CoreTransport.write_frame
+        limit = 4 * _BUDGET
+        loop = asyncio.get_running_loop()
+        clock = Clock(loop)
+        patched_time = patch.object(loop, "time", clock.time)
+        patched_time.start()
+        self.addCleanup(patched_time.stop)
 
-        def expire_behind_the_open_frame(transport, frame):
-            """Let the handshake limit run from the write on, so no core start counts."""
+        def pass_the_limit_behind_the_open_frame(transport, frame):
+            """Move the loop's clock over the handshake limit after the write, so no core start counts."""
             write_frame(transport, frame)
             if len(frame) > 1 << 20:  # the open frame, not the small check before it
-                transport._facts.deadline = transport._loop.time() + 0.1
-                transport._evaluate()
+                clock.advance_to(transport._started + limit)
 
-        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", 4 * _BUDGET), patch.object(
+        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", limit), patch.object(
             _core_transport.CoreTransport, "_give_up_stdin", observe_abort,
-        ), patch.object(_core_transport.CoreTransport, "write_frame", expire_behind_the_open_frame):
-            async with asyncio.timeout(_BUDGET):
+        ), patch.object(_core_transport.CoreTransport, "write_frame", pass_the_limit_behind_the_open_frame):
+            # The clock jumps by the limit, and this bound is on the same clock.
+            async with asyncio.timeout(limit + _BUDGET):
                 # The fake does not read until the SDK aborts a buffered write.
                 opening = asyncio.create_task(self.open(script, title="x" * (4 << 20)))
                 aborted = asyncio.create_task(aborting.wait())

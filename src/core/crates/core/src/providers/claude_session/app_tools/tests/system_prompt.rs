@@ -165,21 +165,32 @@ async fn app_tools_system_prompt_file_lives_as_long_as_the_session() {
     assert_removed(&path);
     assert_private(&chatting, &format!("{finished} {events:?}"));
 
-    // A limit no launch reaches; the clock is moved over it once Claude runs.
-    let limit = Duration::from_secs(600);
+    // Ends before the limits Claude's initialization has, so it is the one that passes.
+    let limit = CONTROL_TIMEOUT - Duration::from_secs(5);
     for (step, status) in [
         (json!({"exit":1}), "failed"),
         (json!({"wait_for_file":"never", "timeout_ms":60_000}), "timed_out"),
     ] {
         let fake = playing(|_| Vec::new());
-        stuck(&fake, step);
+        update(&fake, |scenario| {
+            scenario["session"]["script"] = json!([
+                expect("initialize"),
+                {"write_pid":"initializing.pid"},
+                inspected(),
+                step
+            ]);
+        });
         let mut settings = settings.clone();
         settings["startup_timeout_seconds"] = json!(limit.as_secs_f64());
+        let begun = Instant::now();
         let started = async {
             let path = inspect(&fake).await;
             if status == "timed_out" {
+                // Claude is in its initialization: move the clock just over the limit.
+                pid(fake.directory.join("initializing.pid")).await;
+                let over = begun + limit + Duration::from_secs(1);
                 tokio::time::pause();
-                tokio::time::advance(limit).await;
+                tokio::time::advance(over.saturating_duration_since(Instant::now())).await;
                 tokio::time::resume();
             }
             path

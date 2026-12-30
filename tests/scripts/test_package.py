@@ -32,6 +32,7 @@ import process_tree  # noqa: E402  (on the path once package.py ran)
 # The SDK test helpers locate (or build) the debug core and the fake CLI.
 sys.path.insert(0, str(SCRIPT.parents[2] / "tests" / "sdks" / "python"))
 import _binaries  # noqa: E402
+from _scenarios import workspace_directory  # noqa: E402
 
 INFO = "agent_subprocess-0.3.0.dist-info"
 DECLARED_FEATURES = package.supported_features("python")
@@ -590,24 +591,18 @@ class PackageTest(unittest.TestCase):
                 self.check_argument_gate(self.stand_in_core(*steps), _binaries.fake_cli())
 
     def test_argument_gate_rejects_a_descendant_that_holds_stdout(self):
-        directory = Path(tempfile.mkdtemp())
-        core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 60_000}]}}, {"exit": 2}, directory=directory)
+        temporary = workspace_directory()
+        sleep_seconds = 60
+        steps = ({"spawn": {"steps": [{"sleep_ms": sleep_seconds * 1000}]}}, {"exit": 2})
+        core = self.stand_in_core(*steps, directory=Path(temporary.name))
         started = time.monotonic()
-        with self.assertRaisesRegex(ValueError, "left stdout open"):
-            self.check_argument_gate(core, _binaries.fake_cli())
-        self.assertLess(time.monotonic() - started, package.ARGUMENT_GATE_SECONDS + 2)
-        # A live descendant would hold its executable open on Windows. Ending the
-        # job returns before Windows released the file of a killed one, so the
-        # delete gets a bound far below the descendant's sleep.
-        give_up = time.monotonic() + 10
-        while True:
-            try:
-                shutil.rmtree(directory)
-                break
-            except PermissionError:
-                if time.monotonic() > give_up:
-                    raise
-                time.sleep(0.05)
+        # The gate's limit includes the start of the core, so this test brings a generous one of its own.
+        with patch.object(package, "ARGUMENT_GATE_SECONDS", 20):
+            with self.assertRaisesRegex(ValueError, "left stdout open"):
+                self.check_argument_gate(core, _binaries.fake_cli())
+        self.assertLess(time.monotonic() - started, sleep_seconds, "the gate waited for the descendant")
+        # A live descendant would hold its executable open on Windows.
+        temporary.cleanup()
 
     def test_staging_checks_a_core_from_a_relative_release_directory(self):
         triple = "x86_64-pc-windows-msvc" if os.name == "nt" else "x86_64-unknown-linux-musl"
