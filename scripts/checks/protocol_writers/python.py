@@ -41,6 +41,7 @@ def sdk_lines(load) -> list[str]:
     lines += opt_in_lines(load)
     lines += chat_request_lines(load)
     lines += model_request_lines(load)
+    lines += policy_reply_lines(load)
     lines += status_query_lines(load)
     return lines
 
@@ -95,6 +96,14 @@ def model_request_lines(load) -> list[str]:
     if operation not in inventory["properties"]["operation"]["enum"]:
         raise ValueError(f"x-model-operations names no inventory operation: {operation}")
     return [f"MODEL_OPERATIONS = {(None, operation)!r}", f"MODEL_OPERATION = {operation!r}"]
+
+
+def policy_reply_lines(load) -> list[str]:
+    """The refusal of an app's own reply while a policy answers the approvals."""
+    reply = load("session-command")["x-policy-reply"]
+    if reply["code"] not in load("common")["$defs"]["error_code"]["enum"]:
+        raise ValueError(f"x-policy-reply names no error code: {reply['code']}")
+    return [f"POLICY_MANUAL_REPLY = {(reply['code'], reply['message'])!r}"]
 
 
 def opt_in_lines(load) -> list[str]:
