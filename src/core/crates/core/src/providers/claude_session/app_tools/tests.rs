@@ -306,7 +306,8 @@ fn answering(fake: &Fake) {
 }
 
 fn server(status: &str) -> Value {
-    json!({"name":"app", "source":"sdk", "status":status, "tools":[{"name":"ping"}]})
+    json!({"name":"app", "source":"sdk", "scope":"dynamic", "transport":"sdk", "status":status,
+        "tools":[{"name":"ping"}]})
 }
 
 fn init(fake: &Fake, native: &[&str]) -> Value {
@@ -315,7 +316,8 @@ fn init(fake: &Fake, native: &[&str]) -> Value {
         .collect();
     json!({"send":{"type":"system","subtype":"init","cwd":fake.workspace,"model":"claude-haiku-4-5",
         "permissionMode":"dontAsk","apiKeySource":"none","session_id":ID,"tools":tools,
-        "mcp_servers":[{"name":"app","source":"sdk","status":"connected"}]}})
+        "mcp_servers":[{"name":"app","source":"sdk","status":"connected"}],
+        "slash_commands":[],"skills":[],"agents":["general-purpose"],"plugins":[]}})
 }
 
 fn result() -> Value {

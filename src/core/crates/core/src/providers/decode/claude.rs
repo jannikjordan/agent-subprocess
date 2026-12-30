@@ -3,10 +3,21 @@
 use super::shape::{CLAUDE_EVENT, parse_object};
 use super::{Decoded, Decoder, EventKind, TextMember, invalid_record, token, tool_label};
 use crate::base::failure::Failure;
+use crate::rules::local_only::refused;
 use crate::providers::launch::{CLAUDE_READ_TOOLS, CLAUDE_WEB_SEARCH};
 use crate::providers::{Permission, Provider, is_model_token, is_session_id};
 use crate::run::run_usage;
 use serde_json::{Map, Value};
+
+/// Whether a record reports work beside the turn.
+pub(crate) fn starts_background_work(record: &Map<String, Value>) -> bool {
+    let text = |name: &str| record.get(name).and_then(Value::as_str);
+    let tasks = || record.get("tasks").and_then(Value::as_array).is_some_and(|tasks| !tasks.is_empty());
+    text("type") == Some("system")
+        && text("subtype").is_some_and(|subtype| {
+            subtype.starts_with("task_") || subtype == "background_tasks_changed" && tasks()
+        })
+}
 
 /// The failure of a turn whose text Claude took as a command it does not run
 /// here. It counts only while the prompt's own turn is open (after its init,
@@ -53,6 +64,9 @@ impl Decoder {
         name: Option<&str>,
         reason: &'static str,
     ) -> Failure {
+        if self.closed && !self.native_web_search {
+            return refused("This Claude run", message.trim_end_matches('.'));
+        }
         if !self.native_web_search {
             return Failure::new("permission_denied", message);
         }
@@ -91,7 +105,14 @@ impl Decoder {
         if kind == "system" && event.str_at("subtype") == Some("init") {
             return self.claude_init(event);
         }
-        if self.native_web_search {
+        if self.closed && kind == "system" && starts_background_work(event) {
+            return Err(self.restricted_tool_failure(
+                "Claude started background work.",
+                event.str_at("subtype"),
+                "unexpected_tool",
+            ));
+        }
+        if self.strict_profile() {
             self.check_native_claude_event(kind, event)?;
         }
         if kind == "result" {
@@ -110,7 +131,7 @@ impl Decoder {
             return self.claude_result(event);
         }
         // A plain legacy run only checks tool records after the registry arrives.
-        if !(self.native_web_search
+        if !(self.strict_profile()
             || self.claude_initialized
             || self.output_schema
             || self.reports.is_some())
@@ -169,7 +190,8 @@ impl Decoder {
         }
         if kind == "tool_progress" {
             let name = event.str_at("tool_name");
-            if !name.is_some_and(|name| self.allows_claude_tool(name) || name == "web_search") {
+            let searched = |name| self.native_web_search && name == "web_search";
+            if !name.is_some_and(|name| self.allows_claude_tool(name) || searched(name)) {
                 return Err(self.restricted_tool_failure(
                     "Claude reported progress for an unrequested tool.",
                     name,
@@ -202,13 +224,13 @@ impl Decoder {
             };
         };
         let stream_type = stream.str_at("type");
-        if self.native_web_search && stream_type == Some("message_start") {
+        if self.strict_profile() && stream_type == Some("message_start") {
             self.check_claude_message(stream.get("message"), false)?;
         }
         if stream_type == Some("content_block_start") {
             self.claude_tool_use(stream.get("content_block"), false)?;
         }
-        if self.native_web_search
+        if self.strict_profile()
             && !matches!(
                 stream_type,
                 Some(
@@ -291,13 +313,10 @@ impl Decoder {
                 "capability_mismatch",
             ));
         }
-        if self.native_web_search
+        let searches = tools.iter().filter(|tool| *tool == CLAUDE_WEB_SEARCH).count();
+        if self.strict_profile()
             && (event.str_at("permissionMode") != Some("dontAsk")
-                || tools
-                    .iter()
-                    .filter(|tool| *tool == CLAUDE_WEB_SEARCH)
-                    .count()
-                    != 1)
+                || self.native_web_search && searches != 1)
         {
             return Err(invalid_capabilities());
         }

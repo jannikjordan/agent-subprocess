@@ -120,6 +120,9 @@ async fn prepare<'a>(
     };
     if request.provider == Provider::Claude {
         restrict_launch(&mut launch, local_only);
+        if local_only != LocalOnly::Off {
+            state.decoder.require_closed();
+        }
     }
     if let Some(max_turns) = request.max_turns {
         crate::rules::turn_limit::add_to_launch(&mut launch, max_turns);

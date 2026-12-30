@@ -152,6 +152,13 @@ pub(super) fn check_provenance(server: &Value, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// "Local calls only" needs what today's CLI reports for a server over the
+/// control channel, not only the absence of a contradiction.
+pub(super) fn complete_provenance(server: &Value) -> bool {
+    let named = |name: &str| server[name].as_str().is_some_and(|value| !value.is_empty());
+    named("transport") && named("scope") && named("source")
+}
+
 pub(super) fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> Result<bool> {
     let mut seen = HashSet::new();
     let mut connected = true;

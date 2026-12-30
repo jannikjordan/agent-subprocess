@@ -2,7 +2,8 @@
 
 mod native;
 pub(crate) use native::{
-    Budget, ManagedSources, harmless_setting, managed_documents, managed_fixture, managed_sources,
+    Budget, LocalSources, harmless_setting, local_sources, managed_documents,
+    managed_fixture, managed_sources, registry_documents,
     read_document,
 };
 #[cfg(test)]

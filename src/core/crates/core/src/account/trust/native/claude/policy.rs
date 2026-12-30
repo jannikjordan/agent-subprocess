@@ -365,6 +365,69 @@ pub(crate) fn managed_sources(
     })
 }
 
+/// What "local calls only" judges before a Claude process starts. The screen
+/// holds a witness of every file and folder that was read, absent ones too.
+pub(crate) struct LocalSources {
+    pub(crate) screen: Screen,
+    pub(crate) cache: Option<Vec<u8>>,
+    /// Whether this computer has a `managed-mcp.json`.
+    pub(crate) servers: bool,
+    pub(crate) managed: ManagedSources,
+    /// The Windows registry values, which no witness covers.
+    pub(crate) registry: Vec<String>,
+}
+
+/// Read every source once, without following a link.
+pub(crate) fn local_sources(
+    profile: &Path,
+    fixture: Option<&Path>,
+    deadline: Instant,
+) -> std::result::Result<LocalSources, crate::base::failure::Failure> {
+    let unread = || crate::screening::user_cli::screen::refusal(
+        Provider::Claude,
+        crate::screening::user_cli::screen::Refusal::Unsafe,
+    );
+    let root = Sources(fixture.map(|root| root.join("policy"))).root().ok_or_else(unread)?;
+    let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
+    let cache = screen.read(&profile.join("remote-settings.json"))?;
+    let servers = screen.read(&root.join("managed-mcp.json"))?.is_some();
+    let mut paths = vec![root.join("managed-settings.json")];
+    paths.extend(screen.json_directory(&root.join("managed-settings.d"))?);
+    let mut documents = Vec::new();
+    for path in paths {
+        documents.extend(screen.read(&path)?);
+    }
+    #[cfg(target_os = "macos")]
+    let mut preferences = Vec::new();
+    #[cfg(target_os = "macos")]
+    for path in preference_paths(fixture).map_err(|_| unread())? {
+        preferences.extend(screen.read_bytes(&path)?);
+    }
+    let registry = registry_documents(fixture).map_err(|_| unread())?;
+    documents.extend(registry.iter().map(|text| text.clone().into_bytes()));
+    let managed = ManagedSources {
+        documents,
+        #[cfg(target_os = "macos")]
+        preferences,
+    };
+    Ok(LocalSources { screen, cache, servers, managed, registry })
+}
+
+/// The managed settings in the Windows registry, none elsewhere or in a test.
+pub(crate) fn registry_documents(fixture: Option<&Path>) -> io::Result<Vec<String>> {
+    #[cfg(windows)]
+    if fixture.is_none() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let mut documents = Vec::new();
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            documents.extend(registry_settings(hive).map_err(|_| io::ErrorKind::InvalidData)?);
+        }
+        return Ok(documents);
+    }
+    let _ = fixture;
+    Ok(Vec::new())
+}
+
 /// Where a test lays out the managed sources, None on a real computer.
 pub(crate) fn managed_fixture() -> Option<PathBuf> {
     #[cfg(debug_assertions)]

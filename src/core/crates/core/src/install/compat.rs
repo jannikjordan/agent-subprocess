@@ -5,8 +5,8 @@
 //! hidden options with separate qualification.
 
 use crate::base::failure::{Error, Failure, Result};
-use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
-use crate::providers::{Launch, Provider};
+use crate::system::process::{Exit, Invocation, Reply, Stop, command, gated, run_child};
+use crate::providers::{Launch, Provider, local_only_arguments};
 use crate::account::local_only::admit_start;
 use crate::system::policy::LocalOnly;
 use std::collections::{BTreeSet, HashMap};
@@ -512,9 +512,14 @@ impl<'a> Installation<'a> {
         limit: usize,
         deadline: Instant,
     ) -> Result<(Exit, Vec<u8>)> {
-        if self.provider == Provider::Claude {
-            admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?;
-        }
+        // Only Claude runs and probes reach a start in "local calls only".
+        let (gate, switches) = match self.provider {
+            Provider::Claude => (
+                admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
+                local_only_arguments(self.local_only),
+            ),
+            Provider::Codex => (None, Vec::new()),
+        };
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
             if output.len() + record.len() > limit {
@@ -523,7 +528,7 @@ impl<'a> Installation<'a> {
             output.extend_from_slice(record);
             Ok(Reply::Nothing)
         };
-        let probe = command(&self.argv, args);
+        let probe = command(&self.argv, switches.iter().chain(args));
         let invocation = Invocation {
             argv: &probe,
             cwd: self.cwd,
@@ -536,7 +541,7 @@ impl<'a> Installation<'a> {
                 "help"
             }),
         };
-        let exit = run_child(invocation, &mut collect, self.stop, deadline, None)
+        let exit = gated(gate, run_child(invocation, &mut collect, self.stop, deadline, None))
             .await?
             .complete()?;
         Ok((exit, output))

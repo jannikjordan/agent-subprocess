@@ -5,10 +5,11 @@ use crate::account::auth::{account_launch, check_account, usage_launches};
 use crate::base::failure::{Failure, Result};
 use crate::install::compat::{HelpCache, Installation};
 use crate::providers::{
-    Launch, Permission, Provider, Session, claude_launch, claude_session, codex_app_server,
-    codex_run_launch, config_path,
+    Launch, Permission, Provider, Session, claude_launch, claude_session, close_sources,
+    codex_app_server, codex_run_launch, config_path, restrict_launch,
 };
 use crate::rules::evidence::{self, RunOptIn, RunRoute};
+use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::providers::context;
 use crate::run::image_input;
 use crate::system::platform::{self, Platform};
@@ -56,8 +57,19 @@ impl<'a> Probe<'a> {
             Provider::Codex => {
                 codex_run_launch(permission, None, None, config_path(self.cwd)?, session)
             }
+            // In "local calls only" the probed launch is the one a run gets.
+            Provider::Claude if self.local_only != LocalOnly::Off => {
+                let mut launch = claude_launch(permission, None, None, "stream-json", session);
+                restrict_launch(&mut launch, self.local_only);
+                launch
+            }
             Provider::Claude => claude_launch(permission, None, None, "text", session),
         })
+    }
+
+    /// Why "local calls only" does not offer this route, None where it does.
+    fn refusal(&self, route: Route) -> Option<String> {
+        check(self.local_only, self.provider, Operation::Run(route)).err().map(|refused| refused.message)
     }
 }
 
@@ -98,7 +110,11 @@ pub(super) async fn probe_provider(
             opt_in_runs.push((opt_in.name(), launch));
         }
     }
-    let account = account_launch(provider, probe.cwd)?;
+    let mut account = account_launch(provider, probe.cwd)?;
+    if provider == Provider::Claude {
+        restrict_launch(&mut account, local_only);
+        close_sources(&mut account, local_only);
+    }
     let (outcome, interactive) = tokio::join!(
         probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),
         async {
@@ -194,8 +210,12 @@ struct RouteChecks<'a, 'b> {
 }
 
 impl RouteChecks<'_, '_> {
-    async fn check(&mut self, key: String, launches: &[&Launch]) -> Result<()> {
-        let problem = self.installation.missing(launches).await?;
+    async fn check(&mut self, probe: &Probe<'_>, key: String, launches: &[&Launch]) -> Result<()> {
+        let problem = match probe.refusal(route_of(&key)) {
+            // No probe for a route that no run gets.
+            Some(refused) => Some(refused),
+            None => self.installation.missing(launches).await?,
+        };
         self.checks.insert(key, json!(problem));
         Ok(())
     }
@@ -205,14 +225,14 @@ impl RouteChecks<'_, '_> {
         let provider = probe.provider;
         let usage = usage_launches(provider);
         let usage_check: Vec<_> = [account, run].into_iter().chain(&usage).collect();
-        self.check("prompt_only/ephemeral/usage_headroom".to_owned(), &usage_check).await?;
+        self.check(probe, "prompt_only/ephemeral/usage_headroom".to_owned(), &usage_check).await?;
         let qualified = crate::rules::run_rules::admission_evidence(
             image_input::FEATURE, provider.name(), probe.platform.name(), "",
         ).is_some();
         let key = "prompt_only/ephemeral/image_input".to_owned();
         if qualified {
             let image = image_launch(provider, None, None, probe.cwd)?;
-            self.check(key, &[account, &image]).await?;
+            self.check(probe, key, &[account, &image]).await?;
         } else {
             self.checks.insert(key, json!(image_input::unsupported().message));
         }
@@ -239,12 +259,12 @@ impl RouteChecks<'_, '_> {
         let (provider, platform) = (probe.provider, probe.platform);
         let prefix = format!("{}/{retention}", permission.name());
         let launch = probe.base_run(permission, session)?;
-        self.check(prefix.clone(), &[account, &launch]).await?;
+        self.check(probe, prefix.clone(), &[account, &launch]).await?;
         let route = RunRoute::new(provider, platform, permission, session);
         if evidence::supports_turn_limit(route, probe.executable) {
             let mut capped = probe.base_run(permission, session)?;
             crate::rules::turn_limit::add_to_launch(&mut capped, 1);
-            self.check(format!("{prefix}/max_turns"), &[account, &capped]).await?;
+            self.check(probe, format!("{prefix}/max_turns"), &[account, &capped]).await?;
         }
         let candidate = |tool| {
             crate::rules::run_rules::native_tool_candidate(
@@ -254,18 +274,18 @@ impl RouteChecks<'_, '_> {
         if candidate("web_search") {
             let mut launch = launch;
             launch.enable_claude_web_search(permission);
-            self.check(format!("{prefix}/web_search"), &[account, &launch]).await?;
+            self.check(probe, format!("{prefix}/web_search"), &[account, &launch]).await?;
         }
         if candidate(codex_app_server::image_generation::TOOL) {
             let launch = codex_app_server::image_generation::launch(config_path(probe.cwd)?, false);
-            self.check(format!("{prefix}/image_generation"), &[account, &launch]).await?;
+            self.check(probe, format!("{prefix}/image_generation"), &[account, &launch]).await?;
         }
         for opt_in in RunOptIn::ALL {
             let mut launch = probe.base_run(permission, session)?;
             if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
                 launch.add_opt_in_option(provider, opt_in);
             }
-            self.check(format!("{prefix}/{}", opt_in.name()), &[account, &launch]).await?;
+            self.check(probe, format!("{prefix}/{}", opt_in.name()), &[account, &launch]).await?;
         }
         Ok(())
     }
@@ -292,6 +312,18 @@ impl RouteChecks<'_, '_> {
                 .configured_failure()
                 .map(|failure| failure.message),
         })
+    }
+}
+
+/// The route of an inventory key, as the table of "local calls only" reads it.
+fn route_of(key: &str) -> Route {
+    let ends = |name: &str| key.ends_with(name);
+    Route {
+        profile: Profile::parse(key.split('/').next().unwrap_or_default()),
+        images: ends("/image_input"),
+        native_tools: ends("/web_search") || ends("/image_generation"),
+        turn_limit: ends("/max_turns"),
+        ..Route::default()
     }
 }
 
@@ -402,4 +434,25 @@ async fn account_info(
     }
     info.limits = account.limits;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inventory_key_names_the_route_the_table_is_asked_about() {
+        for (key, images, native_tools, turn_limit) in [
+            ("prompt_only/ephemeral", false, false, false),
+            ("workspace_read/persistent/max_turns", false, false, true),
+            ("prompt_only/ephemeral/image_input", true, false, false),
+            ("prompt_only/ephemeral/web_search", false, true, false),
+            ("workspace_read/ephemeral/image_generation", false, true, false),
+        ] {
+            let route = route_of(key);
+            let read = (route.images, route.native_tools, route.turn_limit);
+            assert_eq!(read, (images, native_tools, turn_limit), "{key}");
+            assert!(route.profile != Profile::Unlisted, "{key}");
+        }
+    }
 }

@@ -5,6 +5,7 @@ use super::super::relay::Relay;
 use super::super::server::Catalog;
 use super::relay::{config, fence};
 use super::*;
+use crate::providers::claude_session::app_tools::complete_provenance;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
 use crate::system::policy::{LocalOnly, Source};
@@ -77,7 +78,7 @@ async fn a_looser_answer_ends_the_app_tools_start() {
 }
 
 /// A whole app tools run in the mode, handed to the operation as the
-/// dispatcher will hand it. The script ends once the prompt arrived.
+/// dispatcher will hand it.
 async fn run_in_mode(change: impl FnOnce(&mut Value)) -> (Value, bool) {
     let mut settings = settings_reply();
     let mut flags = settings["effective"].clone();
@@ -97,6 +98,7 @@ async fn run_in_mode(change: impl FnOnce(&mut Value)) -> (Value, bool) {
         let script = &mut scenario["session"]["script"];
         *script = with_notices(script.as_array().unwrap()).into();
     });
+    play(&fake, [init(&fake, &[]), result()]);
     let Inbound::Run(request) =
         crate::wire::protocol::parse_frame(fake.request.to_string().as_bytes(), true)
     else {
@@ -115,15 +117,16 @@ async fn run_in_mode(change: impl FnOnce(&mut Value)) -> (Value, bool) {
     crate::rules::evidence::APP_TOOLS_TEST_MINIMUM
         .scope([2, 1, 353], process::CHILD_ENVIRONMENT.scope(fake.environment(), run))
         .await;
-    let result = writer.take_finished_for_test().unwrap()["result"].clone();
+    let answered = writer.take_finished_for_test().unwrap()["result"].clone();
     let prompted = fake.observed().iter().any(|row| row["received"]["type"] == "user");
-    (result, prompted)
+    (answered, prompted)
 }
 
 #[tokio::test]
 async fn an_app_tools_run_sends_its_prompt_only_after_the_proof() {
     let (result, prompted) = run_in_mode(|_| ()).await;
     assert!(prompted, "{result}");
+    assert_eq!(result["status"], "succeeded", "{result}");
     for (field, value) in [
         ("served_settings_state", json!("pending")),
         ("sources", json!([])),
@@ -133,4 +136,14 @@ async fn an_app_tools_run_sends_its_prompt_only_after_the_proof() {
         assert_eq!(result["error"]["code"], "local_only_refused", "{field}: {result}");
         assert!(!prompted, "{field}");
     }
+}
+
+#[test]
+fn an_app_server_without_its_whole_origin_is_refused() {
+    for field in ["transport", "scope", "source"] {
+        let mut incomplete = server("connected");
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(!complete_provenance(&incomplete), "{field}");
+    }
+    assert!(complete_provenance(&server("connected")));
 }

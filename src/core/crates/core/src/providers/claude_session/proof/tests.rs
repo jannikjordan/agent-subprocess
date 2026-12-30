@@ -1,4 +1,8 @@
 use super::*;
+use crate::providers::claude_session::guarded::{GuardedTurn, Hold};
+use crate::system::process::{InputGate, Prepared, Reply};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The flag settings of a clean run plus every switch, written out so that
 /// the test does not follow the implementation.
@@ -15,7 +19,9 @@ pub(crate) fn settings_reply() -> Value {
 }
 
 pub(crate) fn initialize_reply() -> Value {
-    json!({"remote_control_available":false,"account":{"apiProvider":"firstParty"}})
+    json!({"remote_control_available":false,"commands":[],
+        "agents":[{"name":"Explore"},{"name":"general-purpose"}],
+        "account":{"apiProvider":"firstParty","subscriptionType":"Claude Max"}})
 }
 
 fn argv() -> Vec<OsString> {
@@ -63,7 +69,10 @@ fn another_source_a_free_lock_or_an_organization_is_refused() {
     let cases = [
         ("sources", json!([])),
         ("sources", json!([{"source":"userSettings","settings":in_force()}])),
-        ("sources", json!([flag, {"source":"policySettings","settings":{}}])),
+        ("sources", json!([flag, {"source":"policySettings","settings":{"hooks":{}}}])),
+        ("sources", json!([flag, {"source":"policySettings"}])),
+        ("sources", json!([flag, {"source":"userSettings","settings":{}}])),
+        ("sources", json!([flag, {"source":"policySettings","settings":{}}, flag])),
         ("sources", Value::Null),
         ("effective", Value::Null),
         ("remote_control_policy_lock_reason", Value::Null),
@@ -83,6 +92,52 @@ fn another_source_a_free_lock_or_an_organization_is_refused() {
 }
 
 #[test]
+fn a_managed_source_that_passes_the_judge_stands_next_to_the_flags() {
+    let proof = Proof::local_only(&argv());
+    let managed = json!({"disableRemoteControl":true,"channelsEnabled":false,
+        "showTurnDuration":false,"env":{"CLAUDE_CODE_DISABLE_CRON":"1"}});
+    let mut reply = settings_reply();
+    reply["sources"].as_array_mut().unwrap()
+        .push(json!({"source":"policySettings","settings":managed}));
+    for (name, value) in [("channelsEnabled", json!(false)), ("showTurnDuration", json!(false))] {
+        reply["effective"][name] = value;
+    }
+    proof.settings(&reply).unwrap();
+    for (name, value) in [
+        ("disableAllHooks", json!(false)),
+        ("showTurnDuration", json!(true)),
+        ("outputStyle", json!("own")),
+    ] {
+        let mut changed = reply.clone();
+        changed["effective"][name] = value;
+        assert_eq!(refusal(proof.settings(&changed)), "local_only_refused", "{name}");
+    }
+    // What `effective` carries beyond the flags must come from that source.
+    reply["sources"].as_array_mut().unwrap().truncate(1);
+    assert_eq!(refusal(proof.settings(&reply)), "local_only_refused");
+}
+
+#[test]
+fn a_plan_name_is_refused_only_where_it_names_an_organization() {
+    let proof = Proof::local_only(&argv());
+    for (plan, accepted) in [
+        (json!("Claude Pro"), true),
+        (json!("Claude Ultra"), true),
+        (json!("A New Personal Plan"), true),
+        (json!("Claude Team"), false),
+        (json!("claude enterprise"), false),
+        (json!("Claude for Business"), false),
+        (json!(""), false),
+        (Value::Null, false),
+        (json!(5), false),
+    ] {
+        let mut reply = initialize_reply();
+        reply["account"]["subscriptionType"] = plan.clone();
+        assert_eq!(proof.initialized(&reply).is_ok(), accepted, "{plan}");
+    }
+}
+
+#[test]
 fn an_initialize_reply_that_allows_more_is_refused() {
     let proof = Proof::local_only(&argv());
     for (pointer, value) in [
@@ -95,9 +150,25 @@ fn an_initialize_reply_that_allows_more_is_refused() {
         *reply.pointer_mut(pointer).unwrap() = value.clone();
         assert_eq!(refusal(proof.initialized(&reply)), "local_only_refused", "{pointer} {value}");
     }
-    let mut key = initialize_reply();
-    key["account"]["apiKeySource"] = json!("ANTHROPIC_API_KEY");
-    assert_eq!(refusal(proof.initialized(&key)), "local_only_refused");
+    // The real account reports neither field, so any value of them refuses.
+    for name in ["apiKeySource", "tokenSource"] {
+        for value in [json!("ANTHROPIC_API_KEY"), json!("none"), Value::Null] {
+            let mut key = initialize_reply();
+            key["account"][name] = value.clone();
+            assert_eq!(refusal(proof.initialized(&key)), "local_only_refused", "{name} {value}");
+        }
+    }
+    for (field, value) in [
+        ("commands", json!([{"name":"own"}])),
+        ("commands", Value::Null),
+        ("agents", Value::Null),
+        ("agents", json!([{"name":"own","source":"userSettings"}])),
+        ("skills", json!([{"name":"own"}])),
+    ] {
+        let mut reply = initialize_reply();
+        reply[field] = value.clone();
+        assert_eq!(refusal(proof.initialized(&reply)), "local_only_refused", "{field} {value}");
+    }
     for reply in [json!({"mcpServers":[{"name":"own"}]}), json!({}), json!({"mcpServers":null})] {
         assert_eq!(refusal(proof.no_servers(&reply)), "local_only_refused", "{reply}");
     }
@@ -106,7 +177,8 @@ fn an_initialize_reply_that_allows_more_is_refused() {
 #[test]
 fn a_later_report_with_more_than_asked_ends_the_run() {
     let report = json!({"tools":["Read","Grep"],"mcp_servers":[],"permissionMode":"dontAsk",
-        "apiKeySource":"none","slash_commands":[],"skills":[]});
+        "apiKeySource":"none","slash_commands":[],"skills":[],"agents":["Explore"],
+        "plugins":[{"name":"own-builtin","path":"builtin"}]});
     let proof = Proof::local_only(&argv());
     proof.report(&report).unwrap();
     for (field, value) in [
@@ -118,6 +190,14 @@ fn a_later_report_with_more_than_asked_ends_the_run() {
         ("apiKeySource", json!("user")),
         ("slash_commands", json!(["own"])),
         ("skills", json!(["own"])),
+        ("tools", json!(["Read", "Read"])),
+        ("slash_commands", Value::Null),
+        ("skills", Value::Null),
+        ("agents", Value::Null),
+        ("agents", json!(["Explore", "Explore"])),
+        ("plugins", Value::Null),
+        ("plugins", json!([{"name":"own","path":"/home/plugin"}])),
+        ("plugins", json!([{"name":"a","path":"builtin"},{"name":"a","path":"builtin"}])),
     ] {
         let mut report = report.clone();
         report[field] = value.clone();
@@ -137,4 +217,106 @@ fn a_command_line_without_the_switches_cannot_be_proven() {
     reply["effective"] = json!({});
     reply["sources"] = json!([{"source":"flagSettings","settings":{}}]);
     assert_eq!(refusal(Proof::local_only(&bare).settings(&reply)), "local_only_refused");
+}
+
+/// A held exchange under the mode, driven record by record.
+struct Exchange {
+    turn: GuardedTurn,
+}
+
+impl Exchange {
+    fn new() -> Self {
+        let gate: InputGate = Box::new(|| Ok(()));
+        let proof = Some(Proof::local_only(&argv()));
+        Self { turn: GuardedTurn::new(Hold::Gate(gate), proof, "prompt") }
+    }
+
+    fn take(&mut self, id: &str, response: &Value) -> Result<Reply, Failure> {
+        let record = json!({"type":"control_response",
+            "response":{"subtype":"success","request_id":id,"response":response}});
+        self.send(&record)
+    }
+
+    fn send(&mut self, record: &Value) -> Result<Reply, Failure> {
+        self.turn.record(record.to_string().as_bytes(), || (), |_| Ok(Reply::Nothing))
+    }
+
+    /// Answer a request and report its own request as completely written.
+    fn answer(&mut self, id: &str, response: &Value) -> Reply {
+        let reply = self.take(id, response).unwrap();
+        if let Reply::SendGuarded(_, _, written) = &reply {
+            written.store(true, Ordering::Release);
+        }
+        reply
+    }
+
+    /// The release of the prompt, after all three answers.
+    fn release(&mut self) -> (Prepared, Arc<AtomicBool>) {
+        self.answer("initialize", &initialize_reply());
+        self.answer("settings", &settings_reply());
+        let Reply::Prepare(release, delivered) = self.answer("mcp", &json!({"mcpServers":[]})) else {
+            panic!("no release");
+        };
+        (release, delivered)
+    }
+}
+
+fn code_of(result: Result<Reply, Failure>) -> &'static str {
+    result.err().expect("refusal").code
+}
+
+#[test]
+fn an_answer_before_its_request_is_written_is_refused() {
+    let mut exchange = Exchange::new();
+    let ask = exchange.take("initialize", &initialize_reply()).unwrap();
+    assert!(matches!(ask, Reply::SendGuarded(..)));
+    assert_eq!(code_of(exchange.take("settings", &settings_reply())), "local_only_refused");
+    assert!(exchange.turn.expired());
+}
+
+#[test]
+fn a_swapped_or_doubled_answer_is_refused() {
+    let mut swapped = Exchange::new();
+    assert_eq!(code_of(swapped.take("settings", &settings_reply())), "local_only_refused");
+    let mut doubled = Exchange::new();
+    doubled.answer("initialize", &initialize_reply());
+    assert_eq!(code_of(doubled.take("initialize", &initialize_reply())), "local_only_refused");
+    let mut repeated_member = Exchange::new();
+    let record = br#"{"type":"control_response","type":"control_response"}"#;
+    let reply = repeated_member.turn.record(record, || (), |_| Ok(Reply::Nothing));
+    assert_eq!(code_of(reply), "local_only_refused");
+}
+
+#[test]
+fn a_session_that_changes_before_the_prompt_is_refused() {
+    let notice = json!({"type":"system","subtype":"ui_invalidate"});
+    assert!(matches!(Exchange::new().send(&notice), Ok(Reply::Nothing)));
+    for record in [
+        json!({"type":"system","subtype":"status","permissionMode":"acceptEdits"}),
+        json!({"type":"system","subtype":"task_started"}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{}]}),
+    ] {
+        assert_eq!(code_of(Exchange::new().send(&record)), "local_only_refused", "{record}");
+    }
+}
+
+#[tokio::test]
+async fn the_release_is_taken_back_until_the_prompt_is_written() {
+    let mut exchange = Exchange::new();
+    let (release, _) = exchange.release();
+    let mut released = release.await.unwrap();
+    (released.gate)().unwrap();
+    assert_eq!(code_of(exchange.take("mcp", &json!({"mcpServers":[]}))), "local_only_refused");
+    assert_eq!((released.gate)().unwrap_err().code, "local_only_refused");
+}
+
+#[tokio::test]
+async fn no_turn_data_passes_before_the_report() {
+    for kind in ["assistant", "user", "stream_event", "tool_progress"] {
+        let mut exchange = Exchange::new();
+        let (release, delivered) = exchange.release();
+        drop(release.await.unwrap());
+        delivered.store(true, Ordering::Release);
+        assert_eq!(code_of(exchange.send(&json!({"type":kind}))), "local_only_refused", "{kind}");
+    }
 }

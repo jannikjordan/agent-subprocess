@@ -3,6 +3,7 @@
 use crate::base::failure::{Error, Failure, Result};
 #[cfg(debug_assertions)]
 use crate::base::hooks;
+use std::future::Future;
 use std::io;
 use std::sync::mpsc as sync_mpsc;
 use std::sync::OnceLock;
@@ -90,6 +91,33 @@ pub(crate) fn start_test_spawner() {
     });
 }
 
+tokio::task_local! {
+    static SPAWN_GATE: std::sync::Arc<std::sync::Mutex<InputGate>>;
+}
+
+/// Run `run` and ask `gate` again right before any process it starts. Without
+/// a gate nothing changes.
+pub(crate) async fn gated<T>(gate: Option<InputGate>, run: impl Future<Output = T>) -> T {
+    // Boxed: a whole operation held inline overflows the stack of a small thread.
+    let run = Box::pin(run);
+    match gate {
+        Some(gate) => SPAWN_GATE.scope(std::sync::Arc::new(std::sync::Mutex::new(gate)), run).await,
+        None => run.await,
+    }
+}
+
+/// The gate of the start itself, after the one of its scope.
+fn with_scoped_gate(gate: Option<InputGate>) -> Option<InputGate> {
+    let Ok(scoped) = SPAWN_GATE.try_with(Clone::clone) else {
+        return gate;
+    };
+    let mut gate = gate;
+    Some(Box::new(move || {
+        (scoped.lock().unwrap_or_else(std::sync::PoisonError::into_inner))()?;
+        gate.as_mut().map_or(Ok(()), |gate| gate())
+    }))
+}
+
 fn request_spawn(
     spec: Spec,
     mode: StdioMode,
@@ -97,6 +125,7 @@ fn request_spawn(
     deadline: Instant,
     gate: Option<InputGate>,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
+    let gate = with_scoped_gate(gate);
     let (reply, receiver) = oneshot::channel();
     let spawner = SPAWNER
         .get()

@@ -122,12 +122,20 @@ pub(crate) fn is_python_space(character: char) -> bool {
 
 pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env = restricted_environment();
+    isolate_profile(&mut env, profiles);
+    env
+}
+
+/// Point Claude at an empty Anthropic profile.
+pub(crate) fn isolate_profile(
+    env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    profiles: &ProfileDirectory,
+) {
     env.retain(|(key, _)| {
         !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
             && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
     });
     env.push(("ANTHROPIC_CONFIG_DIR".into(), profiles.path().as_os_str().into()));
-    env
 }
 
 #[cfg(test)]

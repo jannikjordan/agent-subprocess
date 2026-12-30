@@ -71,6 +71,7 @@ pub use settle::{settle_operation, settle_orphans};
 use settle::observe_settlement;
 use settle::{cleanup, cleanup_with_notice, poll_until};
 pub use spawn::start_spawner;
+pub(crate) use spawn::gated;
 #[cfg(test)]
 pub(crate) use spawn::start_test_spawner;
 use spawn::{spawn_contained_with_status, start};
