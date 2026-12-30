@@ -148,11 +148,35 @@ effort. If only the usage read needs a missing option, usage is `unavailable`.
   adapter can recognize them.
 - Account and extra-usage settings stay with the provider CLI and the account owner.
 
-- The child inherits a small set of process environment variables.
+- The child inherits a small set of process environment variables, and the
+  [account folder](#account-folder).
 - Use a dedicated trusted host with trusted system and administrator configuration.
 - Managed configuration can take precedence over CLI options.
 - For separate users or untrusted workloads, apply an independent OS or container
   boundary and validate it before sharing the worker.
+
+## Account folder
+
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` name the folder that holds an account's
+login, settings and sessions. Every call reads them from your app's environment
+when it starts: sign-in, sign-out, status, the inventory, runs and chats.
+
+- Unset or empty means the CLI's default folder under the home directory. The
+  library then adds no variable.
+- A relative folder counts from the working directory of your app.
+- The CLI gets the folder as an absolute path with links followed, the same
+  string as at sign-in. A configured run refuses a relative folder or a link.
+- Restricted runs, sign-in and status refuse a folder that is not valid Unicode
+  or cannot be resolved. A Codex folder must exist, Claude Code creates its own.
+- A restricted run or check fails if the CLI reports another folder. No prompt
+  is sent.
+- The flags that restrict a run are the same with any folder. Files in the folder
+  count as the files of the default folder do.
+- The MCP servers of [app tools](app-tools.md) do not get the variables.
+
+With `CLAUDE_CONFIG_DIR` set, Claude Code keeps its state file `.claude.json`
+inside the folder, without it in the home directory. The
+[usage guard](usage-guard.md) reads it there.
 
 ## List providers and usage
 

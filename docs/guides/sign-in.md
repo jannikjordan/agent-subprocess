@@ -126,6 +126,13 @@ refusal = await sign_in.submit_code(code)
 - The library points `BROWSER` at a program that does not exist, so nothing
   opens on the host. This is tested on macOS only.
 
+## Which account folder counts
+
+Set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` for a call to use another account. Sign-in,
+status, runs and chats all use that folder, so a login made there serves them
+all. An app with several accounts sets the variables before each call. Details:
+[account folder](../reference/discovery-and-versions.md#account-folder).
+
 ## Claude Code sign-in
 
 These steps are for `method="gui"`.
