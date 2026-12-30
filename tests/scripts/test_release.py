@@ -452,8 +452,8 @@ class ReleaseTest(unittest.TestCase):
             return "\n".join(
                 json.dumps(entry, ensure_ascii=False) for entry in self.releases
             )
-        if args[:5] == ("api", "--method", "POST", f"repos/{REPO}/git/refs", "-f"):
-            self.assertEqual(args[5:], (f"ref=refs/tags/{TAG}", "-f", f"sha={AFTER}"))
+        if args[:4] == ("api", "--method", "POST", f"repos/{REPO}/git/refs"):
+            self.assertEqual(json.loads(stdin), {"ref": f"refs/tags/{TAG}", "sha": AFTER})
             self.assertIsNone(self.target)
             if self.tag_reply is not None:
                 return self.tag_reply
