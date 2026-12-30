@@ -124,6 +124,112 @@ if frame.keys() & {"text", "usage"}: pass
             self.assertEqual(sdk_rules.brace_lines(text, words), {1, 2, 3, 4})
         self.assertEqual(sdk_rules.brace_lines('type Provider = "codex" | "claude";\nconst P = "codex";\nsend("codex");', words), set())
 
+    def test_planted_limits(self):
+        python = """_MOST = 64 * 1024
+if len(value) > _MOST: pass
+if not 0 < count <= 4: pass
+if len(value) > MAX_PROMPT_BYTES or index > 1: pass
+"""
+        self.assertEqual(sdk_rules.python_limits(python), {2, 3})
+        for text in ("if (value.Length > 4) {}", "if (value.length >= 1_048_576) {}", "if (64 < count) {}"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_limits(text), {1})
+        self.assertEqual(sdk_rules.brace_limits("Func<int> f = x => 4; if (count > 0 && a << 8 != 0) {}"), set())
+
+    def test_planted_texts(self):
+        python = """raise ValueError("Attach at most four images.")
+raise _bad_request(f"The {name} is too long.")
+return RunError("core_error", "The core stopped early.")
+raise ValueError(tables.INPUT_MESSAGES["image_count"])
+log("Not an error text.")
+"""
+        self.assertEqual(sdk_rules.python_texts(python), {1, 2, 3})
+        for text in ('throw new ArgumentException("Attach at most four images.");',
+                     'throw new Error(`Attach at most ${count} images.`);'):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_texts(text), {1})
+        self.assertEqual(sdk_rules.brace_texts('throw new ArgumentNullException(nameof(value));'), set())
+
+    def test_each_way_to_write_a_python_limit(self):
+        for text in ("LIMIT: int = 4\nif n > LIMIT: pass", "if n > 2 ** 20: pass", "if n > 1 << 20: pass",
+                     "if n < -308: pass", "check(v, maximum=64)", "check(v, byte_limit=1024)"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.python_limits(text), {text.count("\n") + 1})
+
+    def test_python_numbers_that_are_no_limit(self):
+        for text in ("if n > -1: pass", "if n == 64: pass", "check(v, maximum=1)", "wait(seconds=30)",
+                     "check(v, maximum=tables.MAX_PROMPT_BYTES)", "LIMIT: int\nif n > LIMIT: pass"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.python_limits(text), set())
+
+    def test_each_way_to_word_a_python_error(self):
+        for text in ('_TEXT = "Too many values."\nraise ValueError(_TEXT)',
+                     'raise ValueError("{} invalid".format(name))', 'raise ValueError(f"{name} invalid")',
+                     '_TEXT: str = "Too many {0}."\nraise ValueError(_TEXT.format(n))'):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.python_texts(text), {text.count("\n") + 1})
+
+    def test_python_values_that_are_no_text(self):
+        for text in ('raise ValueError(f"{name}.{part}")', 'raise ValueError(f"trust_{reason}")',
+                     'raise ValueError("{}:{}".format(a, b))', '_CODE = "core_error"\nraise RunError(_CODE)',
+                     'raise ValueError(tables.MESSAGES["a b"].format(name=name))'):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.python_texts(text), set())
+
+    def test_a_constant_of_another_sdk_module_counts_and_a_generated_one_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "src/sdks/python/p"
+            (package / "sub").mkdir(parents=True)
+            (package / "_bounds.py").write_text('MOST = 4096\nTEXT = "Too many values."\n')
+            (package / "_tables.py").write_text('"""Do not edit."""\nMOST = 4096\n')
+            text = ("from .._bounds import MOST as CAP, TEXT\nfrom .._tables import MOST\n"
+                    "if n > CAP: raise ValueError(TEXT)\nif n > MOST: pass\n")
+            self.assertEqual(sdk_rules.python_limits(text, package / "sub/a.py"), {3})
+            self.assertEqual(sdk_rules.python_texts(text, package / "sub/a.py"), {3})
+
+    def test_named_constants_of_the_brace_languages(self):
+        for text in ("const int Limit = 4;\nif (n > Limit) {}", "static readonly long Most = 1 << 20;\nif (Most < n) {}",
+                     "const LIMIT: number = 1_048_576;\nif (n >= LIMIT) {}"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_limits(text), {2})
+        for text in ('const Text = "Too many values.";\nthrow new ArgumentException(Text);',
+                     "const TEXT = 'Too many values.';\nthrow new Error(TEXT);"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_texts(text), {2})
+
+    def test_strings_and_comments_of_the_brace_languages_are_no_code(self):
+        for text in ('var usage = "use n > 4";', "count++; // at most > 4", "Run(); /* n > 4 */",
+                     "const int One = 1;\nif (n > One) {}"):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_limits(text), set())
+        for text in ('throw new ArgumentNullException(nameof(v)); // "never reached here"',
+                     'throw new Error(code); /* "the old text" */', 'Log("never throw this away");'):
+            with self.subTest(text):
+                self.assertEqual(sdk_rules.brace_texts(text), set())
+
+    def test_every_script_suffix_is_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "src/sdks/typescript"
+            folder.mkdir(parents=True)
+            for suffix in ("js", "mts", "cts"):
+                (folder / f"a.{suffix}").write_text("if (n > 9) {}\n")
+            self.assertEqual(len(sdk_rules.check(root, {}, "limits")), 3)
+
+    def test_planted_lines_are_found_in_every_language(self):
+        files = {"python/a.py": 'if len(v) > 9: raise ValueError("Too many values.")\n',
+                 "csharp/A.cs": 'if (v.Length > 9) throw new ArgumentException("Too many values.");\n',
+                 "typescript/a.ts": 'if (v.length > 9) throw new Error("Too many values.");\n'}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in files.items():
+                path = root / "src/sdks" / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+            for kind in ("limits", "texts"):
+                with self.subTest(kind):
+                    self.assertEqual(len(sdk_rules.check(root, {}, kind)), len(files))
+
     def test_generated_and_stale(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

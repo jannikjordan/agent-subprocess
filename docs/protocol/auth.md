@@ -62,6 +62,12 @@ The core can send a keepalive while waiting.
   inventory, session and trust result members.
 - The terminal `auth` result repeats the auth identity and carries `outcome`, `status`, `plan`, `error` and
   `cancellation`.
+- `include_identity` is valid with `action: "status"` only (feature `account_identity`). The
+  SDK sends it with every status, true or false.
+- A succeeded status of a verified plan account carries `sign_in_ends_at` (RFC 3339 UTC, Claude
+  only) when the request had the member, and `account_email` when the member was `true`.
+- The core omits a member it cannot fill, and both in every other result. A status without
+  `include_identity` gets the result an SDK of an earlier release reads.
 - `error.message` is the sentence for the app, chosen by the code and the route, with any
   timeout hint. It never carries CLI or provider text.
 - See the [request and result schema](../../src/protocol/schema/auth.schema.json) and the

@@ -32,7 +32,14 @@
     },
     "executable": {
       "$ref": "common.schema.json#/$defs/executable"
+    },
+    "include_identity": {
+      "description": "Valid with action status only (feature account_identity). Present, true or false, says that the SDK takes sign_in_ends_at; only true also asks for account_email. An SDK that does not know them omits it and gets neither.",
+      "type": "boolean"
     }
+  },
+  "dependentSchemas": {
+    "include_identity": {"properties": {"action": {"const": "status"}}}
   },
   "if": {
     "properties": {
@@ -318,6 +325,18 @@
             }
           ]
         },
+        "sign_in_ends_at": {
+          "description": "When the plan sign-in ends, UTC in RFC 3339 form, as the status call reported it; it can lie in the past. Only a succeeded status of a Claude plan account carries it, when the CLI reports one and the request had include_identity, true or false.",
+          "type": "string",
+          "format": "date-time",
+          "x-check": "is_nonempty_str"
+        },
+        "account_email": {
+          "description": "Address of the account. Only a succeeded status of a verified plan account that asked with include_identity carries it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254
+        },
         "error": {
           "anyOf": [
             {
@@ -344,6 +363,18 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"action": {"not": {"const": "status"}}}},
+          "then": {"properties": {"sign_in_ends_at": {"type": "null"}, "account_email": {"type": "null"}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"not": {"const": "succeeded"}}}},
+          "then": {"properties": {"sign_in_ends_at": {"type": "null"}, "account_email": {"type": "null"}}}
+        },
+        {
+          "if": {"properties": {"status": {"not": {"const": "signed_in_eligible"}}}},
+          "then": {"properties": {"sign_in_ends_at": {"type": "null"}, "account_email": {"type": "null"}}}
+        },
         {
           "if": {"properties": {"outcome": {"const": "succeeded"}}},
           "then": {"properties": {"error": {"type": "null"}, "cancellation": {"type": "null"}}},

@@ -19,6 +19,8 @@ See [authentication evidence](../evidence/accounts.md#authentication-route-obser
 - Codex uses a one-shot App Server `account/read` probe.
 - Claude Code uses `auth status --json`.
 - The check reads account and plan, keeping identities and diagnostics out of results.
+  The one exception is [the account address](#sign-in-end-and-account-address), and only
+  when the app asks for it.
 
 See [authentication errors](errors.md) for account remedies.
 
@@ -43,6 +45,30 @@ Host auth checks candidates in discovery order and skips those failing the versi
 | Claude | Restricted status and a declared command before mutation |
 
 Discovery can advance before mutation starts. Once a mutation starts, it stays bound to that executable and store.
+
+### Sign-in end and account address
+
+`auth_status` can tell two more things about a verified plan account. Both are `None`
+otherwise, and in every sign-in, sign-out and inventory result.
+
+```python
+status = await client.auth_status("claude", include_identity=True)
+status.sign_in_ends_at  # aware UTC datetime or None
+status.account_email    # str or None
+```
+
+| Field | Claude | Codex | When it is filled |
+| --- | --- | --- | --- |
+| `sign_in_ends_at` | `loginExpiresAt` of `claude auth status --json` | Always `None` | The CLI reports a time with a time zone |
+| `account_email` | `email` of the same status | `account.email` of the same `account/read` | Only with `include_identity=True`; at most 254 characters, no control characters |
+
+- A Claude value that is missing, unreadable or reported twice is `None` and leaves the status as
+  it is. A Codex reply with a repeated member is refused as a whole, as before.
+- API keys, clouds, tokens from the environment and accounts without a supported plan give `None` for both.
+- `sign_in_ends_at` is what the CLI said at that call. It can lie in the past and can change with the next sign-in.
+- The address is personal data. It is in no `repr`, log, error or other result, but it is
+  part of the value: storing or pickling an `AuthResult` stores it too.
+- A core without the `account_identity` feature is older than the SDK and is refused, as for every operation.
 
 Both calls accept `deadline_seconds` and operate on the worker's installed CLI and credential store.
 

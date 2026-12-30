@@ -69,18 +69,18 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
     schema = request.output_schema
     prompt = request.prompt
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
-        raise _bad_request("Supply a Prompt with text for the provider.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["prompt"])
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
-        raise _bad_request("The run ID must be 1 to 128 safe characters.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["run_id"])
     if not isinstance(request.permissions, str):
         code = "invalid_request" if schema is not None else "unsupported_setting"
-        raise WireError(code, "Unknown permission profile.")
+        raise WireError(code, _protocol_tables.INPUT_MESSAGES["permission_profile"])
     opt_ins = run_opt_ins(request)
     if prompt.images:
         opt_ins["images"] = [{"data": base64.b64encode(image.data).decode("ascii")} for image in prompt.images]
     model_fields = _model_fields(request)
     if type(request.model_literal) is not bool:
-        raise _bad_request("model_literal must be a boolean.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["model_literal"])
     # The core alone decides whether the word is a short name.
     if model_fields["model"] is not None and not request.model_literal:
         opt_ins["model_literal"] = False
@@ -116,6 +116,6 @@ def _report_spec(spec: object) -> bytes:
         and all(isinstance(value, str) for value in kind.fields.values())
         for kind in types
     ):
-        raise _bad_request("Describe reports with a ReportSpec of named ReportType entries.")
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["report_spec"])
     value = {"reports": [{"name": kind.name, "fields": kind.fields} for kind in types]}
     return _snapshot_exact_object(value, MAX_REPORT_SPEC_BYTES).compact()

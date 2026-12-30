@@ -291,6 +291,8 @@ AUTH_FINISHED = _ClosedMembers({
                 _optional(_one_of('accepted', 'missing_attempt', 'missing_acknowledgment')),
                 unique=True,
             ),
+            'sign_in_ends_at': Field(_is_nonempty_str, required=False, unique=True),
+            'account_email': Field(_text(1, 254), required=False, unique=True),
             'error': Field(
                 _is_optional_object,
                 inner=_ClosedMembers({
@@ -1747,6 +1749,21 @@ AUTH_EVENT_RULE = _all(
     ),
 )
 AUTH_RESULT_RULE = _all(
+    _if(
+        _member('action', _not(_in('status'))),
+        _all(_member('sign_in_ends_at', _is('null')), _member('account_email', _is('null'))),
+        _all(),
+    ),
+    _if(
+        _member('outcome', _not(_in('succeeded'))),
+        _all(_member('sign_in_ends_at', _is('null')), _member('account_email', _is('null'))),
+        _all(),
+    ),
+    _if(
+        _member('status', _not(_in('signed_in_eligible'))),
+        _all(_member('sign_in_ends_at', _is('null')), _member('account_email', _is('null'))),
+        _all(),
+    ),
     _if(
         _member('outcome', _in('succeeded')),
         _all(_member('error', _is('null')), _member('cancellation', _is('null'))),
