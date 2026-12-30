@@ -47,6 +47,23 @@ impl Decoder {
         }
     }
 
+    /// Refuse another or an unreadable session ID. The start and its result
+    /// have to name one. A resume names the chat of the held claim.
+    pub(super) fn check_session(&self, kind: &str, event: &Map<String, Value>) -> Result<(), Failure> {
+        let required = kind == "system" && event.str_at("subtype") == Some("init")
+            || kind == "result" && self.claude_initialized;
+        let expected = self.native_session_id.as_deref()
+            .filter(|_| self.claude_initialized)
+            .or(self.resume.as_deref());
+        let held = match event.get("session_id") {
+            None => !required,
+            Some(id) => id.as_str().is_some_and(|id| {
+                is_session_id(id) && expected.is_none_or(|expected| expected == id)
+            }),
+        };
+        if held { Ok(()) } else { Err(crate::system::claims::other_session()) }
+    }
+
     pub(super) fn restricted_tool_failure(
         &self,
         message: &'static str,

@@ -126,7 +126,7 @@ pub(crate) async fn validate(
         &mut collect,
         stop,
         batch,
-        None,
+        (None, None),
         &|primary, exit| {
             let failure = validation_failure(primary, exit, reply.lock().unwrap().is_some(), batch == deadline);
             cleanup.image_unsettled(failure.as_ref(), Vec::new());

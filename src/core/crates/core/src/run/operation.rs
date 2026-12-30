@@ -303,6 +303,7 @@ pub(crate) async fn run(
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
             .persistent(request.persistent, request.resume_session_id.as_deref())
+            .one_session(local_only != LocalOnly::Off)
             .collect_usage(request.run_usage)
             .expect_max_turns(request.max_turns),
         answer_bytes: 0,
@@ -373,6 +374,7 @@ pub(crate) async fn run(
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
+        chat: state.chat,
         private_file: state.private_file,
         claude_profile_directory,
         app_tools: request.app_tools.is_some(),

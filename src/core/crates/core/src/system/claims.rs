@@ -84,9 +84,7 @@ impl Claim {
         if id == Some(self.id.as_str()) {
             Ok(())
         } else {
-            Err(Failure::protocol(
-                "The provider reported a different session ID.",
-            ))
+            Err(other_session())
         }
     }
 
@@ -566,6 +564,11 @@ fn resolve_error(error: io::Error, provider: Provider, resume: bool) -> Failure 
     } else {
         store_error()
     }
+}
+
+/// The failure of a record that names another session than the one that counts.
+pub(crate) fn other_session() -> Failure {
+    Failure::protocol("The provider reported a different session ID.")
 }
 
 fn store_changed() -> Failure {

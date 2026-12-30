@@ -32,12 +32,21 @@ pub(super) fn claims(fake: &Fake) -> PathBuf {
     claims
 }
 
+/// Run `operation` in the environment, the claim folder and the test evidence
+/// of `fake`.
+pub(super) async fn scoped<T>(fake: &Fake, operation: impl Future<Output = T>) -> T {
+    let launcher = launcher(fake);
+    let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), operation);
+    // The fake's copy stands for the fake in the test evidence of the routes.
+    let run = TEST_DISCOVERY_CANDIDATES.scope(vec![launcher], run);
+    evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run)).await
+}
+
 /// Send one frame to the dispatcher and give what it finished with.
 pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Value {
     process::start_test_spawner();
     let writer = Writer::new();
     let asked = Asked { local_only, require: false };
-    let launcher = launcher(fake);
     let dispatched = async {
         // Read inside the scopes: the frame is judged by the test evidence too.
         let first = crate::wire::protocol::parse_frame(frame.to_string().as_bytes(), true);
@@ -50,11 +59,8 @@ pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Val
         });
         with_guard_route(serve).await
     };
-    let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), dispatched);
-    // The fake's copy stands for the fake in the test evidence of the routes.
-    let run = TEST_DISCOVERY_CANDIDATES.scope(vec![launcher], run);
-    let routes = evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run));
-    let code = tokio::time::timeout(Duration::from_secs(30), routes).await.expect("no end");
+    let run = scoped(fake, dispatched);
+    let code = tokio::time::timeout(Duration::from_secs(30), run).await.expect("no end");
     assert_eq!(code, 0);
     let frame = writer.take_finished_for_test().expect("expected terminal frame");
     ["result", "auth"].iter().find_map(|name| frame.get(name).cloned()).unwrap_or(frame)

@@ -65,6 +65,8 @@ impl Settled {
         let admitted = Arc::clone(&self.readings);
         let Self { gate: guarded, chat, .. } = self;
         let gate = (guarded.is_some() || chat.is_some()).then(|| {
+            // Short file checks on this thread: moved elsewhere they would
+            // leave a gap between the check and the write of the prompt.
             move || {
                 chat.as_ref().map_or(Ok(()), StartedChat::confirm)?;
                 guarded.as_ref().map_or(Ok(()), |(guard, admission)| {

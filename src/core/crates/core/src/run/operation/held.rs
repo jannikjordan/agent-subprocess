@@ -22,7 +22,6 @@ use std::sync::Mutex;
 use super::Run;
 use super::admission::{Readings, Settled};
 use super::execute::{run_record, settle_plain};
-use super::resume::keep_chat;
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -146,7 +145,7 @@ async fn run_held<H: HeldPrompt>(
     held: &mut H,
     (argv, cwd): (&[OsString], &Path),
     state: &mut RunState<'_>,
-    on_started: Option<&mut dyn FnMut()>,
+    (on_started, spawn): (Option<&mut dyn FnMut()>, Option<InputGate>),
     readings: &Readings,
     mut record: impl FnMut(&mut H, &[u8], &mut RunState<'_>) -> std::result::Result<Reply, Failure>,
 ) -> Result<Exit> {
@@ -171,7 +170,7 @@ async fn run_held<H: HeldPrompt>(
     };
     let (hold, held_stop) = crate::system::process::stop_channel();
     let child = Box::pin(crate::system::process::run_child_with_settlement(
-        invocation, &mut on_record, &held_stop, deadline, on_started, &settle,
+        invocation, &mut on_record, &held_stop, deadline, (on_started, spawn), &settle,
     ));
     image_input::within_acceptance(child, || turn.lock().unwrap().0.expire(), hold, stop).await
 }
@@ -205,7 +204,7 @@ async fn run_image_turn<H: HeldPrompt>(
 ) -> (H, Result<Exit>) {
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let exit = run_held(run, &mut held, command, state, Some(&mut started), readings, record).await;
+    let exit = run_held(run, &mut held, command, state, (Some(&mut started), None), readings, record).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     let exit = exit.map_err(|error| {
         error.code().and_then(|code| held.limited(code, &state.decoder, run.stop)).map_or(error, Into::into)
@@ -305,7 +304,12 @@ pub(super) async fn send_held(
         restricted_environment()
     };
     let writer = state.writer.clone();
-    let turn = run_held(run, &mut held, (&command, cwd), state, None, &readings, |held, line, state| {
+    // The chat of the mode is also checked before its process starts. The
+    // spawner asks right before it, on its own thread, so the file work is not
+    // moved elsewhere: that would leave a gap between check and start.
+    let spawn = state.chat.clone().map(|chat| Box::new(move || chat.confirm()) as InputGate);
+    let start = (None, spawn);
+    let turn = run_held(run, &mut held, (&command, cwd), state, start, &readings, |held, line, state| {
         let writer = writer.clone();
         held.record(
             line,
@@ -325,16 +329,12 @@ pub(super) async fn send_held(
     if !held.released() {
         return Err(unsent().into());
     }
-    if usage {
-        if let Some(failure) = exit.incomplete() {
-            return Err(failure.into());
-        }
-        let answer = usable_run_answer(&state.decoder);
-        settle_provider(&state.decoder, &exit, None, answer, FailureOrder::Plain)?;
-    } else {
-        settle_plain(run, state, exit).await?;
+    if !usage {
+        return settle_plain(run, state, exit).await;
     }
-    // Only a proven run that succeeded leaves a chat the mode resumes.
-    keep_chat(run, state).await;
-    Ok(())
+    if let Some(failure) = exit.incomplete() {
+        return Err(failure.into());
+    }
+    settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
+        .map_err(Into::into)
 }

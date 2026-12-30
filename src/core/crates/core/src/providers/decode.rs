@@ -75,6 +75,8 @@ pub struct Decoder {
     started: bool,
     persistent: bool,
     resume: Option<String>,
+    /// Every record has to name the session of the start.
+    one_session: bool,
 }
 
 /// A member that counts only as text. Missing, null and any other type all
@@ -169,6 +171,7 @@ impl Decoder {
             started: false,
             persistent: false,
             resume: None,
+            one_session: false,
         }
     }
 
@@ -180,6 +183,12 @@ impl Decoder {
             resume: resume.map(str::to_owned),
             ..self
         }
+    }
+
+    /// In "local calls only" the ID of the proven start is the only one.
+    pub(crate) fn one_session(mut self, enabled: bool) -> Self {
+        self.one_session = enabled;
+        self
     }
 
     pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
@@ -336,6 +345,9 @@ impl Decoder {
                 Some(&kind),
                 "unexpected_tool",
             ));
+        }
+        if self.provider == Provider::Claude && self.one_session {
+            self.check_session(&kind, &event)?;
         }
         if self.provider == Provider::Claude && kind == "assistant" {
             self.note_refused_command(&event);

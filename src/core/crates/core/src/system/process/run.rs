@@ -89,18 +89,19 @@ pub(crate) async fn run_child_gated(
 
 pub(super) type CleanupNotice<'a> = dyn Fn(Option<&Failure>, Option<&Exit>) + Sync + 'a;
 
-/// Report delayed cleanup while still holding the process tree.
+/// Report delayed cleanup while still holding the process tree. The process only
+/// starts if `gate` still agrees.
 pub(crate) async fn run_child_with_settlement(
     invocation: Invocation<'_>,
     on_record: &mut RecordHandler<'_>,
     stop: &Stop,
     deadline: Instant,
-    on_started: Option<&mut dyn FnMut()>,
+    (on_started, gate): (Option<&mut dyn FnMut()>, Option<InputGate>),
     notice: &CleanupNotice<'_>,
 ) -> Result<Exit> {
     run_child_observed(
         invocation, on_record, stop, deadline, on_started,
-        restricted_environment(), std::convert::identity, Some(notice), None,
+        restricted_environment(), std::convert::identity, Some(notice), gate,
     ).await
 }
 

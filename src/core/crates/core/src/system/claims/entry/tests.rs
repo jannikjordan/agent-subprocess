@@ -124,6 +124,26 @@ fn a_folder_that_changed_after_the_check_is_refused_and_not_kept() {
 }
 
 #[test]
+fn a_failed_write_leaves_no_temporary_file() {
+    let host = Host::new();
+    let chat = host.chat(MODE, None).unwrap();
+    let (entry, _) = chat.entry(ID).unwrap();
+    platform::create_private_directory(&entry).unwrap();
+    assert_eq!(refusal(chat.keep(&host.claim())), "local_only_refused");
+    assert!(!entry.with_extension("entry-new").exists());
+}
+
+#[test]
+fn a_missing_account_folder_binds_no_chat() {
+    let host = Host::new();
+    fs::remove_dir(host.path("store")).unwrap();
+    for resumed in [None, Some(ID)] {
+        assert_eq!(host.chat(MODE, resumed).err().unwrap().code, "local_only_refused");
+    }
+    assert!(!host.path("store").exists());
+}
+
+#[test]
 fn a_stopped_writer_leaves_nothing_usable_and_blocks_no_later_one() {
     let host = Host::new();
     let chat = host.chat(MODE, None).unwrap();

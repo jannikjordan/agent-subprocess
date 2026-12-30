@@ -8,9 +8,11 @@ use super::{Claim, Store, claim_directory_in, namespace_paths, session_key, sha2
 use crate::base::failure::Failure;
 use crate::rules::local_only::refused;
 use crate::system::platform::{self, Identity};
+use crate::system::process::{Stop, check_deadline};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
+use tokio::time::Instant;
 
 /// A damaged or grown file is not read further.
 const MAX_ENTRY_BYTES: u64 = 1024;
@@ -46,8 +48,12 @@ impl StartedChat {
         mode: &str,
         resumed: Option<String>,
     ) -> Result<Self, Failure> {
-        // A first run can precede its account folder. A resume cannot.
-        store.bind(resumed.is_some(), resumed.is_none())?;
+        // No plan sign-in works without its folder, so none is awaited or
+        // created: the identity pinned here counts until the run ends.
+        store.bind(true, false).map_err(|failure| match failure.code {
+            "session_not_found" => refused("This run", "the account folder does not exist; sign in first"),
+            _ => refused("This run", "the account folder cannot be used"),
+        })?;
         let identity = Identity::of(workspace).map_err(|_| moved())?;
         Ok(Self {
             store,
@@ -58,18 +64,17 @@ impl StartedChat {
         })
     }
 
-    pub(crate) fn is_resume(&self) -> bool {
-        self.resumed.is_some()
-    }
-
     pub(crate) fn store(&self) -> Store {
         self.store.clone()
     }
 
-    /// The folders still are what admission saw, and a resume still finds its
-    /// entry with these values.
+    /// The folders still are what admission saw, the claim folder can be used,
+    /// and a resume still finds its entry with these values.
     pub(crate) fn confirm(&self) -> Result<(), Failure> {
         self.unchanged()?;
+        self.store
+            .claim_directory()
+            .map_err(|_| refused("This run", "the claim folder cannot be used"))?;
         let Some(id) = &self.resumed else {
             return Ok(());
         };
@@ -79,8 +84,27 @@ impl StartedChat {
         if found == expected { Ok(()) } else { Err(not_started_here()) }
     }
 
+    /// Keep the chat that a succeeded run started. A stop or the deadline that
+    /// came first keeps nothing. The write is synchronous and no stop can
+    /// arrive during it, so nothing is published after the caller gave up. A
+    /// resume of a chat that could not be kept is refused, so a failure here
+    /// does not take the answer away.
+    pub(crate) fn keep_new(&self, id: Option<&str>, stop: &Stop, deadline: Instant) {
+        let (None, Some(id)) = (&self.resumed, id) else {
+            return;
+        };
+        let Ok(claim) = self.store.acquire(id, false, || Ok(())) else {
+            return;
+        };
+        stop.with_reason(|reason| {
+            if reason.is_none() && check_deadline(deadline).is_ok() {
+                let _ = self.keep(&claim);
+            }
+        });
+    }
+
     /// Write the entry of the chat whose writer claim is held.
-    pub(crate) fn keep(&self, claim: &Claim) -> Result<(), Failure> {
+    fn keep(&self, claim: &Claim) -> Result<(), Failure> {
         self.unchanged()?;
         let (path, entry) = self.entry(&claim.id)?;
         let bytes = serde_json::to_vec(&entry).map_err(|_| not_started_here())?;
@@ -96,7 +120,6 @@ impl StartedChat {
 
     /// Where the entry of `id` lies and what it has to say.
     fn entry(&self, id: &str) -> Result<(PathBuf, Entry), Failure> {
-        self.store.bind(false, false)?;
         let store = self.store.binding.get().ok_or_else(not_started_here)?;
         let provider = self.store.provider;
         let name = format!("{}.entry", session_key(provider, &store.identity, id));
@@ -140,42 +163,64 @@ fn moved() -> Failure {
 /// per entry, so a leftover of a stopped writer is removed.
 #[cfg(unix)]
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let temporary = path.with_extension("entry-new");
     match std::fs::remove_file(&temporary) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
+    let written = write_private(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Create `path` and check it as its reader will, so that a mask or an
+/// inherited access list publishes nothing.
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)?;
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    std::fs::rename(&temporary, path)
+    verify_private(&file)
+}
+
+/// A file that only this account can have written.
+#[cfg(unix)]
+fn verify_private(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let info = file.metadata()?;
+    let private = info.uid() == super::Namespace::new()?.0 && info.mode() & 0o777 == 0o600;
+    if !info.is_file() || !private {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "macos")]
+    super::unix::darwin_acl::check_file(file)?;
+    Ok(())
 }
 
 /// Read an entry that only this account can have written.
 #[cfg(unix)]
 fn read(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let info = file.metadata()?;
-    let private = info.uid() == super::Namespace::new()?.0 && info.mode() & 0o777 == 0o600;
-    if !info.is_file() || !private || info.len() > MAX_ENTRY_BYTES {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    #[cfg(target_os = "macos")]
-    super::unix::darwin_acl::check_file(&file)?;
+    verify_private(&file)?;
     let mut bytes = Vec::new();
-    file.take(MAX_ENTRY_BYTES).read_to_end(&mut bytes)?;
+    file.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ENTRY_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(bytes)
 }
 

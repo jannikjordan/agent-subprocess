@@ -5,6 +5,7 @@ use crate::base::failure::Failure;
 use crate::providers::{Decoder, Provider, codex_app_server};
 use crate::run::artifacts::{Artifact, Staging};
 use crate::run::image_input;
+use crate::system::claims::StartedChat;
 use crate::system::claims::Claim;
 use crate::system::platform::schema_file::{PrivateFile, profile_directory::ProfileDirectory};
 use crate::system::process::{Exit, Stop, StopReason, check_deadline};
@@ -77,6 +78,8 @@ pub struct RunOutcome {
     pub(super) error: Option<Failure>,
     pub(super) decoder: Decoder,
     pub(super) claim: Option<Claim>,
+    /// The persistent chat of "local calls only", kept if the run succeeds.
+    pub(super) chat: Option<StartedChat>,
     pub(super) private_file: Option<PrivateFile>,
     pub(super) claude_profile_directory: Option<ProfileDirectory>,
     pub(super) app_tools: bool,
@@ -153,6 +156,12 @@ impl RunOutcome {
                 Ok(published) => artifacts = published,
                 Err(failure) => error = Some(staging.discard(failure)),
             }
+        }
+        // Nothing can fail the run from here on, so only now is its chat kept.
+        if error.is_none()
+            && let Some(chat) = &self.chat
+        {
+            chat.keep_new(self.decoder.native_session_id.as_deref(), stop, deadline);
         }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
