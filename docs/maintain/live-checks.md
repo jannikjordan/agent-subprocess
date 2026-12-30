@@ -69,6 +69,29 @@ Follow the [stopped launch interlock](../evidence/interactive.md#stopped-launch-
 | App tools | [Runs](../evidence/tools-and-images.md#claude-app-tools), [sessions](../evidence/tools-and-images.md#claude-app-tool-sessions) |
 | Images | [Qualification](../evidence/tools-and-images.md#image-input-qualification) |
 
+## Local calls only
+
+`tests/live/test_live_local_only.py` checks [local calls only](../reference/local-only.md)
+with Haiku on a signed-in Linux or macOS host. It sends 12 prompts per host.
+Each row prints one `local_only {json}` line without personal data.
+
+```sh
+AGENT_SUBPROCESS_LIVE_LOCAL_ONLY=<absolute claude> \
+AGENT_SUBPROCESS_CORE_PATH=<absolute core> CLAUDE_CONFIG_DIR=<account folder> \
+PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_local_only
+```
+
+- The account folder is used as it is. Every row compares hashes of its settings.
+- No row signs in or signs a real login out.
+- `AGENT_SUBPROCESS_LIVE_LOCAL_ONLY_ROOT=1` adds the policy file row and, on Linux, the managed
+  settings row. They write root files with `sudo -n` and remove them again.
+- Use that switch only on a lab host with no policy folder and an empty `/etc/claude-code`.
+  Every Claude process on the host reads these files while a row runs.
+- A test stopped with `SIGKILL` can leave them. Then remove
+  `agent-subprocess/policy.toml` with its folder and the files in `/etc/claude-code` by hand.
+- Processes and sockets are sampled, so one that lives shorter than the interval can be missed.
+- Remote sessions of the account are not listed: that would need an account call.
+
 ## Record evidence
 
 Follow the route's receipt requirements. Keep unqualified rows closed until
