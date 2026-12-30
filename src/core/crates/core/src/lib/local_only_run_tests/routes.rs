@@ -3,6 +3,7 @@
 //! process before a prompt. A refused route starts nothing.
 
 use super::*;
+use crate::run::operation::TEST_DISCOVERY_CANDIDATES;
 use crate::system::claims::TEST_NAMESPACE;
 use crate::system::platform::create_private_directory;
 use crate::system::policy::Asked;
@@ -45,11 +46,13 @@ pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Val
         Ok((writer.clone(), move || drop(sender)))
     });
     let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), with_guard_route(serve));
+    // The fake's copy stands for the fake in the test evidence of the routes.
+    let run = TEST_DISCOVERY_CANDIDATES.scope(vec![launcher(fake)], run);
     let routes = evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run));
     let code = tokio::time::timeout(Duration::from_secs(30), routes).await.expect("no end");
     assert_eq!(code, 0);
     let frame = writer.take_finished_for_test().expect("expected terminal frame");
-    frame.get("result").cloned().unwrap_or(frame)
+    ["result", "auth"].iter().find_map(|name| frame.get(name).cloned()).unwrap_or(frame)
 }
 
 fn routes() -> Vec<RunRoute> {
@@ -127,6 +130,8 @@ async fn route_prompt_only() {
     assert_run_route(json!({}), unchanged).await;
 }
 
+// The core offers workspace reads on macOS only.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn route_workspace_read() {
     assert_run_route(json!({"permissions":"workspace_read"}), unchanged).await;
