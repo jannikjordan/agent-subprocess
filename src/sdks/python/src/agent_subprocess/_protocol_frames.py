@@ -1750,6 +1750,21 @@ AUTH_EVENT_RULE = _all(
 )
 AUTH_RESULT_RULE = _all(
     _if(
+        _member('action', _not(_in('status'))),
+        _all(_member('sign_in_ends_at', _is('null')), _member('account_email', _is('null'))),
+        _all(),
+    ),
+    _if(
+        _member('outcome', _not(_in('succeeded'))),
+        _all(_member('sign_in_ends_at', _is('null')), _member('account_email', _is('null'))),
+        _all(),
+    ),
+    _if(
+        _member('status', _not(_in('signed_in_eligible'))),
+        _all(_member('sign_in_ends_at', _is('null')), _member('account_email', _is('null'))),
+        _all(),
+    ),
+    _if(
         _member('outcome', _in('succeeded')),
         _all(_member('error', _is('null')), _member('cancellation', _is('null'))),
         _member('error', _is('object')),

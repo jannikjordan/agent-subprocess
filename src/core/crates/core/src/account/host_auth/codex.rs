@@ -76,7 +76,7 @@ pub(super) async fn execute(
                     Exchange {
                         action: id.action,
                         method: request.method,
-                        include_identity: request.include_identity,
+                        include_identity: request.asks_identity(),
                         deadline,
                         stop: events.stop,
                         emit: &|progress| events.emit(progress, deadline),

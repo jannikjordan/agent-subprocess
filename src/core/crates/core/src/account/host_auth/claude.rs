@@ -301,7 +301,7 @@ pub(super) async fn execute(
     }
     let stop = events.stop;
     let mut context = Context::new(id.action, stop, deadline).await?;
-    context.include_identity = request.include_identity;
+    context.include_identity = request.asks_identity();
     let _locks = if id.action != Action::Status {
         Some(claims::auth_mutation(&context.store, stop, deadline).await?)
     } else {

@@ -82,10 +82,15 @@ pub struct Request {
     seconds: f64,
     executable: Option<Vec<String>>,
     method: Option<Method>,
-    include_identity: bool,
+    /// Sent with a status by an SDK that knows the sign-in details, else absent.
+    include_identity: Option<bool>,
 }
 
 impl Request {
+    fn asks_identity(&self) -> bool {
+        self.include_identity == Some(true)
+    }
+
     /// Whether this sign-in shows a prompt that takes codes.
     pub(crate) fn reads_codes(&self, id: &Identity) -> bool {
         id.provider == Provider::Claude && self.method == Some(Method::Code)
@@ -118,8 +123,8 @@ impl Request {
             (_, None) => None,
         };
         let include_identity = match (id.action, frame.get("include_identity")) {
-            (_, None) => false,
-            (Action::Status, Some(value)) => value.as_bool()?,
+            (_, None) => None,
+            (Action::Status, Some(value)) => Some(value.as_bool()?),
             (_, Some(_)) => return None,
         };
         Some(Self {
@@ -148,6 +153,8 @@ pub(crate) struct Event<'a> {
     writer: &'a Writer,
     stop: &'a Stop,
     method: Option<Method>,
+    /// The SDK takes the sign-in details; an older one refuses unknown members.
+    takes_details: bool,
     /// The app has been told that the CLI started its GUI sign-in.
     gui_started: std::sync::atomic::AtomicBool,
     finished: std::sync::atomic::AtomicBool,
@@ -166,7 +173,7 @@ impl Event<'_> {
         result["plan"] = json!(snapshot.plan);
         result["cancellation"] = json!(cancellation);
         // Only a status that succeeded tells more than the plan.
-        if self.identity.action == Action::Status && error.is_none() {
+        if self.takes_details && error.is_none() {
             let details = snapshot.details;
             if let Some(ends_at) = details.ends_at {
                 result["sign_in_ends_at"] = json!(ends_at);
@@ -316,6 +323,7 @@ pub(crate) async fn run(
         writer,
         stop,
         method: request.as_ref().and_then(|request| request.method),
+        takes_details: request.as_ref().is_some_and(|request| request.include_identity.is_some()),
         gui_started: std::sync::atomic::AtomicBool::new(false),
         finished: std::sync::atomic::AtomicBool::new(false),
     };
@@ -591,9 +599,9 @@ mod tests {
     #[test]
     fn only_a_status_takes_include_identity() {
         for (action, value, expected) in [
-            ("status", None, Some(false)),
-            ("status", Some(json!(false)), Some(false)),
-            ("status", Some(json!(true)), Some(true)),
+            ("status", None, Some(None)),
+            ("status", Some(json!(false)), Some(Some(false))),
+            ("status", Some(json!(true)), Some(Some(true))),
             ("status", Some(json!("true")), None),
             ("status", Some(json!(null)), None),
             ("sign_out", Some(json!(true)), None),

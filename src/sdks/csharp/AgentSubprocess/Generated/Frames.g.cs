@@ -203,6 +203,9 @@ internal static class Frames
             }, Closed: true), Unique: true),
         }, Closed: true, Rules:
         [
+            new Rule("if", new Rule("member", "action", new Rule("not", new Rule("in", "status"))), new Rule("all", new Rule("member", "sign_in_ends_at", new Rule("is", "null")), new Rule("member", "account_email", new Rule("is", "null"))), new Rule("all")),
+            new Rule("if", new Rule("member", "outcome", new Rule("not", new Rule("in", "succeeded"))), new Rule("all", new Rule("member", "sign_in_ends_at", new Rule("is", "null")), new Rule("member", "account_email", new Rule("is", "null"))), new Rule("all")),
+            new Rule("if", new Rule("member", "status", new Rule("not", new Rule("in", "signed_in_eligible"))), new Rule("all", new Rule("member", "sign_in_ends_at", new Rule("is", "null")), new Rule("member", "account_email", new Rule("is", "null"))), new Rule("all")),
             new Rule("if", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("all", new Rule("member", "error", new Rule("is", "null")), new Rule("member", "cancellation", new Rule("is", "null"))), new Rule("member", "error", new Rule("is", "object"))),
             new Rule("if", new Rule("all", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("member", "action", new Rule("in", "sign_in"))), new Rule("member", "status", new Rule("in", "signed_in_eligible")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("member", "action", new Rule("in", "sign_out"))), new Rule("member", "status", new Rule("in", "signed_out")), new Rule("all")),

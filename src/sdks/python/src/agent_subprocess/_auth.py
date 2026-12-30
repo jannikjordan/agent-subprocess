@@ -224,8 +224,9 @@ class AuthOperation(OperationFacts):
             frame["executable"] = self.executable
         if self.method is not None:
             frame["method"] = self.method
-        if self.include_identity:
-            frame["include_identity"] = True
+        # A status always says so: the core sends the sign-in details only to an SDK that does.
+        if self.action == "status":
+            frame["include_identity"] = self.include_identity
         return _encode(frame)
 
     def identity(self) -> dict:
@@ -308,7 +309,8 @@ class AuthFrames(InboundFrames):
     def _result(self, frame):
         members = {name: value for name, value in frame.items() if name != "type"}
         if (not _admitted(members, frames.AUTH_FINISHED) or not frames.AUTH_RESULT_RULE(members["auth"])
-                or not self._matches(members["auth"])):
+                or not self._matches(members["auth"])
+                or "account_email" in members["auth"] and not self.operation.include_identity):
             return None
         result = members["auth"]
         success, error = result["outcome"] == "succeeded", result["error"]

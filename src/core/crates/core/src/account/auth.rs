@@ -175,8 +175,9 @@ const CLAUDE_STATUS: Shape = Shape::Object(&[
     ("apiProvider", Shape::Leaf),
     ("subscriptionType", Shape::Leaf),
     ("configDirectory", Shape::Leaf),
-    ("loginExpiresAt", Shape::Leaf),
-    ("email", Shape::Leaf),
+    // Optional facts: unreadable or repeated, only that value is lost.
+    ("loginExpiresAt", Shape::Tolerant(&Shape::Leaf)),
+    ("email", Shape::Tolerant(&Shape::Leaf)),
 ]);
 
 const CLAUDE_LIMIT: Shape = Shape::Object(&[
