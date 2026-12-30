@@ -6,6 +6,7 @@ use crate::install::discovery;
 use crate::providers::{Decoder, Launch, Provider, claude_session};
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::platform::{self, Platform};
+use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, check_deadline, command, restricted_environment};
 use crate::wire::protocol::{RunFrame, Writer};
 use std::path::Path;
@@ -31,7 +32,8 @@ use admission::new_admission;
 use execute::execute;
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use inventory::provider_info_for;
-pub use inventory::{ProviderInfo, finish_inventory, inventory, invalid_inventory};
+pub(crate) use inventory::inventory;
+pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 pub use outcome::RunOutcome;
 use record::RunState;
@@ -279,7 +281,13 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
 }
 
 /// Run one provider session and return its outcome.
-pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Instant) -> RunOutcome {
+pub(crate) async fn run(
+    request: RunFrame,
+    writer: &Writer,
+    stop: &Stop,
+    deadline: Instant,
+    _local_only: LocalOnly,
+) -> RunOutcome {
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
     } else {

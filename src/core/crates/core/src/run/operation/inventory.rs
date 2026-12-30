@@ -8,6 +8,7 @@ use crate::providers::{Provider, claude_session};
 use crate::rules::evidence;
 use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
+use crate::system::policy::LocalOnly;
 use crate::system::process::{CHILD_ENVIRONMENT, Stop, StopReason};
 use crate::wire::protocol::InventoryFrame;
 use serde_json::{Value, json};
@@ -261,7 +262,12 @@ async fn app_tools_facts(
 }
 
 /// Probe both providers concurrently and return their entries.
-pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
+pub(crate) async fn inventory(
+    request: InventoryFrame,
+    stop: &Stop,
+    start: Instant,
+    _local_only: LocalOnly,
+) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
     let (codex, claude) = tokio::join!(
         provider_info_with_models(

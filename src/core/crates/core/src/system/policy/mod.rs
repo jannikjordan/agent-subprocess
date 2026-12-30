@@ -18,7 +18,9 @@ pub(crate) enum LocalOnly {
 }
 
 impl LocalOnly {
-    /// Takes the decision for the operation that is being admitted.
+    /// Takes the decision for the operation that is being admitted. The
+    /// dispatcher alone calls it, once, and every operation that may start a
+    /// process takes the result as a parameter.
     pub(crate) fn decide() -> Self {
         Self::Off
     }

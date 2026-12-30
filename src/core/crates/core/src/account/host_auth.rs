@@ -3,6 +3,7 @@ use crate::install::compat::{HelpCache, Installation};
 use crate::base::failure::{Error, Failure, Result};
 use crate::rules::run_rules::table;
 use crate::run::operation;
+use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::{self, Writer};
 use crate::providers::Provider;
@@ -291,6 +292,7 @@ pub(crate) async fn run(
     stop: &Stop,
     start: Instant,
     codes: Codes,
+    _local_only: LocalOnly,
 ) {
     let events = Event {
         identity: &id,

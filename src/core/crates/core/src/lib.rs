@@ -54,6 +54,7 @@ mod run_schema_tests;
 #[path = "base/hooks/run_test.rs"]
 mod run_test_hooks;
 
+use system::policy::LocalOnly;
 use system::process::{Stop, StopHandle, StopReason, stop_channel};
 use wire::protocol::{Inbound, InventoryFrame, RunIdentity, Writer};
 use std::io;
@@ -148,13 +149,19 @@ pub(crate) async fn serve<F: FnOnce()>(
     code
 }
 
-async fn run_inventory(request: InventoryFrame, writer: &Writer, stop: &Stop, start: Instant) {
+async fn run_inventory(
+    request: InventoryFrame,
+    writer: &Writer,
+    stop: &Stop,
+    start: Instant,
+    local_only: LocalOnly,
+) {
     let deadline = run::operation::deadline_after(request.deadline_seconds, start);
     let overrides = [request.codex.is_some(), request.claude.is_some()];
     let operation_facts = request.operation_facts_v1;
     let windows_install = request.windows_install;
     let answers = request.status_answers.then(|| request.requested_operation.clone());
-    let entries = run::operation::inventory(request, stop, start).await;
+    let entries = run::operation::inventory(request, stop, start, local_only).await;
     let installer_facts = if operation_facts {
         // Prerequisites are optional inventory facts. Leave time to
         // settle probes and deliver completed auth discovery to the SDK.
@@ -236,6 +243,7 @@ async fn dispatch(
         }
         other => other,
     };
+    let local_only = LocalOnly::decide();
     if let Inbound::Run(request) = &first {
         *identity
             .lock()
@@ -273,11 +281,13 @@ async fn dispatch(
     match first {
         Inbound::Run(request) => {
             let deadline = run::operation::deadline_after(request.deadline_seconds, start);
-            let mut outcome = run::operation::run(request, writer, &stop, deadline).await;
+            let mut outcome = run::operation::run(request, writer, &stop, deadline, local_only).await;
             let cleanup = outcome.settle(writer, &stop, deadline).await;
             outcome.finish(writer, &stop, cleanup, deadline);
         }
-        Inbound::Auth(id, request) => account::host_auth::run(id, request, writer, &stop, start, codes).await,
+        Inbound::Auth(id, request) => {
+            account::host_auth::run(id, request, writer, &stop, start, codes, local_only).await
+        },
         Inbound::WorkspaceTrust(id, request) => {
             writer.finish_trust(account::trust::run(id, request, &stop, start).await)
         }
@@ -287,7 +297,7 @@ async fn dispatch(
         Inbound::CliUpdate(id, request) => {
             writer.finish_update(install::host_install::update::run(id, request, &stop, start).await)
         }
-        Inbound::Inventory(request) => run_inventory(request, writer, &stop, start).await,
+        Inbound::Inventory(request) => run_inventory(request, writer, &stop, start, local_only).await,
         Inbound::InvalidRun {
             run_id,
             provider,
