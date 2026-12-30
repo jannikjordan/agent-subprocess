@@ -8,7 +8,7 @@ from .. import _protocol_tables as tables
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import CANCEL_FRAME
 from .._codec.results import Finished, Hello
-from .._codec.session import SessionFrames, SessionOpenEncodings
+from .._codec.session import SessionFrames
 from .._install import InstallOperation
 from .._operations.requests import Operation, RequestFrame, SessionSink, Sink, asks
 from .._trust import TrustOperation
@@ -59,8 +59,6 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         watchdog_seconds: float = WATCHDOG_SECONDS,
         on_settled: Callable[[Finished], None] | None = None,
         session_sink: SessionSink | None = None,
-        session_can_read: Callable[[], bool] | None = None,
-        session_negotiate: Callable[[bool], None] | None = None,
         trace=None,
         started: float | None = None,
     ):
@@ -73,8 +71,6 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         self._sink = sink
         self._on_settled = on_settled
         self._session_sink = session_sink
-        self._session_negotiate = session_negotiate
-        self._session_can_read = session_can_read
         self._opening_hello: Hello | None = None
         self._session_hello: Hello | None = None
         self._flow = asyncio.Event()
@@ -101,7 +97,7 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
         self._inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation | None = None
-        self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
+        self._request: RequestFrame | bytes | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
         self._inventory_hello = Hello(0, "")

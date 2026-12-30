@@ -38,8 +38,8 @@ from ._session_api import (
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
 from ._codec.providers import model_request
 from ._codec.session import encode_command, offered_decision
-from ._session_queue import CreditedSessionQueue
-from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
+from ._session_queue import SessionQueue
+from ._protocol_tables import SESSION_QUEUE_FRAMES
 from ._install import InstallOperation, InstallResult
 from ._update import CliUpdateCheck, CliUpdateResult, UpdateOperation
 from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
@@ -51,7 +51,7 @@ _Executable = str | Path | tuple[str | Path, ...]
 
 
 def _public_run_control(frame: dict) -> RunEvent | SessionEvent:
-    """Preserve run delta types through both credited and legacy delivery."""
+    """Preserve run delta types on the control lane."""
     if frame["type"] == "event":
         return RunEvent(frame["session_ref"], frame["provider"], frame["sequence"], "answer_delta", frame["data"]["text"])
     return public_event(frame)
@@ -95,16 +95,15 @@ class Session:
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
-            maxsize=_protocol_tables.BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
+            maxsize=_protocol_tables.BUFFERED_EVENTS + 2  # plus the truncation notice and the end
         )
         self._usage_events: deque[RunEvent] = deque()
         self._available = asyncio.Event()
-        self._control_bytes = 0
-        self._control_sizes: dict[int, int] = {}
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._approvals: set[str] = set()
-        self._credited_queue = None
+        # Stays empty for a one-shot run, which has no control lane.
+        self._credited_queue = SessionQueue(self.run_id, self._provider)
         self._sequence = 0
         self._consumer = False
         self._overflow = False
@@ -135,7 +134,7 @@ class Session:
         self._receipts = None
         self._transport = CoreTransport(
             core, operation, self._on_frame, on_settled=self._publish,
-            session_sink=self._on_control, session_negotiate=self._negotiate, started=started,
+            session_sink=self._on_control, started=started,
         )
         self._receipts = _ReceiptDispatcher(self._transport)
 
@@ -150,10 +149,6 @@ class Session:
         answer = await await_check(self._transport, self._transport.checked)
         if answer is not None:  # else the run settled without an answer
             self._lane = answer.control_lane
-
-    def _negotiate(self, credited: bool) -> None:
-        if credited:
-            self._credited_queue = CreditedSessionQueue(self.run_id, self._provider)
 
     async def reply(self, request_id: str, decision: str, message: str | None = None,
                     answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
@@ -179,7 +174,6 @@ class Session:
     async def _on_control(self, frame: dict, size: int) -> None:
         assert self._receipts is not None
         if frame["type"] == "commands_done":
-            assert self._credited_queue is not None
             self._credited_queue.commands_done()
             for task in self._policy_tasks:
                 task.cancel()
@@ -201,21 +195,9 @@ class Session:
             self._approvals.discard(frame["data"]["request_id"])
         if isinstance(event, CommandResult):
             self._receipts.consume(event)
-        if self._credited_queue is not None:
-            self._sequence += 1
-            frame = {**frame, "_run_sequence": self._sequence}
-            await offer_session_event(self._transport, self._credited_queue, self._receipts, frame, size,
-                awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
-                settled_result=isinstance(event, CommandResult) or frame["kind"] == "approval_resolved")
-            self._available.set()
-            return
-        elif len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
-            raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
         self._sequence += 1
-        event = replace(event, sequence=self._sequence)
-        self._control_sizes[id(event)] = size
-        self._control_bytes += size
-        self._queue.put_nowait(event)
+        frame = {**frame, "_run_sequence": self._sequence}
+        await offer_session_event(self._transport, self._credited_queue, self._receipts, frame, size)
         self._available.set()
 
     async def _apply_policy(self, data: dict) -> None:
@@ -236,7 +218,7 @@ class Session:
         self._consumer = True
         public_sequence = 0
         while True:
-            control = self._credited_queue.peek() if self._credited_queue is not None else None
+            control = self._credited_queue.peek()
             ordinary = self._queue._queue[0] if not self._queue.empty() else None
             usage = self._usage_events[0] if self._usage_events else None
             if usage is not None and (ordinary is None or usage.sequence < ordinary.sequence):
@@ -251,11 +233,7 @@ class Session:
                 event = self._usage_events.popleft()
             elif ordinary is not None:
                 event = self._queue.get_nowait()
-                size = self._control_sizes.pop(id(event), None)
-                if size is None:
-                    self._ordinary -= 1
-                else:
-                    self._control_bytes -= size
+                self._ordinary -= 1
             else:
                 self._available.clear()
                 await self._available.wait()
@@ -333,8 +311,7 @@ class Session:
         inventory = self._tool_inventory if finished.synthesized else result.tool_inventory
         result = replace(result, tags=self._tags, usage_summary=summary, tool_inventory=inventory)
         finished = replace(finished, result=result)
-        if self._credited_queue is not None:
-            self._credited_queue.finish()
+        self._credited_queue.finish()
         # The core's own overflow and the queue's merge into one activity.
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
