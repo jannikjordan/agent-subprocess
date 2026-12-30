@@ -1,1 +1,1 @@
-Expect a refusal when a variable is set and the CLI does not report which folder it used.
+With a variable set, handle `auth_check_failed` if the CLI reports no folder and `core_error` if it reports another.

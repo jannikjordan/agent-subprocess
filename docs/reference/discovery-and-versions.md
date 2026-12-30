@@ -161,8 +161,8 @@ effort. If only the usage read needs a missing option, usage is `unavailable`.
 login, settings and sessions. Every call reads them from your app's environment
 when it starts: sign-in, sign-out, status, the inventory, runs and chats.
 
-- Unset means the CLI's default folder under the home directory. The library
-  then adds no variable.
+- Unset means the CLI's default folder under the home directory. For Claude Code
+  the library then adds no variable.
 - An empty value counts as unset for sign-in, status, the inventory, restricted
   runs and chats. Configured runs and [workspace trust](workspace-trust.md)
   refuse it.

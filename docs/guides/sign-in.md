@@ -130,7 +130,9 @@ refusal = await sign_in.submit_code(code)
 
 - Set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` for a call to use another account.
 - Sign-in, status, runs and chats all use that folder.
-- An app with several accounts sets the variables before each call.
+- An app with several accounts sets the variables before each call and changes them only
+  after that call, sign-in or chat has started its core. They belong to the whole process.
+- For accounts that work at the same time, use one worker process for each account.
 - Details: [account folder](../reference/discovery-and-versions.md#account-folder).
 
 ## Claude Code sign-in
