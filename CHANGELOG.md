@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.22.1
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects.
+
+### Fixed
+
+- **Sub-agents:** A stop no longer repeats or loses the `agent_limit` notice.
+- **Claude:** A stop right at the start of a later turn now stops it.
+- **Chats:** On Windows with Python 3.11 or 3.12, a chat could stay open after the app had stopped reading. It now ends with an error.
+
 ## 0.22.0
 
 <!-- Generated from changes/ -->
