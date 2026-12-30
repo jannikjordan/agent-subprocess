@@ -168,6 +168,44 @@ async fn route_answer_deltas() {
 }
 
 #[tokio::test]
+async fn route_turn_limit() {
+    assert_run_route(json!({"max_turns":2}), unchanged).await;
+}
+
+#[tokio::test]
+async fn route_run_usage() {
+    assert_run_route(json!({"run_usage":true}), unchanged).await;
+}
+
+/// The CLI stops the turn at its limit and exits unsuccessfully.
+fn cut_off(script: &mut Vec<Value>) {
+    let result = &mut script.last_mut().unwrap()["send"];
+    result["subtype"] = json!("error_max_turns");
+    result["is_error"] = json!(true);
+    script.push(json!({"exit":1}));
+}
+
+/// A cutoff surfaces as the turn limit with and without the usage guard.
+#[tokio::test]
+async fn a_turn_cutoff_ends_the_run_as_the_turn_limit() {
+    for guarded in [false, true] {
+        let (fake, _) = proven("max", |script| {
+            if guarded {
+                guard_script(script);
+            }
+            cut_off(script);
+        });
+        let mut extra = json!({"max_turns":2});
+        if guarded {
+            write_claude_state(&fake, |_| ());
+            extra["max_used_percent"] = json!({"weekly":80});
+        }
+        let result = dispatch(&fake, run_frame(&fake, &extra), true).await;
+        assert_eq!(result["error"]["code"], "limit_turns", "guard {guarded}: {result}");
+    }
+}
+
+#[tokio::test]
 async fn route_output_schema() {
     let schema: Value = serde_json::from_str(SCHEMA).unwrap();
     assert_run_route(json!({"output_schema":schema}), |script| {
@@ -312,8 +350,6 @@ async fn route_status_of_the_inventory() {
 #[tokio::test]
 async fn an_unlisted_route_is_refused_before_anything_starts() {
     let cases = [
-        json!({"max_turns":2, "permissions":"workspace_read"}),
-        json!({"run_usage":true}),
         json!({"tool_inventory":true}),
         json!({"native_tools":["web_search"]}),
         json!({"provider":"codex"}),

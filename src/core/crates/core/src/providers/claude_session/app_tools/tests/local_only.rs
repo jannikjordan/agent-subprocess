@@ -112,10 +112,8 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     fs::copy(fake.directory.join("scenario.json"), fake.directory.join("claude.scenario.json"))
         .unwrap();
     fake.request["executable"] = json!([launcher]);
-    // Usage and tool reports are not offered in the mode.
-    for report in ["tool_inventory", "run_usage"] {
-        fake.request.as_object_mut().unwrap().remove(report);
-    }
+    // The tool inventory report is not offered in the mode.
+    fake.request.as_object_mut().unwrap().remove("tool_inventory");
     let frame = crate::wire::protocol::parse_frame(fake.request.to_string().as_bytes(), true);
     let writer = Writer::new();
     let wished = Asked { local_only: true, require: false };
