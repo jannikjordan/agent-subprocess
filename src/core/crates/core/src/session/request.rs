@@ -116,6 +116,22 @@ fn readable(frame: &Map<String, Value>) -> Result<()> {
     if readable { Ok(()) } else { Err(invalid()) }
 }
 
+/// A run through this session was refused before; a chat takes no key.
+fn takes_no_key(provider: Provider, frame: &Map<String, Value>) -> Result<()> {
+    if frame.contains_key("auth") {
+        crate::rules::api_key::check(crate::rules::api_key::Route {
+            provider: Some(provider),
+            chat: true,
+            permissions: "user_cli",
+            app_tools: false,
+            images: false,
+            usage_guard: false,
+            native_tools: false,
+        })?;
+    }
+    Ok(())
+}
+
 impl OpenSession {
     pub(super) fn parse(
         provider: Provider,
@@ -127,6 +143,7 @@ impl OpenSession {
             return Err(invalid());
         }
         readable(&frame)?;
+        takes_no_key(provider, &frame)?;
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         // A run that uses this session had its settings asked as a run.
         let app_tools = if one_turn {

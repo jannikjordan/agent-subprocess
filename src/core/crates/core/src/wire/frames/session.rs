@@ -40,6 +40,7 @@ pub(in crate::wire) const OPEN_SESSION: &[Field] = &[
     payload("native_tools"),
     raw_payload("app_tools"),
     consent("system_prompt"),
+    payload("auth"),
     payload(REMOVED_ATTESTATION),
     plain("executable"),
     plain("env_passthrough"),
