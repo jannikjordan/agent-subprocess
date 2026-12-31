@@ -371,6 +371,6 @@ async fn a_frame_that_asks_for_more_is_refused_unstarted() {
     let mut both = compact_frame(&fake);
     both["prompt"] = json!("/compact");
     let parsed = crate::wire::protocol::parse_frame(both.to_string().as_bytes(), true);
-    assert!(matches!(parsed, Inbound::Invalid));
+    assert!(matches!(parsed, Inbound::InvalidRun { .. }));
     assert!(fake.observations().is_empty(), "nothing may start");
 }

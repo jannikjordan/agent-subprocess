@@ -18,6 +18,12 @@ const OTHER_SETTINGS: &str = "compact() takes a persistent prompt_only Claude ch
 const NOT_COMPACTED: &str = "Claude did not compact the chat.";
 const UNPROVEN: &str = "Claude did not prove that only its own compact command can run";
 
+/// The prompt that the core writes for a frame that asks to compact, so that
+/// the rules of the settings judge what the CLI is sent.
+pub(crate) fn written(frame: &Map<String, Value>) -> Option<Value> {
+    (frame.get(MEMBER) == Some(&Value::Bool(true))).then(|| COMMAND.into())
+}
+
 /// The prompt of a run frame, or None for a frame that names a prompt beside
 /// the request to compact, or none where one is due.
 pub(crate) fn prompt(frame: &Map<String, Value>, compact: bool) -> Option<String> {

@@ -95,7 +95,10 @@ impl Selection {
             .iter()
             .map(|(name, default)| {
                 let written = match (*name, frame.get(*name)) {
-                    ("prompt", value) => Some(prompt(frame, value)),
+                    ("prompt", value) => {
+                        let command = crate::rules::compact::written(frame);
+                        Some(prompt(frame, value.or(command.as_ref())))
+                    }
                     // The shape of a run frame requires one. Its absence is
                     // that frame's error, not a rule of the settings.
                     ("cwd", None) => Some(json!("")),
