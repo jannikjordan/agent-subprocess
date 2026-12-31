@@ -52,7 +52,8 @@ class DirectElevatedTest(unittest.TestCase):
     def test_command_dry_runs_every_row_with_one_summary_each_and_cleans_up(self):
         result = subprocess.run(
             [sys.executable, "-B", SCRIPT, "--dry-run", "--holder", "fixture"], capture_output=True,
-            text=True, check=False, env=os.environ | self.env | {
+            # Only for a command that hangs: its rows have shorter limits of their own.
+            text=True, timeout=300, check=False, env=os.environ | self.env | {
                 "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "claude:interactive,codex:interactive",
             },
         )
