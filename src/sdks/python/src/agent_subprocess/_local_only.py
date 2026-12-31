@@ -31,7 +31,7 @@ class LocalOnlyStatus:
     """Whether local calls only is on, who turned it on, and what it closes."""
 
     on: bool
-    source: Literal["policy", "client"] | None
+    source: Literal["policy", "client", None]
     functions: tuple[LocalOnlyFunction, ...]
 
 

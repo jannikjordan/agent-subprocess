@@ -33,6 +33,8 @@ LITERALS = {
     "_auth.AuthState": ("auth", "$defs/state"),
     "_auth.AuthOutcome": ("auth", "$defs/outcome"),
     "_auth.AuthCancellation": ("auth", "$defs/cancellation"),
+    "_local_only.LocalOnlyFunction.state": ("local-only", "properties/functions/items/properties/state"),
+    "_local_only.LocalOnlyStatus.source": ("local-only", "properties/source"),
     "_client.Client.list_providers.operation": ("list-providers", "properties/operation"),
     "_models.Provider": ("common", "$defs/provider"),
     "_models.AuthStatus": ("common", "$defs/provider_info/properties/auth_status"),
@@ -102,7 +104,8 @@ class SchemaValuesTest(unittest.TestCase):
             values = node["enum"] if "enum" in node else node["const"]
             values = values if isinstance(values, list) else [values]
             with self.subTest(name):
-                self.assertEqual(sorted(found[name]), sorted([*values, *SDK_VALUES.get(name, [])]))
+                # By repr, since a schema can list null beside its texts.
+                self.assertEqual(sorted(found[name], key=repr), sorted([*values, *SDK_VALUES.get(name, [])], key=repr))
 
     def test_setting_defaults_are_the_schema_defaults(self):
         for kind, selection in ((RunRequest, "selection"), (SessionRequest, "chat_selection")):
