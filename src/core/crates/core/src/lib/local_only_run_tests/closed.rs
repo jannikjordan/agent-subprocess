@@ -52,9 +52,6 @@ async fn the_probes_of_a_run_carry_the_switches_too() {
     }
 }
 
-/// Windows starts a launcher by its `.exe` name only.
-const SIGN_OUT_CLI: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
-
 /// A made-up home whose Claude is signed in until it is asked to sign out.
 fn signed_in() -> Fake {
     let (fake, _) = proven("max", |_| ());
@@ -70,7 +67,7 @@ fn signed_in() -> Fake {
     scenario.as_object_mut().unwrap().remove("help");
     scenario["record_env"] = json!(["ANTHROPIC_CONFIG_DIR"]);
     // Authentication takes one executable, which finds its scenario beside it.
-    let cli = fake.root.path().join(SIGN_OUT_CLI);
+    let cli = fake.root.path().join("claude");
     fake_cli::executable::copy(evidence::schema_fake_cli(), &cli).unwrap();
     fs::write(cli.with_extension("scenario.json"), scenario.to_string()).unwrap();
     fake
@@ -82,7 +79,7 @@ async fn sign_out(fake: &Fake) -> Value {
     let writer = Writer::new();
     let (_handle, stop) = process::stop_channel();
     let frame = json!({"type":"auth","auth_id":"sign-out","provider":"claude","action":"sign_out",
-        "deadline_seconds":15,"executable":[fake.root.path().join(SIGN_OUT_CLI)]});
+        "deadline_seconds":15,"executable":[fake.root.path().join("claude")]});
     let frame = frame.as_object().unwrap().clone();
     let id = crate::account::host_auth::Identity::parse(frame.clone()).unwrap();
     let request = crate::account::host_auth::Request::parse(&id, frame);
@@ -105,6 +102,8 @@ async fn sign_out(fake: &Fake) -> Value {
     writer.take_finished_for_test().expect("expected terminal frame")
 }
 
+// Windows refuses the mode before a sign-out.
+#[cfg(unix)]
 #[tokio::test]
 async fn sign_out_reads_no_ordinary_settings_and_an_empty_anthropic_profile() {
     let fake = signed_in();
