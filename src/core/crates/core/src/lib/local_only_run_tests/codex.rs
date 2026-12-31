@@ -444,6 +444,23 @@ async fn a_codex_turn_that_hangs_ends_at_its_deadline() {
     assert_eq!(result["error"]["code"], "timeout", "{result}");
 }
 
+/// A stop or a crash must not cost the person their chat.
+#[tokio::test]
+async fn an_interrupted_resume_keeps_the_entry() {
+    let fake = host();
+    let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let extra = json!({"session":"persistent", "resume_session_id":THREAD});
+    let mut server = Server::resumed();
+    server.turn = vec![json!({"sleep_ms":60000})];
+    let mut late = extra.clone();
+    late["deadline_seconds"] = json!(4.0);
+    let result = run(&fake, &server, late).await;
+    assert_eq!(result["error"]["code"], "timeout", "{result}");
+    let result = run(&fake, &Server::resumed(), extra).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+}
+
 /// The run fails with `code` and its prompt is never written.
 async fn assert_not_sent(name: &str, code: &str, change: impl FnOnce(&Fake, &mut Server)) {
     let fake = host();
