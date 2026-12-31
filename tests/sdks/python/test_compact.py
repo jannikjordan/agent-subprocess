@@ -43,7 +43,8 @@ def script(session: str, *, failed: bool = False, commands: list | None = None) 
     result = {"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 0,
               "result": "", "user_message_uuid": {"$var": "prompt"}}
     return [
-        *asked("initialize", {"commands": commands or [{"name": "compact", "builtin": True}]}),
+        *asked("initialize", {"commands": commands or [{"name": "compact", "builtin": True}],
+                              "agents": [{"name": "general-purpose"}]}),
         *asked("get_settings", {"effective": FLAGS, "sources": [{"source": "flagSettings", "settings": FLAGS}]}),
         *asked("mcp_status", {"mcpServers": []}),
         {"expect": {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]}},
