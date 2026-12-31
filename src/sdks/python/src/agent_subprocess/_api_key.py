@@ -31,6 +31,9 @@ class ApiKeyAuth:
     def __deepcopy__(self, memo: object) -> "ApiKeyAuth":
         return self
 
+    def _forget(self) -> None:
+        """Nothing: the application's own object keeps its key."""
+
     def _resolved(self) -> "ApiKeyAuth | None":
         """This auth with the key itself, for one call; None where there is no text to take.
 
@@ -40,4 +43,14 @@ class ApiKeyAuth:
             key = self._key() if callable(self._key) else self._key
         except Exception:
             return None
-        return ApiKeyAuth(str.__str__(key)) if isinstance(key, str) else None
+        return _CallKey(str.__str__(key)) if isinstance(key, str) else None
+
+
+class _CallKey(ApiKeyAuth):
+    """The key of one call. Everything of the call holds this one object, so
+    emptying it takes the key out of all of them."""
+
+    __slots__ = ()
+
+    def _forget(self) -> None:
+        self._key = ""

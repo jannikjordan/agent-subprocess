@@ -60,6 +60,11 @@ impl Proof {
         Self { key: true, ..Self::local_only(argv) }
     }
 
+    /// Whether the proof is of an API key alone.
+    pub(crate) fn is_of_a_key(&self) -> bool {
+        self.key
+    }
+
     /// Whether the settings and MCP servers have to be shown as well.
     pub(crate) fn asks_settings(&self) -> bool {
         !self.key

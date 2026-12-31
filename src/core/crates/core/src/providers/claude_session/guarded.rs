@@ -454,7 +454,11 @@ impl GuardedTurn {
         record: &[u8],
         provider_record: impl FnOnce(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
-        let invalid = || Failure::protocol("Claude returned an invalid record.");
+        // With a key, whatever breaks the proof after the prompt says that the
+        // sign-in can no longer be vouched for.
+        let key = self.proof.as_ref().filter(|proof| proof.is_of_a_key());
+        let broken = |failure: Failure| key.map_or(failure, |proof| proof.refuse(""));
+        let invalid = || broken(Failure::protocol("Claude returned an invalid record."));
         // A proven run takes no repeated member.
         let message: Value = match self.proof {
             Some(_) => strict_record(record, MAX_RECORD).map_err(|_| invalid())?,
@@ -476,7 +480,7 @@ impl GuardedTurn {
         }
         if self.stage == Stage::Finished || message["type"] == "control_response" {
             let failure = Failure::protocol("Claude continued after the guarded turn.");
-            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
+            return Err(broken(if self.proof.is_some() { failure.contradicting() } else { failure }));
         }
         // The prompt is already sent. This stops a run that uses an API key,
         // it does not prevent it.
@@ -503,7 +507,7 @@ impl GuardedTurn {
             || message["type"] == "result" && message["is_error"] == false;
         if answers && self.stage != Stage::Attested {
             let failure = unverified();
-            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
+            return Err(broken(if self.proof.is_some() { failure.contradicting() } else { failure }));
         }
         let reply = provider_record(record)?;
         if message["type"] != "result" {

@@ -176,9 +176,17 @@ pub(super) async fn claude_account_with(
     local_only: LocalOnly,
     cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
-    claude_status(argv, cwd, stop, deadline, bound_store, local_only, cleanup)
+    claude_status(argv, cwd, stop, deadline, bound_store, local_only, cleanup, Members::Lenient)
         .await
         .map(|(account, _)| account)
+}
+
+/// Whether a status may repeat a member.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Members {
+    Lenient,
+    /// A repeated member fails the check: it could hide what the first one said.
+    Unique,
 }
 
 /// The verified account with the status it was read from. The members stay
@@ -191,6 +199,7 @@ pub(crate) async fn claude_status(
     bound_store: Option<&crate::system::claims::Store>,
     local_only: LocalOnly,
     cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
+    members: Members,
 ) -> Result<(ClaudeAccount, Map<String, Value>)> {
     let start = admit_start(local_only, "Claude account status", cwd, stop, deadline).await?;
     let usage_guard = cleanup.is_some();
@@ -253,7 +262,7 @@ pub(crate) async fn claude_status(
         }
         data
     } else {
-        object(&status, &CLAUDE_STATUS)?
+        status_object(&status, members)?
     };
     // A run must show that the CLI used the folder the app set, as sign-in does.
     let launched = crate::account::folder::launched_store(Provider::Claude);
@@ -278,6 +287,16 @@ pub(crate) async fn claude_status(
     }
     let account = decode_claude_account(&data, exit_code, bound_store.is_some())?;
     Ok((account, data))
+}
+
+fn status_object(status: &[u8], members: Members) -> Result<Map<String, Value>> {
+    if members == Members::Lenient {
+        return Ok(object(status, &CLAUDE_STATUS)?);
+    }
+    match guard::strict_record(status, MAX_STATUS_BYTES) {
+        Ok(Value::Object(data)) => Ok(data),
+        _ => Err(unverified().into()),
+    }
 }
 
 fn decode_guarded_claude_status(
@@ -351,13 +370,12 @@ pub(crate) async fn check_api_key(
     deadline: Instant,
     key: &api_key::ApiKey,
 ) -> Result<()> {
-    let env = key.environment(crate::system::process::restricted_environment());
-    let status = claude_status(argv, cwd, stop, deadline, None, LocalOnly::Off, None);
-    let (_, status) = crate::system::process::CHILD_ENVIRONMENT.scope(env, status).await?;
-    if api_key::status_names_the_key(&status) {
-        Ok(())
-    } else {
-        Err(api_key::mismatch().into())
+    let status = claude_status(argv, cwd, stop, deadline, None, LocalOnly::Off, None, Members::Unique);
+    match key.holding(status).await {
+        Ok((_, status)) if api_key::status_names_the_key(&Value::Object(status.clone())) => Ok(()),
+        // A status that cannot be read says nothing about the key either.
+        Err(error) if error.code() != Some("auth_check_failed") => Err(error),
+        _ => Err(api_key::mismatch().into()),
     }
 }
 

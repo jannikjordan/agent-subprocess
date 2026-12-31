@@ -15,7 +15,8 @@ use super::records::{Input, ObservedRead, ReadProgress, read_records, read_stder
 #[cfg(test)]
 use super::{TEST_COMPLETION_READ, TEST_DELAYED_READ_LABEL, TEST_FIRST_READ_DELAY, TEST_RECORD_PAUSE};
 use super::{
-    Child, ChildOutput, Exit, GRACE, Invocation, Output, RecordMode, Reply, Stop, before_stop, check_deadline, sys,
+    CHILD_SECRET, Child, ChildOutput, Exit, GRACE, Invocation, Output, RecordMode, Reply, Stop, before_stop,
+    check_deadline, sys,
 };
 
 /// Exchange records with the CLI until it exits and its streams end.
@@ -36,6 +37,8 @@ pub(super) async fn interact(
     deadline: Instant,
 ) -> Result<Exit> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let secret = CHILD_SECRET.try_with(Clone::clone).unwrap_or_default(); // output of a holder comes in only here
+    let mut on_record = |record: &[u8]| on_record(&secret.mask(record));
     let (sender, receiver) = mpsc::unbounded_channel();
     let _ = sender.send(match opened {
         Some(written) => Input::Announced(invocation.input, written),
@@ -51,12 +54,10 @@ pub(super) async fn interact(
     let (code, output) = {
         let pipes = async {
             let ((), stdout_cut, stderr_cut) = tokio::try_join!(
-                async {
-                    write_input(stdin, receiver).await
-                },
+                write_input(stdin, receiver),
                 read_stdout(
                     stdout,
-                    on_record,
+                    &mut on_record,
                     replies,
                     invocation.label,
                     invocation.records,
@@ -122,7 +123,7 @@ pub(super) async fn interact(
     };
     Ok(Exit {
         code,
-        stderr: String::from_utf8_lossy(&sample).into_owned(),
+        stderr: String::from_utf8_lossy(&secret.mask_sample(sample)).into_owned(),
         output,
     })
 }

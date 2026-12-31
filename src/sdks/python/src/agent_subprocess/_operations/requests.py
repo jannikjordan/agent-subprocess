@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from pathlib import Path
 
+from .._api_key import ApiKeyAuth
 from .._auth import AuthEvent, AuthOperation
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import _PROVIDERS
@@ -80,7 +81,19 @@ class RunOperation(OperationFacts):
         self, seconds: float, host_cwd: str | OSError | None = None,
     ) -> bytes:
         request = replace(self.request, deadline_seconds=seconds)
-        return prepare_run(self.run_id, request, self._launcher().argv(host_cwd))
+        try:
+            return prepare_run(self.run_id, request, self._launcher().argv(host_cwd))
+        finally:
+            self.forget_key()  # from here on only the frame holds it
+
+    def forget_key(self) -> None:
+        if isinstance(self.request.auth, ApiKeyAuth):
+            self.request.auth._forget()
+
+    @property
+    def trace_frames(self) -> bool:
+        """A raw frame of a run with an API key could repeat it."""
+        return not isinstance(self.request.auth, ApiKeyAuth)
 
     def _launcher(self) -> "_Launcher":
         if self.launcher is None:
