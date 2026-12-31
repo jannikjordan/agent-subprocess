@@ -479,26 +479,15 @@ async fn a_stop_and_a_timeout_keep_their_names_and_send_no_prompt() {
     }
 }
 
-/// One milestone in a text of the answer, which also repeats the key.
-fn milestone() -> Value {
-    let text = format!("@@report {{\"name\":\"step\",\"fields\":{{\"note\":\"{KEY}\"}}}}\n");
-    json!({"send":{"type":"assistant","session_id":native::SESSION,"parent_tool_use_id":null,
-        "uuid":"00000000-0000-4000-8000-0000000000bb","message":{"id":"msg_1","type":"message",
-        "role":"assistant","model":native::MODEL,"content":[{"type":"text","text":text}]}}})
-}
-
+// Reports are events, which this harness does not read: the Python tests cover
+// them with a key.
 #[tokio::test]
-async fn usage_reports_and_the_tool_inventory_work_with_a_key() {
-    let (fake, mut request) = keyed(|s| s.script.insert(7, milestone()));
-    let spec = r#"{"reports":[{"name":"step","fields":{"note":"string"}}]}"#;
-    // Claude reports are verified on macOS only, with a key as on the plan.
-    let reported = cfg!(target_os = "macos");
-    request.reports = reported.then(|| RawValue::from_string(spec.to_owned()).unwrap());
+async fn usage_and_the_tool_inventory_work_with_a_key() {
+    let (fake, mut request) = keyed(|_| ());
     (request.run_usage, request.inventory_events) = (true, true);
     let (result, output) = run(&fake, request).await;
     assert_eq!(result["status"], "succeeded", "{}", result["error"]["code"]);
     assert_eq!(result["auth_source"], "api_key");
-    assert!(!reported || output.contains(r#""note":"[key removed]""#), "no report without the key");
     assert!(result["usage_summary"].is_object(), "no usage");
     assert!(result["tool_inventory"].is_object(), "no inventory");
     assert_isolated(&fake, &output);

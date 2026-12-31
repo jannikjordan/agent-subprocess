@@ -26,7 +26,8 @@ from unittest.mock import patch
 from _binaries import fake_cli, real_core
 from _repository import CURRENT
 from _scenarios import install_sidecar, read_observations, workspace_directory
-from agent_subprocess import (ApiKeyAuth, Client, Prompt, RunRequest, RunSettingError, Session, _client)
+from agent_subprocess import (ApiKeyAuth, Client, Prompt, ReportSpec, ReportType, RunRequest, RunSettingError,
+                              Session, _client)
 from agent_subprocess._transport.core_transport import CoreTransport
 
 KEY = "made-up-api-key-that-must-not-show"
@@ -334,6 +335,21 @@ class Runs(_Runs):
         result = await self.run_once(self.install(steps), self.request(answer_deltas=True))
         self.assertEqual(result.status, "succeeded", result.error)
         self.assertIn("Synthetic ", [event.text for event in self.events if event.kind == "answer_delta"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "Claude reports are verified on macOS only.")
+    async def test_reports_of_a_run(self):
+        line = "@@report " + json.dumps({"name": "step", "fields": {"note": KEY}}) + "\n"
+        steps = script()
+        steps.insert(-2, {"send": {
+            "type": "assistant", "session_id": SESSION, "parent_tool_use_id": None,
+            "uuid": "00000000-0000-4000-8000-0000000000bb", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-synthetic",
+                "content": [{"type": "text", "text": line}]}}})
+        request = self.request(reports=ReportSpec([ReportType("step", {"note": "string"})]))
+        result = await self.run_once(self.install(steps), request)
+        self.assertEqual((result.status, result.auth_source), ("succeeded", "api_key"), result.error)
+        self.assertEqual([dict(event.report.fields) for event in self.events if event.kind == "report"],
+                         [{"note": "[key removed]"}])
 
     async def test_a_cli_that_repeats_the_key_shows_it_nowhere(self):
         echo = f"Synthetic {KEY}"
