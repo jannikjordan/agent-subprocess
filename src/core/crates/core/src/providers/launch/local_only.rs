@@ -70,10 +70,11 @@ pub(crate) fn codex_required_features() -> impl Iterator<Item = &'static str> {
 }
 
 /// The other pins, for the configuration of a thread, where Codex ignores a
-/// name it does not know. On the command line it would not start.
-pub(crate) fn codex_thread_features() -> Value {
+/// name it does not know. On the command line it would not start. Each has its
+/// own dotted key: a `features` table would replace the pins of the launch.
+pub(crate) fn codex_thread_features() -> impl Iterator<Item = String> {
     let off = CODEX_LOCAL_ONLY_FEATURES.iter().filter(|(_, required)| !required);
-    Value::Object(off.map(|(name, _)| ((*name).to_owned(), json!(false))).collect())
+    off.map(|(name, _)| format!("features.{name}"))
 }
 
 /// The settings every Codex launch of the mode has on its command line.

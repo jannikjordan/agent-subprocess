@@ -444,6 +444,27 @@ async fn a_codex_turn_that_hangs_ends_at_its_deadline() {
     assert_eq!(result["error"]["code"], "timeout", "{result}");
 }
 
+#[tokio::test]
+async fn a_codex_thread_on_the_named_standard_tier_runs() {
+    let fake = host();
+    let mut server = Server::new();
+    server.opened["serviceTier"] = json!("default");
+    let result = run(&fake, &server, json!({})).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+}
+
+/// A `features` table in the thread configuration replaces the pins of the
+/// launch, and Codex then starts its apps server.
+#[tokio::test]
+async fn the_codex_thread_pins_features_by_dotted_keys_only() {
+    let fake = host();
+    let result = run(&fake, &Server::new(), json!({})).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    let config = sent(&fake, "thread/start")[0]["params"]["config"].clone();
+    assert_eq!(config["features.tool_suggest"], false, "{config}");
+    assert!(config.get("features").is_none(), "{config}");
+}
+
 /// A stop or a crash must not cost the person their chat.
 #[tokio::test]
 async fn an_interrupted_resume_keeps_the_entry() {

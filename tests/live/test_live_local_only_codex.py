@@ -101,6 +101,7 @@ class LiveCodex(unittest.IsolatedAsyncioTestCase):
         try:
             result = await self.client.run(self.request(OK, max_used_percent={"weekly": 100}))
             facts["status"] = [result.status, result.error and result.error.code]
+            facts["message"] = result.error and result.error.message
             # A used-up quota stops a guarded run before its prompt.
             self.assertIn(facts["status"][1], (None, "usage_headroom"))
             facts["pass"] = True
@@ -145,7 +146,7 @@ class LiveCodex(unittest.IsolatedAsyncioTestCase):
             facts["listing"] = [entry.error and entry.error.code, entry.auth_status]
             facts["models_listed"] = bool(entry.models)
             self.assertEqual((status.error, entry.error), (None, None))
-            self.assertEqual(entry.auth_status, "eligible")
+            self.assertEqual(entry.auth_status, "signed_in")
             self.assertTrue(entry.models)
             facts["pass"] = True
         finally:

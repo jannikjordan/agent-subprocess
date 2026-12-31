@@ -347,7 +347,9 @@ impl Route for LocalText {
         params["serviceTier"] = Value::Null;
         params["config"]["tools"] =
             json!({"experimental_request_user_input":{"enabled":false}});
-        params["config"]["features"] = codex_thread_features();
+        for key in codex_thread_features() {
+            params["config"][key] = json!(false);
+        }
         switch_off_servers(params, &self.servers);
         if self.chat != Chat::Ephemeral {
             params["ephemeral"] = json!(false);
@@ -400,7 +402,9 @@ impl Route for LocalText {
         own_instructions(opened, &self.account_folder)?;
         let no_roots = opened.get("runtimeWorkspaceRoots")
             .is_none_or(|roots| roots.as_array().is_some_and(Vec::is_empty));
-        let closed = matches!(opened.get("serviceTier"), None | Some(Value::Null))
+        // Asked for no tier, Codex may name the standard one.
+        let standard_tier = opened.get("serviceTier").is_none_or(|tier| tier.is_null() || tier == "default");
+        let closed = standard_tier
             && matches!(opened["sandbox"].get("networkAccess"), None | Some(Value::Bool(false)))
             && no_roots;
         if closed { Ok(()) } else { Err(self.other_settings()) }
