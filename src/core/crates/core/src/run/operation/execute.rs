@@ -179,9 +179,6 @@ async fn exchange(
         Usage::Open(settled) => settled,
     };
     if holds_for_proof(run) {
-        if run.request.compact {
-            compact::suspend(state)?;
-        }
         let (command, mut admit, readings) = admit_prompt(run, settled);
         let gate: InputGate = Box::new(move || admit());
         let held = (command, Hold::Gate(gate), readings);
