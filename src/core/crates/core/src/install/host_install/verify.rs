@@ -511,6 +511,11 @@ impl Destination {
         Ok(Some(Artifact { binary, digest }))
     }
 
+    /// Whether the launcher is missing or reaches no file.
+    pub(super) fn is_gone(&self) -> bool {
+        fs::metadata(&self.launcher).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
     /// The native binary the launcher reaches inside the root.
     fn binary(&self) -> Result<Option<PathBuf>, Failure> {
         match fs::symlink_metadata(&self.launcher) {

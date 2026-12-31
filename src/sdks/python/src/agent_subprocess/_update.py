@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from . import _protocol_frames as frames
 from ._install import InstalledCli, accept_operation, decode_artifact, known_setup
-from ._models import Provider, RunError
+from ._models import Provider, RunError, _restore_slots
 from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame
 from ._codec.outbound import _encode, _provider
@@ -27,10 +27,25 @@ class CliUpdateCheck:
 
 
 @dataclass(frozen=True, slots=True)
+class VersionCheck:
+    """Whether the version an update left starts and fits the library.
+
+    `status` is `ok`, `unfit` or `unproven`. It is checked before the first
+    prompt. `code` and `message` say why it is not `ok`.
+    """
+
+    status: str
+    code: str | None = None
+    message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CliUpdateResult:
     """The versions before and after an update, or a typed failure.
 
     `updated` means that the version changed, not that it is the newest one.
+    `after` is None when `check` is `unfit` because the new version has no
+    version to name or is gone.
     """
 
     provider: Provider
@@ -41,6 +56,9 @@ class CliUpdateResult:
     remedy: str | None = None
     setup_url: str | None = None
     error: RunError | None = None
+    check: VersionCheck | None = None
+
+    __setstate__ = _restore_slots
 
 
 _FRAMES = {"hello": frames.HELLO, "finished": frames.UPDATE_FINISHED}
@@ -60,7 +78,8 @@ class UpdateOperation(OperationFacts):
         _provider(self.provider, launch=True)
         return _encode(dict(type="cli_update", operation_id=self.operation_id, provider=self.provider,
                             action=self.action, deadline_seconds=seconds,
-                            custom_executable=self.custom_executable))
+                            custom_executable=self.custom_executable,
+                            version_check=True))
 
     def inbound(self):
         return self
@@ -76,7 +95,7 @@ class UpdateOperation(OperationFacts):
         if self.action == "check":
             promised = "installed" in data and ("reason" in data or {"available_version", "update_available"} <= data.keys())
         else:
-            promised = "before" in data and "after" in data
+            promised = "before" in data and ("after" in data or "check" in data)
         if not ((data.get("action") == self.action or unread)
                 and (not success or (outcome == "checked") == (self.action == "check"))
                 and outcome_holds(success, error, promised)
@@ -95,7 +114,9 @@ class UpdateOperation(OperationFacts):
                 self.provider, outcome, decode_artifact(data.get("installed")),
                 data.get("available_version"), data.get("update_available"), data.get("reason"), **shared,
             )
+        check = data.get("check")
         return CliUpdateResult(
             self.provider, outcome, decode_artifact(data.get("before")),
             decode_artifact(data.get("after")), decode_artifact(data.get("selected")), **shared,
+            check=None if check is None else VersionCheck(check["status"], check.get("code"), check.get("message")),
         )

@@ -1,0 +1,115 @@
+//! What an update left behind, and whether it starts and fits the library.
+
+use super::super::super::qualify::{self, Check};
+use super::super::verify::{Artifact, Context, Destination, destination_failure, failure, stage_failure};
+use super::{Operation, artifact, text};
+use crate::base::failure::Failure;
+use crate::system::process;
+use serde_json::{Value, json};
+use std::path::Path;
+use tokio::time::Instant;
+
+impl Operation<'_> {
+    /// Verify what the update left behind, and say whether it starts and fits.
+    /// Both are read from one binary, which the selection is compared with.
+    pub(super) async fn verify(
+        &self,
+        destination: &Destination,
+        ctx: &Context<'_>,
+        (bound, before): (&Artifact, &str),
+        result: &mut Value,
+    ) -> Result<(), Failure> {
+        let Some(after) = self.replacement(destination, ctx).await? else {
+            return unfit(result, "updated", Check::gone());
+        };
+        let Some(version) = self.installed_version(&after.binary).await? else {
+            if !self.version_check {
+                return Err(destination_failure());
+            }
+            let outcome = if after == *bound { "unchanged" } else { "updated" };
+            return unfit(result, outcome, Check::no_start());
+        };
+        let check = match self.version_check {
+            true => Some(self.fits(&after.binary).await?),
+            false => None,
+        };
+        let selection = match self.select("update-reselect").await {
+            Ok(selection) => Some(selection),
+            Err(error) if error.code == "cli_missing" => None,
+            Err(error) => return Err(stage_failure(error, destination_failure())),
+        };
+        if destination.fingerprint("update-recheck", ctx).await?.as_ref() != Some(&after) {
+            return Err(destination_failure());
+        }
+        result["after"] = artifact(&after.binary, &version)?;
+        if let Some(check) = check {
+            result["check"] = json!(check);
+        }
+        let matches = selection.as_ref().is_some_and(|selection| {
+            selection.binary == after.binary && selection.version == version
+        });
+        if !matches {
+            if let Some(selection) = selection {
+                result["selected"] = artifact(&selection.binary, &selection.version)?;
+            }
+            result["remedy"] = json!("use_verified_executable");
+            return Err(failure("installer_selection_mismatch"));
+        }
+        result["outcome"] = json!(if version == before {
+            "unchanged"
+        } else {
+            "updated"
+        });
+        Ok(())
+    }
+
+    /// The binary the launcher reaches now. None only for a check, when the
+    /// launcher is gone or reaches no file.
+    async fn replacement(
+        &self,
+        destination: &Destination,
+        ctx: &Context<'_>,
+    ) -> Result<Option<Artifact>, Failure> {
+        match destination.fingerprint("update-verify", ctx).await {
+            Ok(Some(found)) => Ok(Some(found)),
+            found if self.version_check => {
+                let launcher = destination.clone();
+                let gone = self.bounded("update-gone", move || Ok(launcher.is_gone())).await?;
+                match found {
+                    Err(error) if !gone => Err(error),
+                    _ => Ok(None),
+                }
+            }
+            found => found?.ok_or_else(destination_failure).map(Some),
+        }
+    }
+
+    /// The version of the replaced binary. A check asks twice before it calls
+    /// a silent binary broken.
+    async fn installed_version(&self, binary: &Path) -> Result<Option<String>, Failure> {
+        let interrupted = |error| stage_failure(error, destination_failure());
+        let version = self.version(binary).await.map_err(interrupted)?;
+        if version.is_some() || !self.version_check {
+            return Ok(version);
+        }
+        self.version(binary).await.map_err(interrupted)
+    }
+
+    /// The options check gets half of the time that is left, so that the
+    /// selection can still be read when it does not finish.
+    async fn fits(&self, binary: &Path) -> Result<Check, Failure> {
+        let executable = text(binary)?.to_owned();
+        let now = Instant::now();
+        let deadline = now + self.deadline.saturating_duration_since(now) / 2;
+        let check = qualify::fits(self.provider, executable, self.local_only, self.stop, deadline).await?;
+        process::settle_orphans(self.deadline).await?;
+        Ok(check)
+    }
+}
+
+/// The result of an update that left no version to name.
+fn unfit(result: &mut Value, outcome: &str, check: Check) -> Result<(), Failure> {
+    result["outcome"] = json!(outcome);
+    result["check"] = json!(check);
+    Ok(())
+}

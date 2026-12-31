@@ -22,6 +22,7 @@
     "InstallResult",
     "CliUpdateCheck",
     "CliUpdateResult",
+    "VersionCheck",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",
@@ -656,12 +657,12 @@
     },
     "CliUpdateResult": {
       "kind": "class",
-      "doc": "The versions before and after an update, or a typed failure.\n\n`updated` means that the version changed, not that it is the newest one.",
+      "doc": "The versions before and after an update, or a typed failure.\n\n`updated` means that the version changed, not that it is the newest one.\n`after` is None when `check` is `unfit` because the new version has no\nversion to name or is gone.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], outcome: str, before: agent_subprocess.InstalledCli | None = None, after: agent_subprocess.InstalledCli | None = None, selected: agent_subprocess.InstalledCli | None = None, remedy: str | None = None, setup_url: str | None = None, error: agent_subprocess.RunError | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, before: agent_subprocess.InstalledCli | None = None, after: agent_subprocess.InstalledCli | None = None, selected: agent_subprocess.InstalledCli | None = None, remedy: str | None = None, setup_url: str | None = None, error: agent_subprocess.RunError | None = None, check: agent_subprocess.VersionCheck | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -715,6 +716,46 @@
           {
             "name": "error",
             "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "check",
+            "type": "agent_subprocess.VersionCheck | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "VersionCheck": {
+      "kind": "class",
+      "doc": "Whether the version an update left starts and fits the library.\n\n`status` is `ok`, `unfit` or `unproven`. It is checked before the first\nprompt. `code` and `message` say why it is not `ok`.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(status: str, code: str | None = None, message: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "code",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str | None",
             "default": "None",
             "default_factory": false,
             "repr": true

@@ -44,6 +44,9 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Sent by an SDK that reads the result of the check after an update.
+    #[serde(default)]
+    version_check: bool,
     /// Read by the stdin reader.
     #[serde(default, rename = "local_only")]
     _local_only: bool,
@@ -89,6 +92,7 @@ pub(crate) async fn run(
             stop,
             deadline,
             local_only,
+            version_check: request.version_check,
         };
         match request.action {
             Action::Check => operation.check(&mut result).await,
@@ -108,7 +112,7 @@ pub(crate) async fn run(
 fn trim_failed(result: &mut Value, code: &str) {
     let kept: &[&str] = match code {
         "update_check_failed" => &["installed"],
-        "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
+        "installer_selection_mismatch" => &["before", "after", "selected", "remedy", "check"],
         "installer_unavailable" => &["setup_url", "remedy"],
         _ => &["before"],
     };
@@ -130,6 +134,7 @@ struct Operation<'a> {
     stop: &'a Stop,
     deadline: Instant,
     local_only: LocalOnly,
+    version_check: bool,
 }
 
 /// The account home and the CLI's effective configuration folder, both absolute.
@@ -222,41 +227,7 @@ impl Operation<'_> {
             return Err(destination_failure());
         }
         self.launch(account, &bound.binary, folder).await?;
-
-        let after = destination
-            .fingerprint("update-verify", &ctx)
-            .await?
-            .ok_or_else(destination_failure)?;
-        let version = self
-            .version(&after.binary)
-            .await
-            .map_err(|error| stage_failure(error, destination_failure()))?
-            .ok_or_else(destination_failure)?;
-        let selection = match self.select("update-reselect").await {
-            Ok(selection) => Some(selection),
-            Err(error) if error.code == "cli_missing" => None,
-            Err(error) => return Err(stage_failure(error, destination_failure())),
-        };
-        if destination.fingerprint("update-recheck", &ctx).await?.as_ref() != Some(&after) {
-            return Err(destination_failure());
-        }
-        result["after"] = artifact(&after.binary, &version)?;
-        let matches = selection.as_ref().is_some_and(|selection| {
-            selection.binary == after.binary && selection.version == version
-        });
-        if !matches {
-            if let Some(selection) = selection {
-                result["selected"] = artifact(&selection.binary, &selection.version)?;
-            }
-            result["remedy"] = json!("use_verified_executable");
-            return Err(failure("installer_selection_mismatch"));
-        }
-        result["outcome"] = json!(if version == before {
-            "unchanged"
-        } else {
-            "updated"
-        });
-        Ok(())
+        self.verify(destination, &ctx, (&bound, &before), result).await
     }
 
     async fn bounded<T: Send + 'static>(
@@ -436,9 +407,12 @@ impl Operation<'_> {
     }
 }
 
+fn text(binary: &Path) -> Result<&str, Failure> {
+    binary.to_str().ok_or_else(destination_failure)
+}
+
 fn artifact(binary: &Path, version: &str) -> Result<Value, Failure> {
-    let executable = binary.to_str().ok_or_else(destination_failure)?;
-    Ok(json!({"executable": executable, "version": version}))
+    Ok(json!({"executable": text(binary)?, "version": version}))
 }
 
 /// The core's environment, with the settings that apply to an update only.
@@ -485,5 +459,6 @@ fn codex_version(body: &[u8]) -> Option<String> {
     compat::is_release(version).then(|| version.to_owned())
 }
 
+mod replacement;
 #[cfg(test)]
 mod tests;

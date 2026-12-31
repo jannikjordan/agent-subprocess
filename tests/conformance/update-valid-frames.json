@@ -19,5 +19,8 @@
   {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "installer_verification_failed", "message": "Outcome."}},
   {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "timeout", "message": "Outcome."}},
   {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "invalid_request", "message": "Outcome."}},
-  {"action": "update", "outcome": "error", "error": {"code": "invalid_request", "message": "Outcome."}}
+  {"action": "update", "outcome": "error", "error": {"code": "invalid_request", "message": "Outcome."}},
+  {"action": "update", "outcome": "updated", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "after": {"executable": "/opt/codex", "version": "codex-cli 1.2.4"}, "check": {"status": "ok"}},
+  {"action": "update", "outcome": "updated", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "after": {"executable": "/opt/codex", "version": "codex-cli 1.2.4"}, "check": {"status": "unproven", "code": "timeout", "message": "Outcome."}},
+  {"action": "update", "outcome": "updated", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "check": {"status": "unfit", "code": "cli_missing", "message": "Outcome."}}
 ]

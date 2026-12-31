@@ -259,7 +259,9 @@ fn members_before_failure(action: &str, code: &str) -> Vec<&'static [&'static st
         ],
         ("check", _) => vec![CHECKED],
         // The CLI that discovery offers afterwards can be gone.
-        (_, "installer_selection_mismatch") => vec![SELECTED, &["before", "after", "remedy"]],
+        (_, "installer_selection_mismatch") => {
+            vec![SELECTED, &["before", "after", "remedy"], &["before", "after", "remedy", "check"]]
+        }
         // Only the update command ends like this: after `before`, ahead of `after`.
         (_, "installer_execution_failed") => vec![&["before"]],
         _ => vec![&[], &["before"], SELECTED, &["before", "after"]],
@@ -282,6 +284,7 @@ fn result_with(provider: Provider, action: &str, members: &[&str]) -> Value {
                 offer_manual_route(&mut result, provider, reason);
             }
             "channel_unknown" => result["reason"] = json!("update_channel_unknown"),
+            "check" => result[member] = json!({"status": "ok"}),
             _ => result[member] = artifact.clone(),
         }
     }
@@ -293,7 +296,7 @@ fn result_with(provider: Provider, action: &str, members: &[&str]) -> Value {
 fn members_kept(result: &Value, code: &str) -> Value {
     let kept: &[&str] = match code {
         "update_check_failed" => &["installed"],
-        "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
+        "installer_selection_mismatch" => &["before", "after", "selected", "remedy", "check"],
         "installer_unavailable" => &["setup_url", "remedy"],
         _ => &["before"],
     };

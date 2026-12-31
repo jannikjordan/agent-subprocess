@@ -17,7 +17,7 @@ from _process_fixture import ProcessHandle
 from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import wait_for_path, wait_until
 from _update_fixture import VERSIONS, FakeInstall, official_directory
-from agent_subprocess import Client
+from agent_subprocess import Client, VersionCheck
 from agent_subprocess._update import UpdateOperation
 from agent_subprocess._codec.errors import MissingCoreFeature, WireError
 
@@ -30,7 +30,7 @@ _SOURCES = {
 }
 _SECRET = b"synthetic-response-text"
 # Rows that only the core can rule out, which its own tests prove it never builds.
-_CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30})
+_CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30, 33, 34, 36})
 
 
 def _latest(provider, version):
@@ -180,7 +180,9 @@ class UpdateLayoutTest(UpdateHostFixture):
                 self.assertEqual(updated.before.version, VERSIONS[provider].format("1.0.0"))
                 self.assertEqual(updated.after.version, VERSIONS[provider].format("1.1.0"))
                 self.assertEqual(updated.after.executable, cli.binary)
+                self.assertEqual(updated.check, VersionCheck("ok"), updated)
                 self.assertEqual(unchanged.outcome, "unchanged", unchanged)
+                self.assertEqual(unchanged.check, VersionCheck("ok"), unchanged)
                 calls = cli.calls()
                 updates = [call for call in calls if call["argv"] == ["update"]]
                 self.assertEqual(len(updates), 2)
@@ -195,9 +197,6 @@ class UpdateLayoutTest(UpdateHostFixture):
         for provider in _PROVIDERS:
             for name, code, steps in (
                 ("nonzero exit", "installer_execution_failed", lambda cli: {"exit": 1}),
-                ("unreadable version", "installer_verification_failed", lambda cli: cli.stage(None)),
-                ("launcher gone", "installer_verification_failed",
-                 lambda cli: {"rename": [cli.binary.name, "old"]}),
             ):
                 with self.subTest(provider=provider, case=name):
                     cli = self.official(provider)
@@ -207,6 +206,57 @@ class UpdateLayoutTest(UpdateHostFixture):
                     self.assertEqual(result.error.code, code, result)
                     self.assertEqual(result.before.version, VERSIONS[provider].format("1.0.0"))
                     self.assertIsNone(result.after)
+
+    async def test_a_new_version_that_cannot_be_used_is_unfit(self):
+        for provider in _PROVIDERS:
+            option = {"codex": "--json", "claude": "--output-format"}[provider]
+            for name, code, named, steps in (
+                ("no version", "provider_error", False, lambda cli: cli.stage(None)),
+                ("launcher gone", "cli_missing", False, lambda cli: {"rename": [cli.binary.name, "old"]}),
+                ("missing option", "unsupported_setting", True,
+                 lambda cli: cli.stage("1.1.0", help={"omit": [option]})),
+            ):
+                with self.subTest(provider=provider, case=name):
+                    cli = self.official(provider)
+                    cli.script("1.0.0", steps(cli))
+                    with self.on_path(cli.directory):
+                        result = await self.client.update_cli(provider)
+                    self.assertEqual((result.outcome, result.error), ("updated", None), result)
+                    self.assertEqual((result.check.status, result.check.code), ("unfit", code), result)
+                    self.assertTrue(result.check.message)
+                    self.assertEqual(result.before.version, VERSIONS[provider].format("1.0.0"))
+                    self.assertEqual(result.after is not None, named, result)
+
+    async def test_a_check_that_runs_out_of_time_is_unproven(self):
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider):
+                cli = self.official(provider)
+                cli.script("1.0.0", cli.stage("1.1.0", help={"sleep_ms": 30000}))
+                with self.on_path(cli.directory):
+                    result = await asyncio.wait_for(
+                        self.client.update_cli(provider, deadline_seconds=10), 30)
+                self.assertEqual(result.outcome, "updated", result)
+                self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+                self.assertEqual(result.after.version, VERSIONS[provider].format("1.1.0"))
+
+    async def test_a_caller_that_does_not_ask_gets_the_earlier_answer(self):
+        frame = UpdateOperation.frame
+
+        def silent(operation, seconds):
+            return frame(operation, seconds).replace(b'"version_check":true', b'"version_check":false')
+
+        for provider in _PROVIDERS:
+            for name, steps in (
+                ("no version", lambda cli: cli.stage(None)),
+                ("launcher gone", lambda cli: {"rename": [cli.binary.name, "old"]}),
+            ):
+                with self.subTest(provider=provider, case=name), patch.object(UpdateOperation, "frame", silent):
+                    cli = self.official(provider)
+                    cli.script("1.0.0", steps(cli))
+                    with self.on_path(cli.directory):
+                        result = await self.client.update_cli(provider)
+                    self.assertEqual(result.error.code, "installer_verification_failed", result)
+                    self.assertEqual((result.after, result.check), (None, None))
 
     @skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
     async def test_a_launcher_that_leaves_the_root_and_a_second_copy_are_detected(self):
@@ -236,6 +286,7 @@ class UpdateLayoutTest(UpdateHostFixture):
                 self.assertEqual(result.remedy, "use_verified_executable")
                 self.assertEqual(result.after.executable, cli.binary)
                 self.assertEqual(result.selected.executable, cli.directory / "other")
+                self.assertEqual(result.check.status, "ok")
 
     async def test_a_relative_store_counts_from_the_working_directory(self):
         work = self.root / "work"

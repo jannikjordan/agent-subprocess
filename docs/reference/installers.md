@@ -82,6 +82,25 @@ The vendor's own updaters do not take the library's claim.
 One claim covers both CLIs: per home on Linux and macOS, per account on Windows. A second install
 or update gets `installer_busy`, so run Claude Code and Codex updates one after the other.
 
+### Check of the new version
+
+After every update that the vendor's updater finished, `result.check` says whether the new
+version starts and declares every option the library needs. No prompt is sent, so it is a check
+before the first prompt and no proof that a run succeeds. The sign-in is not part of it.
+
+| `check.status` | Meaning | What to do |
+| --- | --- | --- |
+| `ok` | It starts and fits | Go on |
+| `unfit` | It does not start, reports no version, is gone or lacks a needed option | Leave this provider out and tell the user |
+| `unproven` | It could not be checked, for example because the deadline or a probe ran out | Call `list_providers` later |
+
+- `check.code` and `check.message` say why the status is not `ok`.
+- `unfit` for a silent version means two tries got no answer.
+- `after` is `None` when there is no version to name. `outcome` is still `updated`, or `unchanged` for the same file.
+- `check` looks at the file that `after` names. A file that changes during the check gives `installer_verification_failed`.
+- The library restores nothing. `before` names the version from before the update. The vendor may remove that file later.
+- The check gets at most half of the time the call has left. A deadline that ends earlier gives `timeout`, as before.
+
 ### Interrupted update
 
 Cancel, a deadline or a crash can stop the vendor's updater at any point. The library repairs

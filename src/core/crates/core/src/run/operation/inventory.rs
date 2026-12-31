@@ -153,7 +153,7 @@ fn blank_info(provider: Provider, include_usage: bool) -> ProviderInfo {
     }
 }
 
-async fn provider_info_with_models(
+pub(crate) async fn provider_info_with_models(
     provider: Provider,
     executable: Option<&[String]>,
     (include_usage, include_models, local_only): (bool, bool, LocalOnly),

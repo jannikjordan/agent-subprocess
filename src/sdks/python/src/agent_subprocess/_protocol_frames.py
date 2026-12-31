@@ -837,6 +837,16 @@ UPDATE_FINISHED = {
                 required=False,
                 unique=True,
             ),
+            'check': Field(
+                _is_object,
+                required=False,
+                inner={
+                    'status': Field(_one_of('ok', 'unfit', 'unproven'), unique=True),
+                    'code': Field(_is_str, required=False, unique=True),
+                    'message': Field(_text(1, 256), required=False, unique=True),
+                },
+                unique=True,
+            ),
             'setup_url': Field(_text(1, 256), required=False, unique=True),
             'remedy': Field(
                 _one_of('manual_install', 'update_override', 'use_verified_executable'),

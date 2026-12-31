@@ -10,7 +10,7 @@ from ._client import Client, Session
 from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
 from ._local_only import LocalOnlyFunction, LocalOnlyStatus
-from ._update import CliUpdateCheck, CliUpdateResult
+from ._update import CliUpdateCheck, CliUpdateResult, VersionCheck
 from ._api_key import ApiKeyAuth
 from ._models import (
     AuthStatus,
@@ -86,6 +86,7 @@ __all__ = [
     "InstallResult",
     "CliUpdateCheck",
     "CliUpdateResult",
+    "VersionCheck",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",

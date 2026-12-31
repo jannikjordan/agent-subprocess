@@ -36,15 +36,20 @@ class FakeInstall:
         directory.mkdir(parents=True, exist_ok=True)
         install_sidecar(fake_cli(), self.binary, self._scenario(version, steps), "cli.jsonl")
 
-    def _scenario(self, version, steps):
+    def _scenario(self, version, steps, help=None):
         scenario = {"record_env": list(_ENV), "run": {"steps": list(steps)}}
+        if help is not None:
+            scenario["help"] = help
         if version is not None:
             scenario["version"] = VERSIONS[self.provider].format(version)
         return scenario
 
-    def stage(self, version, steps=()):
-        """The step that switches this CLI to `version`, as an update does."""
-        write_scenario(self.directory / "next.json", self._scenario(version, steps), "cli.jsonl")
+    def stage(self, version, steps=(), help=None):
+        """The step that switches this CLI to `version`, as an update does.
+
+        `help` changes what the new version's help probes answer.
+        """
+        write_scenario(self.directory / "next.json", self._scenario(version, steps, help), "cli.jsonl")
         return {"rename": ["next.json", self.sidecar.name]}
 
     def stage_binary(self, version):
