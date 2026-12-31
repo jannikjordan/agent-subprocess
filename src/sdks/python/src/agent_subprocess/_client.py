@@ -415,8 +415,8 @@ class Client:
         """Shorten a persistent `prompt_only` chat, with every protection of such a run.
 
         Claude only. It costs at least one model request of the plan. After a
-        stop or a failure the state of the chat is unknown, and with local
-        calls only it cannot be resumed.
+        stop or a failure it is open whether the chat was shortened; it can be
+        continued.
         """
         operation = CompactOperation(
             uuid.uuid4().hex, compact_request(provider, session_id, cwd, model, deadline_seconds),

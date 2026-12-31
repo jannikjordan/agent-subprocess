@@ -145,7 +145,7 @@ async fn the_command_as_a_prompt_runs_with_commands_blocked() {
     }
 }
 
-/// The command never reaches the CLI. In the mode the chat stays unresumable.
+/// The command never reaches the CLI. In the mode the chat keeps its entry.
 async fn assert_held_back(name: &str, change: fn(&mut Vec<Value>)) {
     for local_only in [false, true] {
         let fake = chat(local_only, change).await;
@@ -154,7 +154,7 @@ async fn assert_held_back(name: &str, change: fn(&mut Vec<Value>)) {
         let code = if local_only { "local_only_refused" } else { "unsupported_setting" };
         assert_eq!(result["error"]["code"], code, "{name} {local_only}: {result}");
         assert_eq!(commands_sent(&fake), 0, "{name} {local_only}");
-        assert!(entries(&fake).is_empty(), "{name} {local_only}");
+        assert_eq!(entries(&fake).len(), usize::from(local_only), "{name} {local_only}");
     }
 }
 
@@ -198,8 +198,9 @@ async fn another_settings_source_keeps_the_command_back() {
     .await;
 }
 
-/// The command ran, the result fails and in the mode no entry is left.
-async fn assert_failed(name: &str, code: (&str, &str), change: fn(&mut Vec<Value>)) -> Value {
+/// The command ran and the result fails. `kept` says whether the chat of the
+/// mode keeps its entry.
+async fn assert_failed(name: &str, code: (&str, &str), kept: bool, change: fn(&mut Vec<Value>)) -> Value {
     let mut last = Value::Null;
     for local_only in [false, true] {
         let fake = chat(local_only, change).await;
@@ -207,7 +208,7 @@ async fn assert_failed(name: &str, code: (&str, &str), change: fn(&mut Vec<Value
         let code = if local_only { code.1 } else { code.0 };
         assert_eq!(result["error"]["code"], code, "{name} {local_only}: {result}");
         assert_eq!(commands_sent(&fake), 1, "{name} {local_only}");
-        assert!(entries(&fake).is_empty(), "{name} {local_only}");
+        assert_eq!(entries(&fake).len(), usize::from(local_only && kept), "{name} {local_only}");
         last = result;
     }
     last
@@ -222,7 +223,7 @@ async fn a_report_of_anything_that_was_not_listed_ends_the_run() {
         ("tool", |script| script[INIT]["send"]["tools"] = json!(["Bash"])),
         ("server", |script| script[INIT]["send"]["mcp_servers"] = json!([{"name":"own"}])),
     ] {
-        assert_failed(name, refused, change).await;
+        assert_failed(name, refused, false, change).await;
     }
 }
 
@@ -236,10 +237,10 @@ async fn success_needs_the_manual_boundary_of_this_chat() {
             script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
         }),
     ] {
-        let result = assert_failed(name, unproven, change).await;
+        let result = assert_failed(name, unproven, true, change).await;
         assert_eq!(result["error"]["message"], NOT_COMPACTED, "{name}");
     }
-    let result = assert_failed("nothing to compact", unproven, |script| {
+    let result = assert_failed("nothing to compact", unproven, true, |script| {
         script[SUCCEEDED]["send"]["compact_result"] = json!("failed");
         script[SUCCEEDED]["send"]["compact_error"] = json!(format!("{NOTHING}\n"));
         script.remove(BOUNDARY);
@@ -249,19 +250,29 @@ async fn success_needs_the_manual_boundary_of_this_chat() {
     assert!(result["text"].is_null(), "{result}");
 }
 
+/// Turn data before the CLI's report is a proof that is missing.
+#[tokio::test]
+async fn an_answer_before_the_report_leaves_no_entry() {
+    let early = |script: &mut Vec<Value>| {
+        script[INIT] = json!({"send":native::replay(json!("early"), json!("Synthetic."))});
+    };
+    assert_failed("early", ("unsupported_setting", "local_only_refused"), false, early).await;
+}
+
 /// The CLI ends before it says how the compaction went.
 #[tokio::test]
-async fn a_process_that_dies_leaves_no_entry() {
+async fn a_process_that_dies_keeps_the_chat() {
     for local_only in [false, true] {
         let fake = chat(local_only, |script| script.truncate(SUCCEEDED)).await;
         let result = compact(&fake, local_only).await;
         assert_eq!(result["status"], "failed", "{result}");
-        assert!(entries(&fake).is_empty(), "{local_only}");
+        assert_eq!(entries(&fake).len(), usize::from(local_only), "{local_only}");
     }
 }
 
+/// Stopped while it compacts, the chat can be resumed in the mode.
 #[tokio::test]
-async fn a_compaction_that_runs_out_of_time_leaves_no_entry() {
+async fn a_compaction_that_runs_out_of_time_keeps_the_chat() {
     let fake = chat(true, |script| {
         script.truncate(SUCCEEDED);
         script.push(json!({"sleep_ms":20_000}));
@@ -271,7 +282,16 @@ async fn a_compaction_that_runs_out_of_time_leaves_no_entry() {
     frame["deadline_seconds"] = json!(3.0);
     let result = dispatch(&fake, frame, true).await;
     assert_eq!(result["status"], "timed_out", "{result}");
-    assert!(entries(&fake).is_empty());
+    assert_eq!(entries(&fake).len(), 1);
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let (again, _) = proven("max", |_| ());
+    let ordinary = fs::read(again.root.path().join("scenario.json")).unwrap();
+    scenario["session"] = serde_json::from_slice::<Value>(&ordinary).unwrap()["session"].take();
+    fs::write(path, scenario.to_string()).unwrap();
+    let frame = run_frame(&fake, &json!({"session":"persistent", "resume_session_id":native::SESSION}));
+    let resumed = dispatch(&fake, frame, true).await;
+    assert_eq!(resumed["status"], "succeeded", "{resumed}");
 }
 
 fn store(fake: &Fake) -> crate::system::claims::Store {

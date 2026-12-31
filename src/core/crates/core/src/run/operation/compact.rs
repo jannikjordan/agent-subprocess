@@ -1,5 +1,5 @@
-//! The two steps `compact()` adds to a held run: the chat's entry of "local
-//! calls only" goes before the start, and only a proven compaction succeeds.
+//! What `compact()` adds to a held run: the chat's entry of "local calls only"
+//! is away while the chat is rewritten, and only a proven compaction succeeds.
 
 use super::Run;
 use super::outcome::{FailureOrder, settle_provider};
@@ -9,13 +9,19 @@ use crate::providers::claude_session::guarded::Verdict;
 use crate::rules::compact::not_compacted;
 use crate::system::process::{Exit, check_deadline};
 
-/// Take the entry away before the process that rewrites the chat starts. A
-/// compaction that ends in any other way leaves none.
+/// Take the entry away before the process that rewrites the chat starts.
 pub(super) fn suspend(state: &mut RunState<'_>) -> Result<()> {
     if let (Some(chat), Some(claim)) = (&mut state.chat, &state.claim) {
         chat.suspend(claim)?;
     }
     Ok(())
+}
+
+/// Note that the CLI got the command: from here a contradiction counts.
+pub(super) fn sent(state: &mut RunState<'_>) {
+    if let Some(chat) = &mut state.chat {
+        chat.command_sent();
+    }
 }
 
 /// Success is the manual boundary of the resumed chat, a clean end and no stop.

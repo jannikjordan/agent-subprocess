@@ -347,6 +347,10 @@ pub(super) async fn send_held(
         None => CHILD_ENVIRONMENT.scope(env, turn).await,
     };
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    // Only the command of `compact()` suspends a chat's entry.
+    if held.released() {
+        compact::sent(state);
+    }
     if held.verified() {
         state.auth_source = Some(if key.is_some() { AuthSource::ApiKey } else { AuthSource::Subscription });
     }

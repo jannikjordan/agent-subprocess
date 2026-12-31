@@ -103,7 +103,7 @@ There is no answer and no usage. It costs at least one model request of your pla
 - Success needs the CLI's record of a manual compaction of this chat, a clean end of the process and no stop. Context usage is never used to judge it.
 - While another run holds the chat, it returns `session_busy`, and the other way round.
 - Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
-- A cancel or the deadline ends the process and gives `cancelled` or `timed_out`. After that, and after any failure, the state of the chat is unknown. With [local calls only](local-only.md#resume) it cannot be resumed any more.
+- A cancel or the deadline ends the process and gives `cancelled` or `timed_out`. After that, and after a failure, it is open whether the chat was shortened. It can be continued. See [local calls only](local-only.md#resume) for the mode.
 
 A core without the `session` feature (added in 0.5.0) fails a
 persistent request, or one with a `resume_session_id`, with `core_error`

@@ -77,7 +77,7 @@ A chat from before, from another tool or without the mode is refused with `local
 
 A persistent run or chat without the mode that continues such a chat removes its entry before the prompt. It fails if the entry cannot be removed. Another tool that continues the chat is not detected.
 
-`compact()` rewrites the stored chat. The core removes the entry before the process starts and writes it again only after a proven compaction, a clean end and no stop. After anything else, a crash included, the chat cannot be resumed in the mode. If the entry cannot be removed, nothing starts.
+`compact()` rewrites the stored chat. The core removes the entry before the process starts and writes it again once every process has ended, also after a stop, a timeout or a failed compaction, and when the command was never sent. It is open then whether the chat was shortened; it can be continued, and every resume proves itself again. The entry stays away, and the chat cannot be resumed in the mode, when the CLI contradicted the proof or left it incomplete after the command went out, when a process did not end or when the core did not live to see the end. If the entry cannot be removed, nothing starts.
 
 A chat whose entry could not be written answers normally and cannot be resumed in the mode.
 

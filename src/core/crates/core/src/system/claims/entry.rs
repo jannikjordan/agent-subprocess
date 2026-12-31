@@ -41,8 +41,10 @@ pub(crate) struct StartedChat {
     mode: String,
     /// The chat this run resumes.
     resumed: Option<String>,
-    /// Its entry is taken away until the run proved what it did.
+    /// Its entry is taken away while something rewrites the chat.
     suspended: bool,
+    /// The CLI got what rewrites it.
+    command_sent: bool,
 }
 
 impl StartedChat {
@@ -67,6 +69,7 @@ impl StartedChat {
             mode: mode.to_owned(),
             resumed,
             suspended: false,
+            command_sent: false,
         })
     }
 
@@ -102,12 +105,12 @@ impl StartedChat {
         let Ok(claim) = self.store.acquire(id, false, || Ok(())) else {
             return;
         };
-        self.restore(&claim, stop, deadline);
+        self.keep_unless_stopped(&claim, stop, deadline);
     }
 
     /// Write the entry of the chat whose writer claim is held, unless a stop or
     /// the deadline came first.
-    pub(crate) fn restore(&self, claim: &Claim, stop: &Stop, deadline: Instant) {
+    fn keep_unless_stopped(&self, claim: &Claim, stop: &Stop, deadline: Instant) {
         stop.with_reason(|reason| {
             if reason.is_none() && check_deadline(deadline).is_ok() {
                 let _ = self.keep(claim);
@@ -116,8 +119,8 @@ impl StartedChat {
     }
 
     /// Take the entry of the resumed chat away before something rewrites it,
-    /// as after `compact()`. Whatever ends the run then leaves no entry, and
-    /// [`Self::restore`] writes it again. Nothing may run if the removal fails.
+    /// as `compact()` does. It stays away if the core does not live to see the
+    /// end. Nothing may run if the removal fails.
     pub(crate) fn suspend(&mut self, claim: &Claim) -> Result<(), Failure> {
         self.store.forget(claim)?;
         self.resumed = None;
@@ -127,6 +130,24 @@ impl StartedChat {
 
     pub(crate) fn suspended(&self) -> bool {
         self.suspended
+    }
+
+    pub(crate) fn command_sent(&mut self) {
+        self.command_sent = true;
+    }
+
+    /// Write the entry of a suspended chat again, once every process of the run
+    /// has ended. It says only that the chat began in the mode, and every
+    /// resume proves itself again, so a stop, a timeout or a failed rewrite
+    /// keeps the chat. A contradiction or a missing proof after the command went
+    /// out does not; before that the CLI was sent nothing to contradict.
+    pub(crate) fn restore(&self, claim: &Claim, failure: Option<&Failure>) {
+        let unvouched = |failure: &Failure| {
+            failure.contradicts_the_proof() || failure.code == "local_only_refused"
+        };
+        if !(self.command_sent && failure.is_some_and(unvouched)) {
+            let _ = self.keep(claim);
+        }
     }
 
     /// A run that resumed this chat saw its proof contradicted: the mode vouches

@@ -127,6 +127,8 @@ impl RunOutcome {
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
+        // A process that did not end can still rewrite its chat.
+        let ended = cleanup.is_none();
         let (claim, compacted) = claim_to_keep(self.chat.as_ref(), self.claim);
         let release_error = Claim::release(claim).err();
         if self.early_reported {
@@ -165,8 +167,13 @@ impl RunOutcome {
             }
         }
         // Nothing can fail the run from here on, so only now is its chat kept.
-        let chat = self.chat.as_ref().filter(|_| error.is_none());
-        keep_chat(chat, compacted, self.decoder.native_session_id.as_deref(), stop, deadline);
+        let id = self.decoder.native_session_id.as_deref();
+        match (&self.chat, compacted) {
+            // Released before the result, so that the next call finds no writer.
+            (Some(chat), Some(claim)) if ended => chat.restore(&claim, error.as_ref()),
+            (Some(chat), None) if error.is_none() => chat.keep_new(id, stop, deadline),
+            _ => {}
+        }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
             Some("timeout") => "timed_out",
@@ -211,22 +218,6 @@ fn claim_to_keep(chat: Option<&StartedChat>, claim: Option<Claim>) -> (Option<Cl
     match chat {
         Some(chat) if chat.suspended() => (None, claim),
         _ => (claim, None),
-    }
-}
-
-/// Write the entry of a succeeded run's chat. `compacted` is released here,
-/// before the result, so that the next call finds no writer.
-fn keep_chat(
-    chat: Option<&StartedChat>,
-    compacted: Option<Claim>,
-    id: Option<&str>,
-    stop: &Stop,
-    deadline: Instant,
-) {
-    match (chat, &compacted) {
-        (Some(chat), Some(claim)) => chat.restore(claim, stop, deadline),
-        (Some(chat), None) => chat.keep_new(id, stop, deadline),
-        (None, _) => {}
     }
 }
 
