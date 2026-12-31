@@ -77,6 +77,8 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
 pub(crate) fn start_test_spawner() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
+        #[cfg(unix)]
+        raise_descriptor_limit();
         let (ready, wait) = sync_mpsc::sync_channel(0);
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -88,6 +90,22 @@ pub(crate) fn start_test_spawner() {
         });
         wait.recv().unwrap().unwrap();
     });
+}
+
+/// macOS gives a login 256 descriptors, and the tests of this one process run
+/// many fake CLIs at the same time. A core runs one operation and needs no more.
+#[cfg(all(test, unix))]
+fn raise_descriptor_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit only writes the structure it is given.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    // macOS refuses more than 10240 for an unlimited maximum.
+    let wanted = limit.rlim_max.min(10240);
+    if limit.rlim_cur < wanted {
+        limit.rlim_cur = wanted;
+        // SAFETY: setrlimit only reads the structure it is given.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    }
 }
 
 #[cfg(test)]
