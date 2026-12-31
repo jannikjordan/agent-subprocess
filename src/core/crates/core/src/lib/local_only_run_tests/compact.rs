@@ -253,7 +253,7 @@ async fn a_boundary_of_another_chat_is_no_success() {
     let other = |script: &mut Vec<Value>| {
         script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
     };
-    assert_failed("another chat", ("protocol_error", "protocol_error"), true, other).await;
+    assert_failed("another chat", ("provider_error", "protocol_error"), true, other).await;
 }
 
 /// Turn data before the CLI's report is a proof that is missing.
