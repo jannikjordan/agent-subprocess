@@ -41,7 +41,7 @@ FRAME_ANNOTATIONS = {
 }
 # Read by the other tables and writers, which hold their own checks of the values.
 OTHER_ANNOTATIONS = frozenset("""
-    x-address x-aggregate-encoded-bytes x-app-profile x-approval-policy x-auth-caller-terminal
+    x-address x-aggregate-encoded-bytes x-app-profile x-approval-policy x-plan-auth x-auth-caller-terminal
     x-auth-device-timeout-hint x-auth-logout x-auth-messages x-auth-status x-auth-timeout-code x-auth-timeout-hints x-auth-transport
     x-chat-check x-claude-minimum x-cli-output x-code x-configured-run x-decoded-bytes x-discovery-features
     x-discovery-operations x-discovery-scopes x-droppable

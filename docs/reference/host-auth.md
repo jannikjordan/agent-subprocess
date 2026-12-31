@@ -268,7 +268,7 @@ chat. Claude chat reports `None`.
 - Inventory can report an API key alongside a `subscription_required` error.
 
 - Restricted and configured runs require a supported subscription and refuse API-key
-  accounts.
+  accounts. A restricted Claude run can take a [key from the application](api-key.md).
 - Their results can report `subscription` once the selected route has verified the
   account.
 - An earlier refusal leaves the result field empty, as does a later sign-in

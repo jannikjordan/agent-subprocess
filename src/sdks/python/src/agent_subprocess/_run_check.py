@@ -104,8 +104,8 @@ def check_frame_of(operation: "RunOperation") -> bytes | RunError:
         return RunError("core_error", _INTERNAL)
 
 
-def check_now(core: locate.CoreLocation, run_id: str, frame: bytes, budget: object,
-              since: float | None = None) -> Checked | RunError:
+def check_now(core: locate.CoreLocation, run_id: str, frame: bytes, budget: object, since: float | None = None,
+              unfit: Callable[[Hello], RunError | None] = lambda hello: None) -> Checked | RunError:
     """Check a request with a core of its own, within its deadline, counted from `since`."""
     try:
         seconds, by_deadline = _deadline(budget), True
@@ -115,7 +115,10 @@ def check_now(core: locate.CoreLocation, run_id: str, frame: bytes, budget: obje
         seconds -= time.monotonic() - since
     if seconds > core_transport.WATCHDOG_SECONDS:
         seconds, by_deadline = core_transport.WATCHDOG_SECONDS, False
-    return ask_core(core, lambda hello: (frame, CheckFrames(run_id)), seconds, by_deadline)
+    def question(hello: Hello):
+        return unfit(hello) or (frame, CheckFrames(run_id))
+
+    return ask_core(core, question, seconds, by_deadline)
 
 
 def ask_core(core: locate.CoreLocation, question: Question, seconds: float,

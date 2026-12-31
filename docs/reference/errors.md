@@ -52,6 +52,9 @@ The core's check of a run can raise `RunSettingError` before a run starts. See [
 | `auth_required` | CLI signed out | Sign in on the worker with `codex login` or `claude auth login` |
 | `subscription_required` | Unsupported subscription, free account or API key | Select an eligible subscription in the CLI |
 | `auth_check_failed` | Unreadable account status, missing Codex home or inconsistent guard evidence | Check binary, account and routing. See [account checks](host-auth.md) |
+| `auth_mismatch` | Claude did not report that it would use the API key alone | See [API key](api-key.md#results) |
+| `credentials_refused` | The provider refused the API key | Check the key and what it may use |
+| `credit_exhausted` | The account of the API key has too little credit | Add credit |
 | `auth_device_disabled` | Codex device authorization disabled | Enable device code authorization in ChatGPT Security settings |
 | `auth_terminal_required` | GUI sign-in cannot complete on this host | Sign in using a terminal on the CLI host |
 | `auth_cleanup_unsafe` | Claude GUI or code sign-in cleanup could not be confirmed | Account status unknown; for GUI, core retains claim and continues cleanup |

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
+from ._api_key import ApiKeyAuth
 from ._image_input import ImageInput, snapshot_images
 from ._protocol_tables import INPUT_MESSAGES, MAX_PROMPT_BYTES, STATUS_OF_CODE
 
@@ -210,23 +211,21 @@ class AppToolsServers:
 class RunRequest(_ModelSelection, _RunInput):
     """Instructions and launch settings for one provider run.
 
-    Use `model_literal=True` to send a bare Codex model ID without family selection.
-
-    `session="persistent"` lets the CLI keep the session; the result's `native_session_id` names it.
-    `resume_session_id` continues such a session and needs `persistent`. Resume only an ID your application stored
-    for the same provider, account and workspace.
-    Pass `output_schema` to request a final object validated against a supported JSON Schema, or `reports` to
-    receive typed milestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns`
-    to require native turn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the
-    session or weekly subscription windows. Unavailable readings refuse by default. Choose `on_unavailable="allow"`
-    to permit independently verified inference with missing readings. Configured ordinary text uses
-    `permissions="user_cli"` with keyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI
-    setup. Only qualified ephemeral routes can launch. Optional approval policies and native deltas require their
-    own qualification; request deltas explicitly with answer_deltas=True. Use events and reply for manual cards. The
-    app_tools profile takes an AppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to
-    16 KiB of text that replaces Claude's default system prompt. An excluded schema, report, delta or turn limit
-    raises `RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,
-    `client.start` context entry or direct `Session` construction.
+    Use `model_literal=True` to send a bare Codex model ID without family selection. `session="persistent"` lets the CLI
+    keep the session; the result's `native_session_id` names it. `resume_session_id` continues such a session and needs
+    `persistent`. Resume only an ID your application stored for the same provider, account and workspace. Pass
+    `output_schema` to request a final object validated against a supported JSON Schema, or `reports` to receive typed
+    milestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns` to require native
+    turn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the session or weekly
+    subscription windows. Unavailable readings refuse by default. Choose `on_unavailable="allow"` to permit
+    independently verified inference with missing readings. Configured ordinary text uses `permissions="user_cli"` with
+    keyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI setup. Only qualified ephemeral
+    routes can launch. Optional approval policies and native deltas require their own qualification; request deltas
+    explicitly with answer_deltas=True. Use events and reply for manual cards. The app_tools profile takes an
+    AppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to 16 KiB of text that replaces
+    Claude's default system prompt. `auth` takes an ApiKeyAuth. An excluded schema, report, delta or turn limit raises
+    `RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,
+    `client.start` entry or `Session(...)`.
     """
 
     permissions: Permission = "prompt_only"
@@ -251,6 +250,7 @@ class RunRequest(_ModelSelection, _RunInput):
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
     model_literal: bool = field(default=False, kw_only=True)
     system_prompt: str | None = field(default=None, repr=False, kw_only=True)
+    auth: Literal["subscription"] | ApiKeyAuth = field(default="subscription", kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .. import _protocol_tables
+from .._api_key import ApiKeyAuth
 from .._models import Prompt, ReportSpec, ReportType, RunRequest, AppToolsServers
 from .._protocol_tables import MAX_REPORT_SPEC_BYTES, MAX_SCHEMA_BYTES
 from .errors import WireError, _bad_request
@@ -61,6 +62,11 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         raise _bad_request(_protocol_tables.RUN_SESSION_ERROR) from None
     if request.resume_session_id is not None:
         fields["resume_session_id"] = _optional_text(request.resume_session_id, "session ID")
+    if isinstance(request.auth, ApiKeyAuth):
+        fields["auth"] = {"type": "api_key", "key": request.auth._key}
+    elif request.auth not in _protocol_tables.PLAN_AUTH:
+        # The check refused it. A frame without `auth` would run on the plan.
+        raise _bad_request(_protocol_tables.INPUT_MESSAGES["auth"])
     return fields
 
 

@@ -26,6 +26,8 @@ from ._run_check import await_check, check_frame_of, check_now, raise_refusal, r
 from ._operations.requests import InventoryOperation, RunOperation
 from ._transport.core_transport import WATCHDOG_SECONDS, CoreTransport
 from ._transport.locate import CoreLocation, configured_core
+from ._transport.handshake import missing_for
+from ._api_key import ApiKeyAuth
 from ._models import (
     AppToolEvent,
     ToolInventory,
@@ -88,6 +90,11 @@ class Session:
             except (TypeError, ValueError, AttributeError):
                 raise RunSettingError("invalid_request", _protocol_tables.INPUT_MESSAGES["prompt_rejected"]) from None
             request = replace(request, prompt=prompt)
+        if isinstance(request.auth, ApiKeyAuth):
+            auth = request.auth._resolved()  # asked once, before a core starts
+            if auth is None:
+                raise RunSettingError("invalid_request", _protocol_tables.INPUT_MESSAGES["api_key"])
+            request = replace(request, auth=auth)
         try:
             self._tags, tags_fit = _snapshot_tags(request.tags), True
         except Exception:
@@ -123,7 +130,8 @@ class Session:
             started, since = asyncio.get_running_loop().time(), time.monotonic()
             answer = check_frame_of(operation)
             if not isinstance(answer, RunError):
-                answer = check_now(core, self.run_id, answer, request.deadline_seconds, since)
+                answer = check_now(core, self.run_id, answer, request.deadline_seconds, since,
+                                   lambda hello: missing_for(operation, hello))
         self._lane = False
         if isinstance(answer, RunError):
             self._settle(operation.failure(answer))

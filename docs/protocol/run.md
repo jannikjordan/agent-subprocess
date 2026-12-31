@@ -7,7 +7,7 @@ Encode one-shot run requests and interpret the terminal result.
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../../src/protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
+| SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports`, [`auth`](../reference/api-key.md) |
 | SDK to core | `list_providers` | [list-providers](../../src/protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider, optional [`status_answers`](#delivered-status-answers) |
 | SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | No fields |
 | core to SDK | `event` | [event](../../src/protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |

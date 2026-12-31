@@ -22,6 +22,7 @@ from functools import partial
 from typing import TypeVar
 
 from . import _protocol_tables as _tables
+from ._api_key import ApiKeyAuth
 from ._models import (
     MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest, SubAgents,
     _text_for_images,
@@ -95,12 +96,25 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
                 selection[name] = _INVALID
             continue
         value = getattr(request, name)
+        if name == "auth":
+            _read_auth(selection, value)
+            kept[name] = value
+            continue
         payload = _PAYLOADS.get(name)
         if payload is not None:
             selection[name], kept[name] = payload(value), value
         else:
             selection[name], kept[name] = encode(value)
     return Settings(selection, RunRequest(**kept, tags=None))
+
+
+def _read_auth(selection: dict, value: object) -> None:
+    """Name the way to sign in, never the key. The plan is left out, so that an
+    older core still answers."""
+    if isinstance(value, ApiKeyAuth):
+        selection["auth"] = "api_key"
+    elif not (type(value) is str and value in _tables.PLAN_AUTH):
+        selection["auth"] = _INVALID
 
 
 def read_chat(request: SessionRequest) -> Settings:
