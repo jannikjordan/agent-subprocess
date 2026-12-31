@@ -91,7 +91,7 @@ It returns a `CompactResult`:
 | Field | Meaning |
 | --- | --- |
 | `provider` | `claude` |
-| `status` | `succeeded`, `failed`, `cancelled` or `timed_out` |
+| `status` | `succeeded`, `failed` or `timed_out` from this method; a cancel raises instead |
 | `error` | The `RunError` of anything but success |
 | `message` | The CLI's sentence for a failure, at most 4096 bytes. It can quote your content: hidden from `repr`, keep it out of logs |
 
@@ -106,7 +106,9 @@ There is no answer and no usage. It costs at least one model request of your pla
 - Should a CLI answer the command as a prompt, the result fails. It says that this cost a model request and that the text now stands in the chat.
 - While another run holds the chat, it returns `session_busy`, and the other way round.
 - Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
-- A cancel or the deadline ends the process and gives `cancelled` or `timed_out`.
+- The deadline ends the process and gives `timed_out`.
+- Cancelling the task that awaits `compact()` ends the process, then raises `asyncio.CancelledError`.
+- A second cancel stops that wait and raises at once. The core still ends the process; until it has, the chat answers `session_busy`.
 - After a stop or a failure it is open whether the chat was shortened. It can be continued; see [local calls only](local-only.md#resume) for the mode.
 
 A core without the `session` feature (added in 0.5.0) fails a

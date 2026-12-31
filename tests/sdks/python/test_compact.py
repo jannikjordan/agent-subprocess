@@ -112,16 +112,36 @@ class Compact(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.provider, result.error.code), ("codex", "unsupported_setting"))
         self.assertIn("not offered for Codex yet", result.error.message)
 
-    async def test_a_cancelled_caller_waits_for_the_core(self):
+    async def compacting(self) -> asyncio.Task:
+        """A compaction that the CLI has been sent and does not finish."""
         steps = [*script(self.session)[:9], {"sleep_ms": 20_000}]
         task = asyncio.create_task(self.compact(self.install(steps)))
         async with asyncio.timeout(20):
             while not any(row.get("received", {}).get("type") == "user" for row in self.observed()):
                 self.assertFalse(task.done(), task.done() and task.result())
                 await asyncio.sleep(0.05)
+        return task
+
+    async def test_a_cancelled_caller_waits_for_the_core(self):
+        task = await self.compacting()
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
+
+    async def test_a_second_cancel_stops_waiting_and_the_core_still_ends(self):
+        task = await self.compacting()
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done(), "the first cancel waits for the core")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        # Nothing is left holding the chat once the core has ended the process.
+        client = self.install(script(self.session))
+        async with asyncio.timeout(20):
+            while (result := await self.compact(client)).error and result.error.code == "session_busy":
+                await asyncio.sleep(0.05)
+        self.assertEqual(result.status, "succeeded", result.error)
 
 
 class OlderCore(unittest.IsolatedAsyncioTestCase):
