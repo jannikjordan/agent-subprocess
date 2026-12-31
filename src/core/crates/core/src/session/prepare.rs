@@ -44,13 +44,9 @@ pub(super) async fn prepare(
             let store = adapter.store(id.provider, Path::new(&request.cwd));
             let held = match request.resume.as_deref() {
                 Some(id) => {
-                    let claim = store
-                        .claim(id, true, &prep_stop, startup)
-                        .await
-                        .map_err(crate::base::failure::Error::into_failure)?;
                     // Chats never run in "local calls only".
-                    store
-                        .forget_started(id, &prep_stop, startup)
+                    let claim = store
+                        .claim_without_mode(id, &prep_stop, startup)
                         .await
                         .map_err(crate::base::failure::Error::into_failure)?;
                     Some(claim)

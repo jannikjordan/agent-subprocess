@@ -439,3 +439,74 @@ async fn a_chat_that_could_not_be_kept_answers_and_is_not_resumed() {
     assert_eq!(result["native_session_id"], native::SESSION, "{result}");
     assert_refused_unstarted(&fake, json!({})).await;
 }
+
+/// Change what the fake answers from the next run on.
+fn edit_turn(fake: &Fake, change: impl FnOnce(&mut Vec<Value>)) {
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let script = scenario["session"]["script"].as_array_mut().unwrap();
+    // The change counts steps as `proven` builds them.
+    script.retain(|step| step["send"]["type"] != "command_lifecycle");
+    change(script);
+    super::with_lifecycle(script);
+    fs::write(path, scenario.to_string()).unwrap();
+}
+
+/// Resume a chat that the mode started while the CLI does what `change` says.
+async fn resumed(extra: Value, change: impl FnOnce(&mut Vec<Value>)) -> (Fake, Value) {
+    let (fake, first) = started(true, |_| ()).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    edit_turn(&fake, change);
+    let result = dispatch(&fake, run_frame(&fake, &resume(extra)), true).await;
+    (fake, result)
+}
+
+#[tokio::test]
+async fn a_contradicted_resume_takes_the_entry_away() {
+    let before_the_result: fn(&mut Vec<Value>) =
+        |script| script[7]["send"]["tools"] = json!(["Bash"]);
+    let after_it: fn(&mut Vec<Value>) =
+        |script| script.push(json!({"send":{"type":"system", "subtype":"task_started"}}));
+    let in_the_preflight: fn(&mut Vec<Value>) = |script| {
+        script[3]["send"]["response"]["response"]["effective"]["disableAllHooks"] = json!(false);
+    };
+    let unasked_tool: fn(&mut Vec<Value>) = |script| {
+        let message = json!({"content":[{"type":"tool_use", "id":"t1", "name":"Bash", "input":{}}]});
+        script.insert(8, json!({"send":{"type":"assistant", "message":message,
+            "session_id":native::SESSION}}));
+    };
+    let unknown_kind: fn(&mut Vec<Value>) =
+        |script| script.insert(8, json!({"send":{"type":"mystery"}}));
+    for change in [before_the_result, after_it, in_the_preflight, unasked_tool, unknown_kind] {
+        let (fake, result) = resumed(json!({}), change).await;
+        assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+        assert!(entries(&fake).is_empty(), "{result}");
+        assert_refused_unstarted(&fake, json!({})).await;
+    }
+}
+
+#[tokio::test]
+async fn a_resume_that_reports_another_session_takes_the_entry_away() {
+    let other: fn(&mut Vec<Value>) =
+        |script| script[7]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
+    let (fake, result) = resumed(json!({}), other).await;
+    assert_ne!(result["status"], "succeeded", "{result}");
+    assert!(entries(&fake).is_empty(), "{result}");
+}
+
+#[tokio::test]
+async fn a_stopped_or_failed_resume_keeps_the_entry() {
+    let stopped: fn(&mut Vec<Value>) = |script| script[8] = json!({"sleep_ms":60000});
+    let failed: fn(&mut Vec<Value>) = |script| script.truncate(8);
+    for (extra, change) in [(json!({"deadline_seconds":3.0}), stopped), (json!({}), failed)] {
+        let (fake, result) = resumed(extra, change).await;
+        assert_ne!(result["status"], "succeeded", "{result}");
+        assert_eq!(entries(&fake).len(), 1, "{result}");
+        edit_turn(&fake, |script| {
+            script.truncate(8);
+            script.push(json!({"send":native::result(json!({"$var":"prompt"}), 1, "Synthetic answer.")}));
+        });
+        let result = dispatch(&fake, run_frame(&fake, &resume(json!({}))), true).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+    }
+}

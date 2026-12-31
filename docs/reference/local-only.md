@@ -50,19 +50,18 @@ It has one row per function: closed by a switch, closed because no call starts i
 
 | Call | In the mode |
 | --- | --- |
-| Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, usage guard. The app's tool servers are not checked |
+| Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
 | Claude status, usage and model reading, sign-out, sign-in by code | Offered |
 | Every Codex call | Refused: Codex is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
-| The tool inventory report | Refused: not qualified yet |
 | Workspace trust changes, CLI install and update, other sign-in methods | Refused |
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
 A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` gives the same first reason.
 
-A run row also refuses a listed plan that the mode refuses. An open row lists `local_only` in `deferred_checks`, because the start still checks what the question does not tell: the plan, extra `executable` arguments and the inventory report.
+A run row also refuses a listed plan that the mode refuses. An open row lists `local_only` in `deferred_checks`, because the start still checks what the question does not tell: the plan and extra `executable` arguments.
 
 A stored answer, such as a listed `ProviderInfo`, is a snapshot: the start decides again. A listing reports installing as refused with the reason `local_only` and checks no prerequisite.
 

@@ -98,7 +98,6 @@ impl CheckFrame {
             images: has_images(&self.selection),
             native_tools: set("native_tools").truthy() || !set("artifact_dir").is_null(),
             // No setting of a run asks for one.
-            tool_inventory: false,
             extra_arguments: self.selection.executable.as_ref().is_some_and(|words| words.len() > 1),
         })
     }

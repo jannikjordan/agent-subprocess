@@ -185,10 +185,6 @@ impl WriterClaim {
             .claim_into(id, stop, due, move |claim| held.lock().unwrap().push(claim))
             .await
             .map_err(crate::base::failure::Error::into_failure)?;
-        self.store
-            .forget_started(id, stop, due)
-            .await
-            .map_err(crate::base::failure::Error::into_failure)?;
         Ok(())
     }
 

@@ -124,6 +124,9 @@ impl Turn<'_> {
 
     /// Check a frame and write the answers it asks for.
     fn receive<R>(&mut self, frame: &Value, stream: &Stream<R>) -> Result<Step> {
+        if let Some(proof) = &self.guard.proof {
+            proof.lifecycle(frame, &stream.prompt_id)?;
+        }
         let mut answers = Vec::new();
         let lost = self.replies.is_closed();
         let step = self.guard.receive(frame, &mut answers, lost);

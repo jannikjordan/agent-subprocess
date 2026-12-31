@@ -40,6 +40,7 @@ pub(crate) fn required() -> Failure {
 }
 
 /// The policy file is there, or may be, and cannot be trusted or read.
+#[cfg(any(unix, test))]
 pub(crate) fn policy_invalid() -> Failure {
     Failure::new(
         "policy_invalid",
@@ -48,6 +49,7 @@ pub(crate) fn policy_invalid() -> Failure {
 }
 
 /// The policy's place is on a filesystem that cannot vouch for it.
+#[cfg(unix)]
 pub(crate) fn policy_filesystem() -> Failure {
     Failure::new(
         "policy_invalid",

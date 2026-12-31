@@ -211,11 +211,15 @@ fn call(control: &str, tool_use: &str, name: &str) -> Value {
 /// one type that no CLI knows.
 fn with_notices(script: &[Value]) -> Vec<Value> {
     let system = |subtype| json!({"send":{"type":"system", "subtype":subtype, "session_id":ID}});
-    let lifecycle =
-        |state| json!({"send":{"type":"command_lifecycle", "state":state, "session_id":ID}});
+    let lifecycle = |state| json!({"send":{"type":"command_lifecycle", "state":state,
+        "command_uuid":{"$var":"prompt"}, "session_id":ID}});
     script
         .iter()
         .flat_map(|step| {
+            let mut step = step.clone();
+            if step["expect"]["type"] == "user" {
+                step["capture"]["prompt"] = json!("/uuid");
+            }
             let sent = &step["send"];
             let notices = match (sent["type"].as_str(), step["expect"]["type"].as_str()) {
                 _ if sent["request"]["message"]["method"] == "initialize" => {
@@ -236,7 +240,7 @@ fn with_notices(script: &[Value]) -> Vec<Value> {
                 (Some("result"), _) => vec![lifecycle("completed")],
                 _ => Vec::new(),
             };
-            std::iter::once(step.clone()).chain(notices)
+            std::iter::once(step).chain(notices).collect::<Vec<_>>()
         })
         .collect()
 }

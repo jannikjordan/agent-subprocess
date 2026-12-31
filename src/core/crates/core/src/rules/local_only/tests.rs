@@ -84,7 +84,6 @@ fn only_listed_routes_are_offered() {
     for route in [
         Route { images: true, ..base },
         Route { native_tools: true, ..base },
-        Route { tool_inventory: true, ..base },
         Route { extra_arguments: true, ..base },
     ] {
         assert!(route_rule(route).is_some(), "{route:?}");

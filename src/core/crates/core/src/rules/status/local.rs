@@ -3,8 +3,9 @@
 
 use super::facts::Facts;
 use super::{Query, Status};
-use crate::base::failure::Failure;
-use crate::rules::local_only::{Operation, Profile, Route, check, check_plan};
+use crate::account::auth::{claude_plan_account, claude_subscription_plan};
+use crate::base::failure::{Error, Failure};
+use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::rules::run_rules::table;
 use crate::system::policy::LocalOnly;
 
@@ -48,7 +49,11 @@ fn verdict(
     check(local, facts.provider, asked)?;
     // The plan is read before a run only, and only where the row is open yet.
     match &facts.plan {
-        Some(plan) if run && row.available => check_plan(local, plan),
+        Some(plan) if local.is_on() && run && row.available => {
+            claude_subscription_plan(claude_plan_account(plan), local)
+                .map(drop)
+                .map_err(Error::into_failure)
+        }
         _ => Ok(()),
     }
 }
@@ -102,7 +107,6 @@ fn route(
         images: has("image_input"),
         native_tools: names_native_tools
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
-        tool_inventory: false,
         extra_arguments: false,
     }
 }
@@ -110,6 +114,7 @@ fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::auth::decode_claude_account;
     use crate::system::policy::Source;
     use serde_json::json;
 
@@ -120,14 +125,21 @@ mod tests {
             super::super::LegacyQuery::new("prompt_only".to_owned(), None, false, Vec::new())
                 .unwrap(),
         );
-        for plan in ["pro", "max", "team", "enterprise", "free"] {
+        for plan in ["pro", "Max", "team", "enterprise", "ultra", "free", "unknown"] {
+            // What the account check does with Claude's own status answer.
+            let data = json!({"loggedIn":true, "authMethod":"claude.ai",
+                "apiProvider":"firstParty", "subscriptionType":plan});
+            let account = decode_claude_account(data.as_object().unwrap(), 0, false).unwrap();
+            let admitted = claude_subscription_plan(account, on)
+                .map(drop)
+                .map_err(Error::into_failure);
             let entry = json!({"provider":"claude", "plan":plan});
             let facts = Facts::read(&entry, &json!([]), None).unwrap();
             let mut rows = [Status::open("text")];
             close(&mut rows, &query, &facts, &Ok(on));
-            let admitted = check_plan(on, plan);
             assert_eq!(rows[0].available, admitted.is_ok(), "{plan}");
-            assert_eq!(rows[0].message, admitted.err().map(|failure| failure.message), "{plan}");
+            let message = admitted.err().map(|failure| failure.message);
+            assert_eq!(rows[0].message, message, "{plan}");
             let mut rows = [Status::open("text")];
             close(&mut rows, &query, &facts, &Ok(LocalOnly::Off));
             assert!(rows[0].available && rows[0].deferred_checks.is_empty(), "{plan}");

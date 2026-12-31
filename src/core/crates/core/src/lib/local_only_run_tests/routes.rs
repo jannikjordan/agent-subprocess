@@ -94,6 +94,45 @@ pub(super) fn run_frame(fake: &Fake, extra: &Value) -> Value {
     frame
 }
 
+/// The frame of the Python SDK: it asks for every report on every run.
+#[tokio::test]
+async fn route_run_as_the_sdk_sends_it() {
+    let (fake, _) = proven("max", |_| ());
+    let asked: serde_json::Map<String, Value> = ["run_usage", "tool_inventory"]
+        .into_iter()
+        .map(|name| (name.to_owned(), json!(true)))
+        .collect();
+    let result = dispatch(&fake, run_frame(&fake, &Value::Object(asked)), true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert!(result["tool_inventory"].is_object(), "{result}");
+}
+
+/// The closed list of record kinds stays closed, and only the run's own prompt
+/// may be reported.
+#[tokio::test]
+async fn route_run_refuses_what_it_did_not_send() {
+    let foreign = "00000000-0000-4000-8000-0000000000bb";
+    let cases = [
+        (native::lifecycle(json!(foreign), "queued"), "local_only_refused"),
+        (json!({"type":"command_lifecycle", "state":"queued"}), "local_only_refused"),
+        (json!({"type":"mystery"}), "local_only_refused"),
+    ];
+    for (record, code) in cases {
+        // Before the result and after it.
+        for at in [7, 9] {
+            let sent = record.clone();
+            let (fake, _) = proven("max", move |script| script.insert(at, json!({"send":sent})));
+            let result = dispatch(&fake, run_frame(&fake, &json!({})), true).await;
+            // After the result only what shows that Claude goes on counts.
+            if at == 9 && record["type"] == "mystery" {
+                assert_eq!(result["status"], "succeeded", "{result}");
+                continue;
+            }
+            assert_eq!(result["error"]["code"], code, "{at} {record}: {result}");
+        }
+    }
+}
+
 /// Organization settings that Claude cached in the account folder.
 fn cache_organization_settings(fake: &Fake) {
     fs::write(fake.root.path().join(".claude/remote-settings.json"), r#"{"hooks":{}}"#).unwrap();
@@ -378,7 +417,6 @@ async fn route_status_of_the_inventory() {
 #[tokio::test]
 async fn an_unlisted_route_is_refused_before_anything_starts() {
     let cases = [
-        json!({"tool_inventory":true}),
         json!({"native_tools":["web_search"]}),
         json!({"provider":"codex"}),
     ];

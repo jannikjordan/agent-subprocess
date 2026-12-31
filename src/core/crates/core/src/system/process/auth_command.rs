@@ -11,6 +11,8 @@ use super::{
 };
 #[cfg(debug_assertions)]
 use super::{cleanup, start};
+#[cfg(debug_assertions)]
+use crate::system::policy::LocalOnly;
 
 /// Check whether the core can safely supervise a launch in the caller's terminal.
 pub(crate) fn native_auth_terminal() -> bool {
@@ -248,8 +250,13 @@ pub(crate) async fn run_auth_command(
 }
 
 #[cfg(debug_assertions)]
-pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
-    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, StartGate::not_a_provider()).await {
+pub(crate) async fn hold_contained_fake(
+    (spec, local_only): (Spec, LocalOnly),
+    stop: &Stop,
+    deadline: Instant,
+) {
+    let gate = StartGate::never_in_local_only(local_only, "A chat");
+    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, gate).await {
         stop.wait().await;
         cleanup(&mut child).await;
     }

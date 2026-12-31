@@ -44,11 +44,25 @@ fn proven(plan: &str, change: impl FnOnce(&mut Vec<Value>)) -> (Fake, RunFrame) 
         json!({"send":native::result(json!({"$var":"prompt"}), 1, "Synthetic answer.")}),
     ];
     change(&mut script);
+    with_lifecycle(&mut script);
     scenario["session"] = json!({"script":script});
     scenario["record_env"] = json!(["CLAUDE_CODE_DISABLE_AGENT_VIEW", "CLAUDE_CODE_DISABLE_CRON"]);
     fs::write(path, scenario.to_string()).unwrap();
     let request = fake.request(None, Permission::PromptOnly);
     (fake, request)
+}
+
+/// Report the life of the prompt as Claude does: queued and started before the
+/// turn's records, completed after the result.
+fn with_lifecycle(script: &mut Vec<Value>) {
+    let report = |state| json!({"send":native::lifecycle(json!({"$var":"prompt"}), state)});
+    let Some(prompt) = script.iter().position(|step| step["expect"]["type"] == "user") else {
+        return;
+    };
+    script.splice(prompt + 1..prompt + 1, [report("queued"), report("started")]);
+    if let Some(result) = script.iter().position(|step| step["send"]["type"] == "result") {
+        script.insert(result + 1, report("completed"));
+    }
 }
 
 /// Run the operation as the dispatcher does, with the mode on.

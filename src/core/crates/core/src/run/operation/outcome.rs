@@ -118,6 +118,12 @@ impl RunOutcome {
         deadline: Instant,
     ) {
         drop(self.private_file);
+        // While the claim is held, so that nobody else has this chat.
+        if self.error.as_ref().is_some_and(Failure::contradicts_the_proof)
+            && let (Some(chat), Some(claim)) = (&self.chat, &self.claim)
+        {
+            chat.forget_contradicted(claim);
+        }
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());

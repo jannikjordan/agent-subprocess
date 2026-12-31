@@ -291,7 +291,16 @@ fn decode_guarded_claude_status(
     Ok((data, account))
 }
 
-pub(super) fn decode_claude_account(
+/// The account of a claude.ai sign-in with this plan.
+pub(crate) fn claude_plan_account(plan: &str) -> ClaudeAccount {
+    if plan_supported(plan, &CLAUDE_PLANS) {
+        ClaudeAccount::Eligible(plan.to_lowercase())
+    } else {
+        ClaudeAccount::Ineligible(None)
+    }
+}
+
+pub(crate) fn decode_claude_account(
     data: &Map<String, Value>,
     code: i32,
     host_auth: bool,
@@ -315,11 +324,7 @@ pub(super) fn decode_claude_account(
         }
         (Some(Value::Bool(true)), 0, Some("claude.ai")) if provider == Some("firstParty") => {
             let plan = plan.ok_or_else(unverified)?;
-            if plan_supported(plan, &CLAUDE_PLANS) {
-                Ok(ClaudeAccount::Eligible(plan.to_lowercase()))
-            } else {
-                Ok(ClaudeAccount::Ineligible(None))
-            }
+            Ok(claude_plan_account(plan))
         }
         (
             Some(Value::Bool(true)),
@@ -349,7 +354,7 @@ pub(crate) async fn check_app_tools_subscription(
     claude_subscription_plan(account, local_only).map(|_| ())
 }
 
-pub(super) fn claude_subscription_plan(
+pub(crate) fn claude_subscription_plan(
     account: ClaudeAccount,
     local_only: LocalOnly,
 ) -> Result<String> {

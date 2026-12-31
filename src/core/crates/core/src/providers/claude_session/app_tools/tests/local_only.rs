@@ -8,7 +8,9 @@ use super::*;
 use crate::providers::claude_session::app_tools::complete_provenance;
 use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
+#[cfg(unix)]
 use crate::system::policy::Asked;
+#[cfg(unix)]
 use std::fs;
 use std::ffi::OsString;
 
@@ -87,6 +89,29 @@ async fn an_answer_before_its_request_is_written_ends_the_app_tools_start() {
     }
 }
 
+/// An app server nobody asked for contradicts the proof. One that fails does not.
+#[tokio::test]
+async fn only_what_claude_does_contradicts_the_proof_at_the_app_tools_start() {
+    for (name, status, contradicts) in [("other", "connected", true), ("synthetic", "failed", false)] {
+        let (mut guard, _keep) = guard();
+        let first = guard.begin();
+        answer(&mut guard, &first, initialize_reply()).unwrap();
+        let settings = guard.tick(false).unwrap().unwrap();
+        answer(&mut guard, &settings, settings_reply()).unwrap();
+        let asked = guard.tick(false).unwrap().unwrap();
+        let mut reported = server(status);
+        if contradicts {
+            reported["name"] = json!(name);
+        }
+        let body = json!({"mcpServers":[reported]});
+        let Some(crate::base::failure::Error::Fail(failure)) = answer(&mut guard, &asked, body).err()
+        else {
+            panic!("{name}: refusal");
+        };
+        assert_eq!(failure.contradicts_the_proof(), contradicts, "{name}: {failure:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_looser_answer_ends_the_app_tools_start() {
     for stage in ["initialize", "settings", "served_settings_state"] {
@@ -115,6 +140,7 @@ async fn a_looser_answer_ends_the_app_tools_start() {
     }
 }
 
+#[cfg(unix)]
 /// A whole app tools run in the mode, through the dispatcher. `cached` puts
 /// organization settings into the account folder.
 async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, Vec<Value>) {
@@ -149,8 +175,6 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     fs::copy(fake.directory.join("scenario.json"), fake.directory.join("claude.scenario.json"))
         .unwrap();
     fake.request["executable"] = json!([launcher]);
-    // The tool inventory report is not offered in the mode.
-    fake.request.as_object_mut().unwrap().remove("tool_inventory");
     let frame = crate::wire::protocol::parse_frame(fake.request.to_string().as_bytes(), true);
     let writer = Writer::new();
     let wished = Asked { local_only: true, require: false };
@@ -170,10 +194,13 @@ async fn run_in_mode(change: impl FnOnce(&mut Value), cached: bool) -> (Value, V
     (result, fake.observed())
 }
 
+#[cfg(unix)]
 fn prompted(rows: &[Value]) -> bool {
     rows.iter().any(|row| row["received"]["type"] == "user")
 }
 
+// Windows refuses the mode before this route.
+#[cfg(unix)]
 #[tokio::test]
 async fn route_app_tools() {
     let (result, rows) = run_in_mode(|_| (), false).await;
@@ -215,15 +242,16 @@ async fn activity_after_the_result_ends_a_proven_app_tools_run() {
     for harmless in [
         json!({"type":"system","subtype":"ui_invalidate"}),
         json!({"type":"keep_alive"}),
+        json!({"type":"system","subtype":"status","status":"requesting"}),
+        json!({"type":"stream_event","event":{"type":"ping"}}),
     ] {
         assert!(receive(harmless.clone()).is_ok(), "{harmless}");
     }
     for record in [
-        json!({"type":"system","subtype":"status","status":"requesting"}),
         json!({"type":"system","subtype":"init"}),
         json!({"type":"system","subtype":"task_started"}),
         json!({"type":"assistant"}),
-        json!({"type":"stream_event","event":{"type":"ping"}}),
+        json!({"type":"stream_event","event":{"type":"message_start"}}),
         json!({"type":"control_request","request":{"subtype":"can_use_tool"}}),
         json!({"type":"control_request","request":{"subtype":"mcp_message",
             "message":{"method":"tools/call"}}}),
@@ -231,6 +259,12 @@ async fn activity_after_the_result_ends_a_proven_app_tools_run() {
         let error = receive(record.clone()).err().expect("refusal");
         assert_eq!(error.code(), Some("local_only_refused"), "{record}");
     }
+    // A mode change after the result fails too, and contradicts the proof.
+    let changed = json!({"type":"system","subtype":"status","permissionMode":"plan"});
+    let Some(crate::base::failure::Error::Fail(failure)) = receive(changed).err() else {
+        panic!("refusal");
+    };
+    assert!(failure.contradicts_the_proof());
 }
 
 /// The session start itself, past the admission that refuses chats.
@@ -267,4 +301,17 @@ async fn an_app_tools_chat_is_refused_at_its_own_start() {
     drop((commands, close));
     let result = writer.take_finished_for_test().expect("expected terminal frame");
     assert_eq!(result["session"]["error"]["code"], "local_only_refused", "{result}");
+}
+
+#[tokio::test]
+async fn a_report_about_another_command_ends_a_proven_app_tools_run() {
+    let own = "00000000-0000-4000-8000-0000000000aa";
+    let proof = Proof::for_app_tools(&[]);
+    let reported = |id: Value| json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"});
+    assert!(proof.lifecycle(&reported(json!(own)), own).unwrap());
+    assert!(!proof.lifecycle(&json!({"type":"keep_alive"}), own).unwrap());
+    for foreign in [json!("00000000-0000-4000-8000-0000000000bb"), Value::Null] {
+        let failure = proof.lifecycle(&reported(foreign), own).unwrap_err();
+        assert!(failure.contradicts_the_proof());
+    }
 }

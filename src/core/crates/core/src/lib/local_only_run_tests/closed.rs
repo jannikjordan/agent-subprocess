@@ -102,6 +102,8 @@ async fn sign_out(fake: &Fake) -> Value {
     writer.take_finished_for_test().expect("expected terminal frame")
 }
 
+// Windows refuses the mode before a sign-out.
+#[cfg(unix)]
 #[tokio::test]
 async fn sign_out_reads_no_ordinary_settings_and_an_empty_anthropic_profile() {
     let fake = signed_in();

@@ -37,10 +37,10 @@ pub(super) async fn interact(
 ) -> Result<Exit> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (sender, receiver) = mpsc::unbounded_channel();
-    let _ = sender.send(Input::Data(invocation.input));
-    if let Some(flag) = opened {
-        let _ = sender.send(Input::Written(flag));
-    }
+    let _ = sender.send(match opened {
+        Some(written) => Input::Announced(invocation.input, written),
+        None => Input::Data(invocation.input),
+    });
     if !invocation.interactive {
         let _ = sender.send(Input::Close);
     }

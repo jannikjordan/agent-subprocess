@@ -70,6 +70,9 @@ impl Drop for LockedFile {
 pub(crate) struct Claim {
     file: LockedFile,
     id: String,
+    /// The name of this chat's entry of "local calls only", from the account
+    /// folder's identity that the claim was taken with.
+    entry: String,
 }
 
 impl Claim {
@@ -292,9 +295,32 @@ impl Store {
         Ok(claim)
     }
 
+    /// Claim a chat that a run or a chat without the mode goes on with, and
+    /// remove its entry: the mode can no longer vouch for it.
+    pub(crate) async fn claim_without_mode(
+        &self,
+        id: &str,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> crate::base::failure::Result<Claim> {
+        let store = self.clone();
+        let claim = self
+            .lookup(id, true, stop, deadline, move |claim, check| {
+                store.forget(&claim)?;
+                recheck(claim, check)
+            })
+            .await?;
+        if let Err(failure) = check_claim(stop, false, deadline) {
+            Claim::release(Some(claim))?;
+            return Err(failure.into());
+        }
+        Ok(claim)
+    }
+
     /// Acquire a writer claim that `keep` owns from the moment it is locked. A
     /// cancel or deadline then still fails, and the claim is released by its
-    /// owner, after the process has ended.
+    /// owner, after the process has ended. Only chats use this, and they never
+    /// run in the mode: the entry goes first, while the worker holds the claim.
     pub(crate) async fn claim_into(
         &self,
         id: &str,
@@ -302,9 +328,11 @@ impl Store {
         deadline: Instant,
         keep: impl FnOnce(Claim) + Send + 'static,
     ) -> crate::base::failure::Result<()> {
-        self.lookup(id, false, stop, deadline, |claim, _| {
+        let store = self.clone();
+        self.lookup(id, false, stop, deadline, move |claim, _| {
+            let forgotten = store.forget(&claim);
             keep(claim);
-            Ok(())
+            forgotten
         })
         .await?;
         Ok(check_claim(stop, false, deadline)?)
@@ -375,7 +403,9 @@ impl Store {
         let file = open().map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
         crate::base::hooks::exit_gate("session-claim-file-open");
-        try_claim(file, id, check)
+        let mut claim = try_claim(file, id, check)?;
+        claim.entry = entry::name(self.provider, &binding.identity, id);
+        Ok(claim)
     }
 }
 
@@ -506,6 +536,7 @@ fn try_claim(
         Ok(file) => Ok(Claim {
             file,
             id: id.into(),
+            entry: String::new(),
         }),
         Err(TryLockError::WouldBlock) => {
             check()?;
@@ -770,6 +801,7 @@ mod tests {
         let mut claim = Claim {
             file: LockedFile::try_lock(writer).unwrap(),
             id: String::new(),
+            entry: String::new(),
         };
         claim.unlock().unwrap();
         fs::OpenOptions::new()
