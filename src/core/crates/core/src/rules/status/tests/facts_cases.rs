@@ -158,6 +158,14 @@ struct Case<'a> {
     entries: Vec<Value>,
 }
 
+/// The features of the core that answers. The recording asks this build, which
+/// takes a key; the listing's hello does not name that, as no core has to.
+fn answering(facts: &Value) -> Vec<Value> {
+    let mut features = facts["hello"].as_array().unwrap().clone();
+    features.push(json!(crate::rules::api_key::FEATURE));
+    features
+}
+
 /// Every change, then a core without each bit of `hello_missing`.
 fn cases_of(cases: &Value) -> Vec<Case<'_>> {
     let facts = &cases["facts"];
@@ -165,7 +173,7 @@ fn cases_of(cases: &Value) -> Vec<Case<'_>> {
     for (operation, changes) in facts["changes"].as_object().unwrap() {
         for change in changes.as_array().unwrap() {
             let auth = operation == "auth";
-            let mut features = facts["hello"].as_array().unwrap().clone();
+            let mut features = answering(facts);
             if auth {
                 features.push(json!("operation_facts_v1"));
             }
@@ -178,7 +186,7 @@ fn cases_of(cases: &Value) -> Vec<Case<'_>> {
         }
     }
     for bit in facts["hello_missing"].as_array().unwrap() {
-        let features: Vec<_> = facts["hello"].as_array().unwrap().iter().filter(|name| *name != bit).collect();
+        let features: Vec<_> = answering(facts).into_iter().filter(|name| name != bit).collect();
         found.push(Case {
             name: format!("run/core without {}", bit.as_str().unwrap()),
             operation: "run",
