@@ -616,7 +616,8 @@ async fn account_call(fake: &Fake, script: Vec<Value>, frame: Value) -> Value {
     let home = account_folder(fake);
     let mut steps = vec![
         json!({"expect":{"id":1, "method":"initialize"}}),
-        respond(1, json!({"codexHome":home})),
+        respond(1, json!({"userAgent":"fake", "codexHome":home, "platformFamily":"unix",
+            "platformOs":"linux"})),
         json!({"expect":{"method":"initialized"}}),
     ];
     steps.extend(script);
@@ -666,10 +667,12 @@ async fn a_codex_sign_in_by_device_code_runs_in_the_mode() {
 async fn a_codex_sign_out_runs_in_the_mode() {
     let fake = host();
     let script = vec![
-        json!({"expect":{"id":2, "method":"account/logout"}}),
-        respond(2, json!({})),
-        json!({"expect":{"id":3, "method":"account/read"}}),
-        respond(3, signed(Value::Null)),
+        json!({"expect":{"id":2, "method":"account/read"}}),
+        respond(2, signed(json!({"type":"chatgpt", "planType":"plus"}))),
+        json!({"expect":{"id":3, "method":"account/logout"}}),
+        respond(3, json!({})),
+        json!({"expect":{"id":4, "method":"account/read"}}),
+        respond(4, signed(Value::Null)),
     ];
     let frame = auth_frame(&fake, json!({"action":"sign_out"}));
     let result = account_call(&fake, script, frame).await;
@@ -721,8 +724,21 @@ async fn a_guarded_codex_run_of_the_mode_reaches_its_prompt() {
     let screen = account_scripts(&account_folder(&fake))[0].clone();
     scenario["session"]["first"] = json!([screen, probe]);
     fs::write(path, scenario.to_string()).unwrap();
-    let frame = run_frame(&fake, &json!({"provider":"codex", "usage_guard":{"weekly":80}}));
+    let frame = run_frame(&fake, &json!({"provider":"codex", "max_used_percent":{"weekly":80}}));
     let result = dispatch(&fake, frame, true).await;
     assert_eq!(result["status"], "succeeded", "{result}");
     assert_eq!(sent(&fake, "turn/start").len(), 1);
+}
+
+#[tokio::test]
+async fn a_codex_account_call_with_managed_requirements_does_nothing() {
+    let fake = host();
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["account"]["requirements"] = json!({"allowedSandboxModes":["read-only"]});
+    fs::write(&path, scenario.to_string()).unwrap();
+    let frame = auth_frame(&fake, json!({"action":"sign_out"}));
+    let result = dispatch(&fake, frame, true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(sent(&fake, "account/logout").is_empty());
 }

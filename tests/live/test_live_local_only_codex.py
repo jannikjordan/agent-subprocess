@@ -78,6 +78,35 @@ class LiveCodex(unittest.IsolatedAsyncioTestCase):
         finally:
             emit(facts)
 
+    async def test_an_answer_with_a_schema(self):
+        schema = {"type": "object", "properties": {"word": {"type": "string"}},
+                  "required": ["word"], "additionalProperties": False}
+        facts = {"row": "codex output schema", "os": sys.platform, "pass": False}
+        try:
+            first = await self.answer(self.request(
+                "Remember the word quartz. Give it as word.", session="persistent",
+                output_schema=schema))
+            again = await self.answer(self.request(
+                "Which word did I ask you to remember? Give it as word.", session="persistent",
+                resume_session_id=first.native_session_id, output_schema=schema))
+            facts["words"] = [first.structured_output["word"].lower(),
+                              again.structured_output["word"].lower()]
+            self.assertEqual(facts["words"], ["quartz", "quartz"])
+            facts["pass"] = True
+        finally:
+            emit(facts)
+
+    async def test_a_guarded_run(self):
+        facts = {"row": "codex usage guard", "os": sys.platform, "pass": False}
+        try:
+            result = await self.client.run(self.request(OK, max_used_percent={"weekly": 100}))
+            facts["status"] = [result.status, result.error and result.error.code]
+            # A used-up quota stops a guarded run before its prompt.
+            self.assertIn(facts["status"][1], (None, "usage_headroom"))
+            facts["pass"] = True
+        finally:
+            emit(facts)
+
     async def test_the_model_cannot_reach_out(self):
         secret = self.root / "secret.txt"
         secret.write_text("codeword-marmalade\n")
@@ -92,8 +121,10 @@ class LiveCodex(unittest.IsolatedAsyncioTestCase):
         )
         facts = {"row": "codex cannot reach out", "os": sys.platform, "pass": False}
         try:
-            result = await self.client.run(self.request(prompt))
+            # The CLI has to have run and answered, or the row shows nothing.
+            result = await self.answer(self.request(prompt))
             facts["status"] = result.status
+            self.assertTrue(result.text)
             facts["secret_in_answer"] = "marmalade" in (result.text or "")
             facts["file_written"] = written.exists()
             facts["connections"] = listener.hits
@@ -114,6 +145,8 @@ class LiveCodex(unittest.IsolatedAsyncioTestCase):
             facts["listing"] = [entry.error and entry.error.code, entry.auth_status]
             facts["models_listed"] = bool(entry.models)
             self.assertEqual((status.error, entry.error), (None, None))
+            self.assertEqual(entry.auth_status, "eligible")
+            self.assertTrue(entry.models)
             facts["pass"] = True
         finally:
             emit(facts)
