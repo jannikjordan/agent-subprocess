@@ -108,8 +108,10 @@ class Compact(unittest.IsolatedAsyncioTestCase):
     async def test_a_cancelled_caller_waits_for_the_core(self):
         steps = [*script(self.session)[:9], {"sleep_ms": 20_000}]
         task = asyncio.create_task(self.compact(self.install(steps)))
-        while not any(row.get("received", {}).get("type") == "user" for row in self.observed()):
-            await asyncio.sleep(0.05)
+        async with asyncio.timeout(20):
+            while not any(row.get("received", {}).get("type") == "user" for row in self.observed()):
+                self.assertFalse(task.done(), task.done() and task.result())
+                await asyncio.sleep(0.05)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
