@@ -132,7 +132,10 @@
         "agent_limit",
         "local_only_required",
         "local_only_refused",
-        "policy_invalid"
+        "policy_invalid",
+        "auth_mismatch",
+        "credentials_refused",
+        "credit_exhausted"
       ]
     },
     "native_tools": {

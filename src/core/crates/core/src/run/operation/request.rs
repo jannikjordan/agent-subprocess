@@ -132,8 +132,7 @@ fn check_auth(request: &RunFrame) -> Result<()> {
                 usage_guard: request.usage_guard.is_some(),
                 native_tools: request.uses_native_tools(),
             })?;
-            // Nothing sends a key yet.
-            Err(Failure::unsupported("API keys are not offered yet.").into())
+            Ok(())
         }
     }
 }

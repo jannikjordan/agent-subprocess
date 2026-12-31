@@ -3,7 +3,7 @@
 //! usage check. `Admitted` and `Cleared` are the proofs the later steps take.
 
 use crate::rules::shape::Shape;
-use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, codex_family_id, usage_launches};
+use crate::account::auth::{AuthSource, Window, account_launch, check_api_key, check_subscription, codex_family_id, usage_launches};
 use crate::account::auth::guard::{claude_state, preflight};
 use crate::base::failure::{Failure, Result};
 use crate::providers::{Provider, Session, claude_session, codex_app_server, validate_model_effort};
@@ -188,7 +188,10 @@ pub(super) async fn admit<'a>(
         installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
     }
     let mut plan = None;
-    if request.usage_guard.is_none() {
+    if let Some(key) = request.auth.key() {
+        // The held process has to name the key again before the prompt.
+        check_api_key(&installation.argv, probe, stop, deadline, key).await?;
+    } else if request.usage_guard.is_none() {
         let subscription =
             check_subscription(
                 request.provider, &installation.argv, probe, stop, deadline, false, local_only,

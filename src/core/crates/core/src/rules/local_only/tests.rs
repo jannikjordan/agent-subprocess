@@ -85,6 +85,7 @@ fn only_listed_routes_are_offered() {
         Route { images: true, ..base },
         Route { native_tools: true, ..base },
         Route { extra_arguments: true, ..base },
+        Route { api_key: true, ..base },
     ] {
         assert!(route_rule(route).is_some(), "{route:?}");
     }

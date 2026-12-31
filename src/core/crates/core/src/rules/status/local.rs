@@ -108,6 +108,7 @@ fn route(
         native_tools: names_native_tools
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
         extra_arguments: false,
+        api_key: false,
     }
 }
 

@@ -264,7 +264,8 @@ impl GuardedTurn {
         self.delivered.load(Ordering::Acquire)
     }
 
-    /// Claude's statements and its record named one subscription account.
+    /// Claude's statements and its record named one subscription account, or
+    /// its statement named the API key.
     pub(crate) fn verified(&self) -> bool {
         self.verified.load(Ordering::Acquire)
     }
@@ -336,9 +337,13 @@ impl GuardedTurn {
                 if matches!(self.hold, Some(Hold::Usage(_))) {
                     self.login = Some(Login::read(result).ok_or_else(unverified)?);
                 }
-                if self.proof.is_some() {
+                if self.proof.as_ref().is_some_and(Proof::asks_settings) {
                     Ok(self.ask(Stage::Settings, "settings", json!({"subtype":"get_settings"})))
                 } else {
+                    // A key is named in this answer, so it settles the sign-in.
+                    if self.proof.is_some() {
+                        self.verified.store(true, Ordering::Release);
+                    }
                     self.after_proof(on_delivery)
                 }
             }
@@ -476,11 +481,10 @@ impl GuardedTurn {
         // The prompt is already sent. This stops a run that uses an API key,
         // it does not prevent it.
         if message["type"] == "system" && message["subtype"] == "init" {
-            if let Some(proof) = &self.proof {
-                proof.report(&message)?;
-            }
-            if message["apiKeySource"] != "none" {
-                return Err(unverified());
+            match &self.proof {
+                Some(proof) => proof.report(&message)?,
+                None if message["apiKeySource"] != "none" => return Err(unverified()),
+                None => {}
             }
             self.stage = Stage::Attested;
         }

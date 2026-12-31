@@ -74,6 +74,7 @@ fn route(request: &RunFrame) -> Route {
         images: !request.images.is_empty(),
         native_tools: request.uses_native_tools(),
         extra_arguments: request.executable.as_ref().is_some_and(|words| words.len() > 1),
+        api_key: request.auth.key().is_some(),
     }
 }
 
