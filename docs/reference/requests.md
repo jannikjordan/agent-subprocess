@@ -82,6 +82,29 @@ The application is the authorization boundary for resumes:
   and the library never deletes them. Use `ephemeral` for anything that
   should not be kept.
 
+## Compact a restricted chat
+
+`await client.compact("claude", session_id, cwd=workspace)` shortens the stored history of a persistent `prompt_only` chat. `model` and `deadline_seconds` (default 300) are optional. A later run with the same `resume_session_id` goes on with the shortened chat.
+
+It returns a `CompactResult`:
+
+| Field | Meaning |
+| --- | --- |
+| `provider` | `claude` |
+| `status` | `succeeded`, `failed`, `cancelled` or `timed_out` |
+| `error` | The `RunError` of anything but success |
+| `message` | The CLI's own sentence for a failure, such as that there is too little to compact. At most 4096 bytes. It can quote your content, so it is hidden from `repr`; keep it out of logs |
+
+There is no answer and no usage. It costs at least one model request of your plan.
+
+- Claude only. Codex is refused with `unsupported_setting`: not offered yet. An older core is refused the same way and is sent nothing.
+- The CLI runs in a fresh process with every protection of a `prompt_only` run, except that this one launch takes the CLI's own commands. The core writes `/compact` itself. In every other run, `/compact` as a prompt stays blocked.
+- Before the command goes out, the CLI has to show that every command it offers is its own, that exactly one answers to `compact`, that only the library's flag settings are in force and that no MCP server is connected. Without local calls only, a machine with managed settings is therefore refused. A foreign command or skill refuses with `unsupported_setting`.
+- Success needs the CLI's record of a manual compaction of this chat, a clean end of the process and no stop. Context usage is never used to judge it.
+- While another run holds the chat, it returns `session_busy`, and the other way round.
+- Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
+- A cancel or the deadline ends the process and gives `cancelled` or `timed_out`. After that, and after any failure, the state of the chat is unknown. With [local calls only](local-only.md#resume) it cannot be resumed any more.
+
 A core without the `session` feature (added in 0.5.0) fails a
 persistent request, or one with a `resume_session_id`, with `core_error`
 before it starts a provider. An explicit `session="ephemeral"` is the

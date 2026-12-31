@@ -50,7 +50,7 @@ It has one row per function: closed by a switch, closed because no call starts i
 
 | Call | In the mode |
 | --- | --- |
-| Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
+| Claude `prompt_only` and `workspace_read` runs, resume and [`compact()`](requests.md#compact-a-restricted-chat) of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
 | Claude status, usage and model reading, sign-out, sign-in by code | Offered |
 | Every Codex call | Refused: Codex is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
@@ -76,6 +76,8 @@ A persistent run needs an existing account folder, which a signed-in account has
 A chat from before, from another tool or without the mode is refused with `local_only_refused`, and so is one whose first run failed or was stopped. An entry lasts as long as the claims do.
 
 A persistent run or chat without the mode that continues such a chat removes its entry before the prompt. It fails if the entry cannot be removed. Another tool that continues the chat is not detected.
+
+`compact()` rewrites the stored chat. The core removes the entry before the process starts and writes it again only after a proven compaction, a clean end and no stop. After anything else, a crash included, the chat cannot be resumed in the mode. If the entry cannot be removed, nothing starts.
 
 A chat whose entry could not be written answers normally and cannot be resumed in the mode.
 
