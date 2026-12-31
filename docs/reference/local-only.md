@@ -54,9 +54,11 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, output schema, run usage and usage guard |
 | Codex `workspace_read` and app tools, reports, answer deltas, turn limits | Refused |
 | Claude and Codex status, usage and model reading, sign-out, sign-in by code (`code` for Claude, `device` for Codex) | Offered |
+| Claude update check and update | Offered, see [Updates](#updates) |
+| Codex update check and update | Refused: the Codex update is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
-| Workspace trust changes, CLI install and update, other sign-in methods | Refused |
+| Workspace trust changes, CLI install, other sign-in methods | Refused |
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
@@ -89,6 +91,19 @@ Before the thread opens, Codex reports the account folder it uses, its configura
 - The model may still be offered Codex's code tool. It is switched off and answers every call with a refusal, so it runs no code, starts no process and reaches no file or network. Such a call is not listed in the run's events.
 - A system proxy of the computer and `HTTPS_PROXY` keep working.
 - The App Server that performs an account call reports first that it has no managed requirements. An account call has no proof of settings and features.
+
+## Updates
+
+`check_cli_update("claude")` and `update_cli("claude")` work in the mode.
+
+- The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
+- The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
+- The update channel and the minimum version still apply. The library reads them from the person's `settings.json` and passes them on. A value it cannot read refuses the call, and so does a managed source that sets either.
+- The person's settings are not changed.
+- An app whose SDK cannot read [the check of the new version](installers.md#check-of-the-new-version) is refused for an update.
+- After an update the new version has to show, without a prompt, that it is closed: its setup, its settings and its MCP servers. A contradiction gives `check.status` `unfit`, anything else that stops the proof gives `unproven`. No model is called.
+
+This has not been shown with a signed-in account: that the updater and the processes it starts stay closed during a real update. Other settings of the person that control updates, such as `env.DISABLE_UPDATES`, do not reach the updater in the mode.
 
 ## Resume
 

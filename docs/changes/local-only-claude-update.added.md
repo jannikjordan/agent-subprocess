@@ -1,0 +1,1 @@
+**Updates with local calls only:** `check_cli_update` and `update_cli` work for Claude with the mode on, and the update channel and minimum version of the person's settings still apply. [Updates](docs/reference/local-only.md#updates)
