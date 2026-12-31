@@ -116,7 +116,7 @@ class _Runs(unittest.IsolatedAsyncioTestCase):
         self.workspace, self.store = self.folder / "workspace", self.folder / "store"
         self.workspace.mkdir()
         self.store.mkdir(mode=0o700)
-        self.launcher = self.folder / "claude"
+        self.launcher = self.folder / ("claude.exe" if os.name == "nt" else "claude")
         # A key or proxy of the surrounding environment must not reach Claude.
         self.enterContext(patch.dict(os.environ, {
             "CLAUDE_CONFIG_DIR": str(self.store), "ANTHROPIC_API_KEY": "surrounding-value",

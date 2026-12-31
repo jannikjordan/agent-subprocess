@@ -9,7 +9,7 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
-from agent_subprocess import AppToolsConfig, Prompt, ReportSpec, ReportType, RunRequest
+from agent_subprocess import ApiKeyAuth, AppToolsConfig, Prompt, ReportSpec, ReportType, RunRequest
 from agent_subprocess import _protocol_tables, _settings
 
 _ROWS = json.loads(
@@ -59,7 +59,9 @@ class EncoderTest(unittest.TestCase):
                 self.assertEqual(selection(**fields_of(row["selection"])), {**plain, **row["selection"]})
 
     def test_every_setting_of_the_generated_table_is_written(self):
-        self.assertEqual(set(selection()), set(_protocol_tables.CHECK_RUN_SETTINGS) - {"tags"})
+        # The plan is left out, so that an older core still answers.
+        self.assertEqual(set(selection()), set(_protocol_tables.CHECK_RUN_SETTINGS) - {"tags", "auth"})
+        self.assertEqual(selection(auth=ApiKeyAuth("made-up"))["auth"], "api_key")
 
     def test_values_keep_what_json_would_lose_or_cannot_say(self):
         long = "x" * (64 * 1024 + 1)
