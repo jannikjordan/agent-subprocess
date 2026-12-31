@@ -247,13 +247,13 @@ async fn success_needs_the_manual_boundary_of_this_chat() {
     assert!(result["text"].is_null(), "{result}");
 }
 
-/// A record that names another chat ends the run before any verdict.
+/// A record that names another chat is no success, and in the mode it contradicts the chat.
 #[tokio::test]
 async fn a_boundary_of_another_chat_is_no_success() {
     let other = |script: &mut Vec<Value>| {
         script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
     };
-    assert_failed("another chat", ("provider_error", "protocol_error"), true, other).await;
+    assert_failed("another chat", ("provider_error", "protocol_error"), false, other).await;
 }
 
 /// Turn data before the CLI's report is a proof that is missing.
