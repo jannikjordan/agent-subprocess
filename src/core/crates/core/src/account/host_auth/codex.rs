@@ -1,5 +1,7 @@
 //! Codex account operations over one contained App Server per exchange.
 
+use crate::system::policy::LocalOnly;
+use crate::system::process::StartGate;
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status, interruption};
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
@@ -43,7 +45,7 @@ pub(super) async fn execute(
     events: &Event<'_>,
     deadline: Instant,
     snapshot: &mut Snapshot,
-    cancellation: &mut Option<&'static str>,
+    (cancellation, local_only): (&mut Option<&'static str>, LocalOnly),
 ) -> Result<()> {
     if matches!(request.method, Some(Method::Terminal | Method::Gui | Method::Code)) {
         return Err(Failure::unsupported("This provider authentication route is unavailable.").into());
@@ -51,7 +53,7 @@ pub(super) async fn execute(
     if request.method == Some(Method::Browser) {
         return Err(Failure::unsupported(BROWSER_REFUSAL).into());
     }
-    let context = Context::new(id.action, events.stop, deadline).await?;
+    let context = Context::new(id.action, local_only, events.stop, deadline).await?;
     let _locks = if id.action != Action::Status {
         Some(claims::auth_mutation(&context.store, events.stop, deadline).await?)
     } else {
@@ -188,6 +190,8 @@ struct Context {
     directory: crate::system::platform::TemporaryDirectory,
     store: Store,
     env: Vec<(OsString, OsString)>,
+    /// The decision every process of this operation starts under.
+    local_only: LocalOnly,
 }
 
 struct Bound<'a> {
@@ -196,7 +200,7 @@ struct Bound<'a> {
 }
 
 impl Context {
-    async fn new(action: Action, stop: &Stop, deadline: Instant) -> Result<Self> {
+    async fn new(action: Action, local_only: LocalOnly, stop: &Stop, deadline: Instant) -> Result<Self> {
         let directory = operation::probe_directory(Provider::Codex)?;
         let mut env = process::restricted_environment();
         let configured = std::env::var_os("CODEX_HOME").filter(|path| !path.is_empty());
@@ -232,11 +236,7 @@ impl Context {
         if let Some(home) = store.bound_path() {
             env.push(("CODEX_HOME".into(), home.as_os_str().into()));
         }
-        Ok(Self {
-            directory,
-            store,
-            env,
-        })
+        Ok(Self { directory, store, env, local_only })
     }
 
     async fn select<T>(
@@ -258,7 +258,7 @@ impl Context {
                     cwd,
                     stop,
                     deadline,
-                    detected,
+                    (detected, crate::system::policy::LocalOnly::Off),
                     async |mut installation, probe_deadline| {
                         installation.check(&[&launch]).await?;
                         if !installation.compatible() {
@@ -282,14 +282,14 @@ impl Context {
 /// Discover auth on the same candidate and read-only route the operation uses.
 pub(crate) async fn inventory(
     info: &mut operation::ProviderInfo,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     stop: &Stop,
     deadline: Instant,
 ) {
     let mut snapshot = Snapshot::default();
     let mut detected = super::Detection::default();
     let outcome = async {
-        let context = Context::new(Action::Status, stop, deadline).await?;
+        let context = Context::new(Action::Status, local_only, stop, deadline).await?;
         context
             .select(
                 executable,
@@ -369,7 +369,7 @@ async fn exchange(
         .verify_store("auth-verify-launch", move || store.verify_launch_path())
         .await?;
     process::with_auth_child(
-        spec,
+        (spec, StartGate::never_in_local_only(bound.context.local_only, "Codex sign-in")),
         operation.stop,
         probe_deadline,
         |input, output| async move {

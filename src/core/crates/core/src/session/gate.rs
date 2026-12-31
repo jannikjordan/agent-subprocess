@@ -180,13 +180,9 @@ impl WriterClaim {
             .unwrap_or(CONTROL_TIMEOUT);
         let claim_by = Instant::now() + budget;
         let held = Arc::clone(&self.held);
+        let due = deadline.map_or(claim_by, |due| due.min(claim_by));
         self.store
-            .claim_into(
-                id,
-                stop,
-                deadline.map_or(claim_by, |due| due.min(claim_by)),
-                move |claim| held.lock().unwrap().push(claim),
-            )
+            .claim_into(id, stop, due, move |claim| held.lock().unwrap().push(claim))
             .await
             .map_err(crate::base::failure::Error::into_failure)?;
         Ok(())

@@ -79,7 +79,8 @@ impl Turn<'_> {
         let output = transport::Reader::new(BufReader::new(stdout));
         let gate = Arc::new(transport::PromptGate::new(None));
         gate.attest(transport::Attestation::Pending, None);
-        input.as_ref().unwrap().send(self.guard.begin())?;
+        let written = input.as_ref().unwrap().enqueue_for_flush(self.guard.begin())?;
+        self.guard.sent(written);
         self.writer.event(RunEvent::Plain(EventKind::Started, None));
         Ok(Stream {
             receipt: None,
@@ -100,7 +101,8 @@ impl Turn<'_> {
             .into());
         }
         if let Some(request) = self.guard.tick(self.replies.is_closed())? {
-            stream.send(request)?;
+            let written = stream.input.as_ref().unwrap().enqueue_for_flush(request)?;
+            self.guard.sent(written);
         }
         if self.guard.quiet()
             && let Some(mut input) = stream.input.take()
@@ -122,6 +124,9 @@ impl Turn<'_> {
 
     /// Check a frame and write the answers it asks for.
     fn receive<R>(&mut self, frame: &Value, stream: &Stream<R>) -> Result<Step> {
+        if let Some(proof) = &self.guard.proof {
+            proof.lifecycle(frame, &stream.prompt_id)?;
+        }
         let mut answers = Vec::new();
         let lost = self.replies.is_closed();
         let step = self.guard.receive(frame, &mut answers, lost);
@@ -221,6 +226,7 @@ impl Turn<'_> {
 
     fn stdout_closed(&self) -> Result<()> {
         if !self.guard.prompt_sent() {
+            self.guard.proven_or_refused()?;
             return Err(server_error(false).into());
         }
         if self.guard.calls.pending() {

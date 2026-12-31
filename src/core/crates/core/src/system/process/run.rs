@@ -3,6 +3,7 @@
 use crate::base::failure::{Error, Failure, Result};
 #[cfg(debug_assertions)]
 use crate::base::hooks;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::ffi::OsString;
 #[cfg(test)]
 use tokio::sync::Notify;
@@ -10,7 +11,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 use super::observe_settlement;
 use super::{
-    CHECK_RUN_ARGUMENTS, InputGate, Invocation, RecordHandler, Reply, Spec, StdioMode, Stop, cleanup_with_notice, interact,
+    CHECK_RUN_ARGUMENTS, Invocation, RecordHandler, Reply, Spec, StartGate, StdioMode, Stop, cleanup_with_notice, interact,
     map_argument_size_error, restricted_environment, start,
 };
 
@@ -58,32 +59,21 @@ impl Exit {
     }
 }
 
-/// Run a managed process and return how it ended.
+/// Run a managed process and return how it ended. It starts only if `gate`
+/// agrees.
 ///
 /// Interactive handlers return bytes to send, or [`Reply::Close`] for EOF.
 /// The process tree is stopped and confirmed gone before this returns.
 pub async fn run_child(
-    invocation: Invocation<'_>,
+    (invocation, gate): (Invocation<'_>, StartGate),
     on_record: &mut RecordHandler<'_>,
     stop: &Stop,
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
-) -> Result<Exit> {
-    run_child_gated(invocation, on_record, stop, deadline, on_started, None).await
-}
-
-/// [`run_child`] whose process only starts if `gate` still agrees.
-pub(crate) async fn run_child_gated(
-    invocation: Invocation<'_>,
-    on_record: &mut RecordHandler<'_>,
-    stop: &Stop,
-    deadline: Instant,
-    on_started: Option<&mut dyn FnMut()>,
-    gate: Option<InputGate>,
 ) -> Result<Exit> {
     Box::pin(run_child_observed(
-        invocation, on_record, stop, deadline, on_started,
-        restricted_environment(), std::convert::identity, None, gate,
+        (invocation, gate, None), on_record, stop, deadline, on_started,
+        restricted_environment(), std::convert::identity, None,
     )).await
 }
 
@@ -91,7 +81,7 @@ pub(super) type CleanupNotice<'a> = dyn Fn(Option<&Failure>, Option<&Exit>) + Sy
 
 /// Report delayed cleanup while still holding the process tree.
 pub(crate) async fn run_child_with_settlement(
-    invocation: Invocation<'_>,
+    (invocation, gate, opened): (Invocation<'_>, StartGate, Option<Arc<AtomicBool>>),
     on_record: &mut RecordHandler<'_>,
     stop: &Stop,
     deadline: Instant,
@@ -99,8 +89,8 @@ pub(crate) async fn run_child_with_settlement(
     notice: &CleanupNotice<'_>,
 ) -> Result<Exit> {
     run_child_observed(
-        invocation, on_record, stop, deadline, on_started,
-        restricted_environment(), std::convert::identity, Some(notice), None,
+        (invocation, gate, opened), on_record, stop, deadline, on_started,
+        restricted_environment(), std::convert::identity, Some(notice),
     ).await
 }
 
@@ -113,7 +103,7 @@ tokio::task_local! {
 /// Run a probe in the same environment as a managed provider session.
 /// Publish its outcome before waiting for confirmed process cleanup.
 pub(crate) async fn run_child_in<T>(
-    invocation: Invocation<'_>,
+    (invocation, gate): (Invocation<'_>, StartGate),
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
@@ -121,11 +111,11 @@ pub(crate) async fn run_child_in<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
 ) -> T {
-    Box::pin(run_child_observed(invocation, on_record, stop, deadline, on_started, env, on_exit, None, None)).await
+    Box::pin(run_child_observed((invocation, gate, None), on_record, stop, deadline, on_started, env, on_exit, None)).await
 }
 
 async fn run_child_observed<T>(
-    invocation: Invocation<'_>,
+    (invocation, gate, opened): (Invocation<'_>, StartGate, Option<Arc<AtomicBool>>),
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
@@ -133,7 +123,6 @@ async fn run_child_observed<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
     notice: Option<&CleanupNotice<'_>>,
-    gate: Option<InputGate>,
 ) -> T {
     let spec = Spec {
         argv: invocation.argv.to_vec(),
@@ -163,7 +152,7 @@ async fn run_child_observed<T>(
     let delayed_cleanup = TEST_UNCONFIRMED_CLEANUP.try_with(|(label, permit)| {
         (*label == invocation.label).then(|| permit.clone())
     }).ok().flatten();
-    let result = interact(&mut child, invocation, on_record, stop, deadline).await;
+    let result = interact(&mut child, (invocation, opened), on_record, stop, deadline).await;
     let primary = result.as_ref().err().map(|error| match error {
         Error::Fail(failure) => failure.clone(),
         Error::Os(error) => crate::base::failure::os_failure(error),

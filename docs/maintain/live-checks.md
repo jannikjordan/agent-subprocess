@@ -69,6 +69,33 @@ Follow the [stopped launch interlock](../evidence/interactive.md#stopped-launch-
 | App tools | [Runs](../evidence/tools-and-images.md#claude-app-tools), [sessions](../evidence/tools-and-images.md#claude-app-tool-sessions) |
 | Images | [Qualification](../evidence/tools-and-images.md#image-input-qualification) |
 
+## Local calls only
+
+`tests/live/test_live_local_only.py` checks [local calls only](../reference/local-only.md)
+with Haiku on a signed-in Linux or macOS host. It sends 13 prompts per host and needs a debug build of the core.
+Each row prints one `local_only {json}` line without personal data.
+
+```sh
+AGENT_SUBPROCESS_LIVE_LOCAL_ONLY=<absolute claude> \
+AGENT_SUBPROCESS_CORE_PATH=<absolute core> CLAUDE_CONFIG_DIR=<account folder> \
+PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_local_only
+```
+
+- The account folder is used as it is. Every row compares hashes of its settings.
+- No row signs in or signs a real login out.
+- A test removes the transcripts, chat folders and claim files that it added, and fails if one stays.
+  It names a claim file after its own chats, so a claim that another program added also fails it.
+- Each row counts the empty-profile folders in `/tmp` that are new after it, and leaves them.
+- `AGENT_SUBPROCESS_LIVE_LOCAL_ONLY_ROOT=1` adds the policy file row and the managed settings row.
+- The policy file row writes a root file with `sudo -n` and removes it again. So does the managed
+  settings row on Linux. On macOS that row uses the core's test hook instead.
+- Use that switch only on a lab host with no policy folder and, on Linux, an empty `/etc/claude-code`.
+  A row is skipped while another program that its file would reach runs.
+- A test stopped with `SIGKILL` can leave them. Then remove
+  `agent-subprocess/policy.toml` with its folder and the files in `/etc/claude-code` by hand.
+- Processes and sockets are sampled, so one that lives shorter than the interval can be missed.
+- Remote sessions of the account are not listed: that would need an account call.
+
 ## Record evidence
 
 Follow the route's receipt requirements. Keep unqualified rows closed until

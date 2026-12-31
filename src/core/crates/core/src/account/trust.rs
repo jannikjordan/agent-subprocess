@@ -1,9 +1,11 @@
 //! One explicit native trust operation under a host-enforced maintenance window.
 
 mod native;
-pub(crate) use native::{Budget, managed_sources, read_document};
-#[cfg(target_os = "macos")]
-pub(crate) use native::plist_json;
+pub(crate) use native::{
+    Budget, LocalSources, harmless_setting, local_sources, managed_documents,
+    managed_fixture, managed_sources, registry_documents,
+    read_document,
+};
 #[cfg(test)]
 pub(crate) use native::registry_text;
 mod paths;
@@ -12,6 +14,7 @@ mod preview;
 mod tests;
 mod transaction;
 
+use crate::system::policy::LocalOnly;
 use crate::rules::run_rules::TRUST_MESSAGE_MALFORMED_TOKEN;
 use crate::screening::user_cli::screen::Screen;
 use crate::{
@@ -80,6 +83,11 @@ pub(crate) struct Request {
     action: Action,
     deadline_seconds: f64,
     maintenance_window: bool,
+    /// Read by the stdin reader.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
@@ -320,6 +328,7 @@ pub(crate) async fn run(
     request: Option<Request>,
     stop: &Stop,
     start: Instant,
+    local_only: LocalOnly,
 ) -> Value {
     #[cfg(test)]
     if let Ok(Some(mut fixture)) = tests::ROUTE.try_with(|route| route.borrow_mut().take()) {
@@ -337,7 +346,7 @@ pub(crate) async fn run(
     let mut progress = Progress::new();
     let result = match (validate(&id, request), platform::current()) {
         (Ok(request), Some(platform)) => {
-            native::run(&request, id.provider, platform, stop, start, &mut progress).await
+            native::run(&request, id.provider, platform, (stop, local_only), start, &mut progress).await
         }
         (Err(problem), _) => Err(problem),
         (_, None) => Err(UNQUALIFIED),

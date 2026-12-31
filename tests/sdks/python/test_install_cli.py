@@ -13,6 +13,7 @@ from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client
+from agent_subprocess._codec.errors import WireError
 from agent_subprocess._install import availability
 
 _ID = UUID(int=1)
@@ -20,6 +21,14 @@ _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": C
 
 
 class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+    def test_a_reason_this_sdk_does_not_know_is_refused(self):
+        # An SDK from before a reason, such as `local_only`, fails closed like this.
+        facts = {"reason": "a_later_reason", "setup_url": "https://developers.openai.com/codex/cli/",
+                 "source": None, "remedy": "manual_install"}
+        with self.assertRaises(WireError):
+            availability("codex", facts)
+        self.assertEqual(availability("codex", {**facts, "reason": "local_only"}).reason, "local_only")
+
     async def test_package_managed_refusal_has_manual_setup(self):
         setup = "https://developers.openai.com/codex/cli/"
         reason = "package_managed_installation"

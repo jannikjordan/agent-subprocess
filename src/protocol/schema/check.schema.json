@@ -11,6 +11,8 @@
     "id": {"$ref": "common.schema.json#/$defs/run_id"},
     "operation": {"enum": ["run", "open_session"]},
     "selection": {"type": "object"},
+    "local_only": {"type": "boolean"},
+    "require_local_only": {"type": "boolean"},
     "executable": {
       "description": "The launcher as the checked request will carry it. Only the debug test seam reads it: a release core answers alike with or without it, and no check opens or resolves the path.",
       "$ref": "common.schema.json#/$defs/executable"

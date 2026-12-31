@@ -2640,7 +2640,9 @@ fn expected_skip(case: &Value, release: bool) -> Option<String> {
 /// The features a build of this kind must list, from the shared list
 /// rather than the core under test.
 fn expected_features(release: bool) -> Vec<String> {
-    expected_features_of(if release { "release" } else { "debug" })
+    let mut features = expected_features_of(if release { "release" } else { "debug" });
+    features.extend(expected_features_of("optional"));
+    features
 }
 
 fn expected_features_of(key: &str) -> Vec<String> {

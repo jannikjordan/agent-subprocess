@@ -3,6 +3,7 @@ use crate::install::compat::{HelpCache, Installation};
 use crate::base::failure::{Error, Failure, Result};
 use crate::rules::run_rules::table;
 use crate::run::operation;
+use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::{self, Writer};
 use crate::providers::Provider;
@@ -105,6 +106,7 @@ impl Request {
             "method",
             "deadline_seconds",
             "executable",
+            "local_only", "require_local_only", // read by the stdin reader
             "include_identity",
         ];
         if !frame.keys().all(|key| keys.contains(&key.as_str())) {
@@ -317,6 +319,7 @@ pub(crate) async fn run(
     stop: &Stop,
     start: Instant,
     codes: Codes,
+    local_only: LocalOnly,
 ) {
     let events = Event {
         identity: &id,
@@ -348,12 +351,13 @@ pub(crate) async fn run(
                         &events,
                         deadline,
                         &mut snapshot,
-                        &mut cancellation,
+                        (&mut cancellation, local_only),
                     )
                     .await
                 }
                 Provider::Claude => {
-                    claude::execute(&id, request, &events, deadline, &mut snapshot, &codes).await
+                    let given = (&codes, local_only);
+                    claude::execute(&id, request, &events, deadline, &mut snapshot, given).await
                 }
             }
         }
@@ -404,6 +408,7 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 }
 
 mod address;
+mod admitted;
 mod claude;
 mod codex;
 pub(crate) mod public;
@@ -455,7 +460,7 @@ async fn select<'a, T>(
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
-    detected: &mut Detection,
+    (detected, local_only): (&mut Detection, LocalOnly),
     mut qualify: impl AsyncFnMut(Installation<'a>, Instant) -> Result<T>,
 ) -> Result<T> {
     let platform = operation::check_platform()?;
@@ -500,7 +505,8 @@ async fn select<'a, T>(
                 stop,
                 candidate_deadline,
                 HelpCache::default(),
-            );
+            )
+            .local_only(local_only);
             let (version, failure) = installation.auth_version(minimum(provider)).await?;
             facts.version = version;
             if let Some(failure) = failure {
@@ -581,14 +587,13 @@ pub(crate) async fn inventory(
     gui_facts: bool,
     info: &mut operation::ProviderInfo,
     executable: Option<&[String]>,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
 ) {
     match info.provider {
-        Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
-        Provider::Claude => {
-            claude::inventory(sign_in, gui_facts, info, executable, stop, deadline).await
-        }
+        Provider::Codex => codex::inventory(info, (executable, local_only), stop, deadline).await,
+        Provider::Claude => claude::inventory(sign_in, gui_facts, info, (executable, local_only), stop, deadline).await,
     }
 }
 

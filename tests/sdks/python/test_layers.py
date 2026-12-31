@@ -22,7 +22,7 @@ LAYERS = (
     "_install _update _trust _auth _transport.decision _transport.locate _transport.spawn _transport.exit_watch",
     "_operations.requests", "_transport.startup _transport.check_stage", "_transport.core_process",
     "_transport.flow _transport.lifecycle _transport.launch _transport.handshake _transport.reader _transport.deciding",
-    "_transport.core_transport", "_run_check", "_status", "_session_queue", "_session_api", "_client",
+    "_transport.core_transport", "_run_check", "_status _local_only", "_session_queue", "_session_api", "_client",
 )
 UPWARD = """
 _auth:AuthSession -> _transport.core_transport

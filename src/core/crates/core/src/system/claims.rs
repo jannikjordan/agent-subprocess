@@ -1,11 +1,18 @@
 //! Exclusive writer claims shared by persistent runs and interactive sessions.
 
+mod entry;
+mod namespace;
 pub(crate) mod sha256;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use entry::StartedChat;
+pub(crate) use namespace::open_claim;
+use namespace::{claim_directory_in, namespace_paths};
+#[cfg(test)]
+use namespace::open_claim_in;
 #[cfg(unix)]
 pub(crate) use unix::Namespace;
 #[cfg(target_os = "macos")]
@@ -22,7 +29,7 @@ use crate::system::process::{self, Stop};
 use crate::providers::{Provider, is_session_id};
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
 
@@ -63,6 +70,9 @@ impl Drop for LockedFile {
 pub(crate) struct Claim {
     file: LockedFile,
     id: String,
+    /// The name of this chat's entry of "local calls only", from the account
+    /// folder's identity that the claim was taken with.
+    entry: String,
 }
 
 impl Claim {
@@ -77,9 +87,7 @@ impl Claim {
         if id == Some(self.id.as_str()) {
             Ok(())
         } else {
-            Err(Failure::protocol(
-                "The provider reported a different session ID.",
-            ))
+            Err(other_session())
         }
     }
 
@@ -287,9 +295,32 @@ impl Store {
         Ok(claim)
     }
 
+    /// Claim a chat that a run or a chat without the mode goes on with, and
+    /// remove its entry: the mode can no longer vouch for it.
+    pub(crate) async fn claim_without_mode(
+        &self,
+        id: &str,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> crate::base::failure::Result<Claim> {
+        let store = self.clone();
+        let claim = self
+            .lookup(id, true, stop, deadline, move |claim, check| {
+                store.forget(&claim)?;
+                recheck(claim, check)
+            })
+            .await?;
+        if let Err(failure) = check_claim(stop, false, deadline) {
+            Claim::release(Some(claim))?;
+            return Err(failure.into());
+        }
+        Ok(claim)
+    }
+
     /// Acquire a writer claim that `keep` owns from the moment it is locked. A
     /// cancel or deadline then still fails, and the claim is released by its
-    /// owner, after the process has ended.
+    /// owner, after the process has ended. Only chats use this, and they never
+    /// run in the mode: the entry goes first, while the worker holds the claim.
     pub(crate) async fn claim_into(
         &self,
         id: &str,
@@ -297,9 +328,11 @@ impl Store {
         deadline: Instant,
         keep: impl FnOnce(Claim) + Send + 'static,
     ) -> crate::base::failure::Result<()> {
-        self.lookup(id, false, stop, deadline, |claim, _| {
+        let store = self.clone();
+        self.lookup(id, false, stop, deadline, move |claim, _| {
+            let forgotten = store.forget(&claim);
             keep(claim);
-            Ok(())
+            forgotten
         })
         .await?;
         Ok(check_claim(stop, false, deadline)?)
@@ -370,7 +403,9 @@ impl Store {
         let file = open().map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
         crate::base::hooks::exit_gate("session-claim-file-open");
-        try_claim(file, id, check)
+        let mut claim = try_claim(file, id, check)?;
+        claim.entry = entry::name(self.provider, &binding.identity, id);
+        Ok(claim)
     }
 }
 
@@ -402,6 +437,11 @@ pub(crate) async fn auth_mutation(
             }
             // Claude can create an explicit store on first login. The provider
             // claim also excludes other auth mutations while it has no identity.
+            // Parallel tests would otherwise share the account's one lock.
+            #[cfg(test)]
+            if let Some(base) = &store.test_namespace {
+                return lock_auth_keys(&keys, |key| open_claim_in(base.clone(), base, key));
+            }
             lock_auth_keys(&keys, open_claim)
         },
     );
@@ -496,6 +536,7 @@ fn try_claim(
         Ok(file) => Ok(Claim {
             file,
             id: id.into(),
+            entry: String::new(),
         }),
         Err(TryLockError::WouldBlock) => {
             check()?;
@@ -556,6 +597,11 @@ fn resolve_error(error: io::Error, provider: Provider, resume: bool) -> Failure 
     }
 }
 
+/// The failure of a record that names another session than the one that counts.
+pub(crate) fn other_session() -> Failure {
+    Failure::protocol("The provider reported a different session ID.")
+}
+
 fn store_changed() -> Failure {
     Failure::new("core_error", "The provider's session store changed.")
 }
@@ -591,61 +637,18 @@ fn namespace_error() -> Failure {
     claim_error()
 }
 
-fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
-    #[cfg(all(debug_assertions, target_os = "linux"))]
-    if let Some(home) = crate::base::hooks::get(crate::base::hooks::CLAIM_ACCOUNT_HOME) {
-        return Namespace::home_paths(PathBuf::from(home));
-    }
-    #[cfg(debug_assertions)]
-    if let Some(path) = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from) {
-        return Some((path.clone(), path));
-    }
-    Namespace::account_paths()
-}
-
-pub(crate) fn open_claim(key: &str) -> io::Result<File> {
-    let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
-    open_claim_in(anchor, &base, key)
-}
-
-fn open_claim_in(mut anchor: PathBuf, base: &std::path::Path, key: &str) -> io::Result<File> {
-    let relative = base
-        .strip_prefix(&anchor)
-        .map_err(|_| io::ErrorKind::PermissionDenied)?;
-    let security = Namespace::new()?;
-    security.verify_directory(&anchor, false)?;
-    for part in relative.components().chain(
-        CLAIM_DIRECTORY_COMPONENTS
-            .into_iter()
-            .map(|name| Component::Normal(name.as_ref())),
-    ) {
-        let Component::Normal(name) = part else {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        };
-        anchor.push(name);
-        let private = !base.starts_with(&anchor);
-        match security.verify_directory(&anchor, private) {
-            Ok(()) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        match security.create_directory(&anchor) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        security.verify_directory(&anchor, private)?;
-    }
-    security.open_file(&anchor.join(key))
-}
-
 fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
+    format!("{}.lock", session_key(provider, store, id))
+}
+
+/// The name of one native session in one store.
+fn session_key(provider: Provider, store: &Identity, id: &str) -> String {
     let mut bytes = provider.name().as_bytes().to_vec();
     bytes.push(0);
     bytes.extend_from_slice(&store.0.to_le_bytes());
     bytes.extend_from_slice(&store.1.to_le_bytes());
     bytes.extend_from_slice(id.as_bytes());
-    format!("{}.lock", sha256::hex(bytes))
+    sha256::hex(bytes)
 }
 
 #[cfg(test)]
@@ -798,6 +801,7 @@ mod tests {
         let mut claim = Claim {
             file: LockedFile::try_lock(writer).unwrap(),
             id: String::new(),
+            entry: String::new(),
         };
         claim.unlock().unwrap();
         fs::OpenOptions::new()

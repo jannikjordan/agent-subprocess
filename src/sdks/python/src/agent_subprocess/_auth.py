@@ -332,7 +332,7 @@ class AuthSession:
 
     def __init__(self, core: "CoreLocation", provider: Provider, action: AuthAction,
                  method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None,
-                 include_identity: bool = False):
+                 include_identity: bool = False, wishes: tuple[str, ...] = ()):
         from ._transport.core_transport import CoreTransport
 
         self._deadline = asyncio.get_running_loop().time() + seconds
@@ -340,7 +340,7 @@ class AuthSession:
         self._accept_challenges = True
         self._transport = CoreTransport(
             core, AuthOperation(uuid4().hex, provider, action, method, seconds, executable, include_identity),
-            self._receive, on_settled=self._finished,
+            self._receive, on_settled=self._finished, wishes=wishes,
         )
         self._consumer = False
         # One per written code, in the order the core answers them.

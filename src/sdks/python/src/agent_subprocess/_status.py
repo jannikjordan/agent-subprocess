@@ -140,6 +140,7 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
             # A value built by hand has no inventory, so no core advertised anything for it.
             "core_features": list(features) if inventory is not None else [],
             "requested_operation": None if inventory is None else inventory.requested,
+            **({} if origin is None else dict.fromkeys(origin.wishes, True)),
         }
         return _encode(frame), StatusFrames(request_id)
 

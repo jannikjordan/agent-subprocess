@@ -63,6 +63,11 @@ def append(path, row):
         os.close(descriptor)
 
 
+def rows(path):
+    """The lines `append` wrote; none before the first one."""
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines()] if path.exists() else []
+
+
 def serve(log, mode):
     """Speak MCP on stdio and log each call that reaches the app."""
     if mode == "startup_crash":

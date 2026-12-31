@@ -11,8 +11,8 @@ use tokio::time::Instant;
 #[cfg(test)]
 use super::TEST_SPAWN_REPLY_DELAY;
 use super::{
-    AUTH_VERIFICATION_UNSAFE, CHECK_RUN_ARGUMENTS, Child, CleanupNotice, GRACE, InputGate, Spec,
-    StartFailure, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, sys,
+    AUTH_VERIFICATION_UNSAFE, CHECK_RUN_ARGUMENTS, Child, CleanupNotice, GRACE, Spec,
+    StartFailure, StartGate, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, sys,
 };
 
 type SpawnRequest = (
@@ -20,7 +20,7 @@ type SpawnRequest = (
     StdioMode,
     Stop,
     Instant,
-    Option<InputGate>,
+    StartGate,
     oneshot::Sender<Result<Child>>,
 );
 
@@ -48,7 +48,7 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
                     Err(Failure::cancelled().into())
                 } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
                     Err(Failure::timeout().into())
-                } else if let Some(Err(failure)) = gate.map(|mut gate| gate()) {
+                } else if let Err(failure) = gate.ask() {
                     Err(failure.into())
                 } else {
                     sys::spawn(&spec, mode)
@@ -90,12 +90,18 @@ pub(crate) fn start_test_spawner() {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// How many processes of this task started behind a check.
+    pub(crate) static TEST_CHECKED_STARTS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
 fn request_spawn(
     spec: Spec,
     mode: StdioMode,
     stop: Stop,
     deadline: Instant,
-    gate: Option<InputGate>,
+    gate: StartGate,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
     let spawner = SPAWNER
@@ -117,7 +123,7 @@ pub(super) async fn start(
     deadline: Instant,
     mode: StdioMode,
     notice: Option<&CleanupNotice<'_>>,
-    gate: Option<InputGate>,
+    gate: StartGate,
 ) -> std::result::Result<Child, StartFailure> {
     let report_spawn = || {
         let primary = if stop.is_set() {
@@ -171,7 +177,7 @@ pub(super) async fn spawn_contained_with_status(
     deadline: Instant,
     mode: StdioMode,
     unconfirmed: Option<&(dyn Fn() + Sync)>,
-    gate: Option<InputGate>,
+    gate: StartGate,
 ) -> std::result::Result<Child, StartFailure> {
     let missing_confirmation = || {
         if mode == StdioMode::GuiAuth {
@@ -187,6 +193,8 @@ pub(super) async fn spawn_contained_with_status(
     let delay = TEST_SPAWN_REPLY_DELAY.try_with(|(label, ready, permit)| {
         (*label == spec.label).then(|| (ready.clone(), permit.clone()))
     }).ok().flatten();
+    #[cfg(test)]
+    let checked = !gate.is_open();
     let reply = request_spawn(spec, mode, stop.clone(), deadline, gate)
         .map_err(StartFailure::before_spawn)?;
     let spawn = async {
@@ -200,7 +208,13 @@ pub(super) async fn spawn_contained_with_status(
     };
     tokio::pin!(spawn);
     match before_stop(&mut spawn, stop, deadline).await {
-        Ok(Ok(Ok(child))) => Ok(child),
+        Ok(Ok(Ok(child))) => {
+            #[cfg(test)]
+            if checked {
+                let _ = TEST_CHECKED_STARTS.try_with(|starts| starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            }
+            Ok(child)
+        }
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
         Ok(Err(_)) => Err(missing_confirmation()),
         Err(failure) => {

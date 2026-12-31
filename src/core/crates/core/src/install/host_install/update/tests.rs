@@ -15,7 +15,7 @@ async fn custom_executables_and_invalid_requests_stop_before_any_work() {
         let Inbound::CliUpdate(id, request) = protocol::parse_frame(&request(fields), true) else {
             panic!("attributable request");
         };
-        run(id, request, &stop, Instant::now()).await
+        run(id, request, &stop, Instant::now(), crate::system::policy::LocalOnly::Off).await
     };
     for action in ["check", "update"] {
         let report = answer(&format!(r#","action":"{action}","custom_executable":true"#)).await;
@@ -182,6 +182,10 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
         "cli_missing",
         "installer_verification_failed",
         "installer_unavailable",
+        // The admission ends either action with these, before its first stage.
+        "local_only_required",
+        "local_only_refused",
+        "policy_invalid",
     ];
     // A check takes no claim and runs no updater, so it cannot find one taken,
     // fail to execute or mismatch. An update reads no release host, so only a
@@ -244,7 +248,8 @@ fn members_before_failure(action: &str, code: &str) -> Vec<&'static [&'static st
     const CHECKED: &[&str] = &["installed", "available_version", "update_available"];
     const SELECTED: &[&str] = &["before", "after", "selected", "remedy"];
     match (action, code) {
-        (_, "installer_busy") | ("update", "cli_missing") => vec![&[]],
+        (_, "installer_busy" | "local_only_required" | "local_only_refused" | "policy_invalid")
+        | ("update", "cli_missing") => vec![&[]],
         // A check that names a reason succeeds, so only the caller's stop can
         // still end it.
         ("check", "cancelled" | "invalid_request") => vec![
@@ -309,7 +314,7 @@ async fn an_unreadable_request_names_no_action_and_no_reason() {
         run_id: "r1".into(),
         provider: Provider::Codex,
     };
-    let result = run(id, None, &stop, Instant::now()).await;
+    let result = run(id, None, &stop, Instant::now(), crate::system::policy::LocalOnly::Off).await;
     assert_eq!(result["error"]["code"], "invalid_request");
     assert!(result.get("action").is_none() && result["error"].get("reason").is_none());
     assert!(validator.is_valid(&json!({"type": "finished", "cli_update": result})));

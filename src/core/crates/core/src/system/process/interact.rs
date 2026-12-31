@@ -5,6 +5,7 @@ use crate::base::hooks;
 use crate::base::time::at;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
@@ -29,14 +30,17 @@ use super::{
 /// phase.
 pub(super) async fn interact(
     child: &mut Child,
-    invocation: Invocation<'_>,
+    (invocation, opened): (Invocation<'_>, Option<Arc<AtomicBool>>),
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Exit> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (sender, receiver) = mpsc::unbounded_channel();
-    let _ = sender.send(Input::Data(invocation.input));
+    let _ = sender.send(match opened {
+        Some(written) => Input::Announced(invocation.input, written),
+        None => Input::Data(invocation.input),
+    });
     if !invocation.interactive {
         let _ = sender.send(Input::Close);
     }

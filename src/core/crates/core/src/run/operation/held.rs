@@ -1,7 +1,12 @@
 //! Turns whose prompt waits until the CLI is ready for it: it has kept every
 //! image, or its usage passes the guard. Each takes the settled checks.
 
+use crate::system::process::StartGate;
 use crate::account::auth::AuthSource;
+use crate::account::local_only::admit_start;
+use crate::providers::claude_session::guarded::Hold;
+use crate::providers::claude_session::proof::Proof;
+use crate::system::policy::LocalOnly;
 use crate::account::auth::guard::probe_failed;
 use crate::base::failure::{Error, Failure, Result};
 use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, codex_app_server};
@@ -11,12 +16,14 @@ use crate::system::process::{
     CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
 };
 use crate::wire::protocol::RunEvent;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use super::Run;
-use super::admission::{OwnUsage, Readings, Settled};
+use super::admission::{Readings, Settled};
+use super::execute::{run_record, settle_plain};
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -24,6 +31,10 @@ use super::outcome::{FailureOrder, generation_run_result, image_run_result, sett
 trait HeldPrompt: Send {
     /// The input that opens the CLI, without the prompt.
     fn start(&self) -> Vec<u8>;
+    /// Set once the opening input is written completely. A proof asks for it.
+    fn opening(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
     fn records(&self) -> RecordMode;
     /// Whether the prompt was sent.
     fn released(&self) -> bool;
@@ -112,6 +123,10 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
         Self::start()
     }
 
+    fn opening(&self) -> Option<Arc<AtomicBool>> {
+        self.opening()
+    }
+
     fn records(&self) -> RecordMode {
         RecordMode::StrictJson
     }
@@ -125,7 +140,8 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
     }
 
     fn unsettled(&self, run: Run<'_>, _: &Decoder, primary: Option<&Failure>, _: Option<&Exit>, readings: &Readings) {
-        if !self.released() {
+        // The cleanup report belongs to the usage guard.
+        if self.guards_usage() && !self.released() {
             let readings = readings.lock().unwrap().clone();
             run.cleanup.probe_unsettled(primary.cloned().unwrap_or_else(probe_failed), readings);
         }
@@ -137,7 +153,7 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
 async fn run_held<H: HeldPrompt>(
     run: Run<'_>,
     held: &mut H,
-    (argv, cwd): (&[OsString], &Path),
+    (argv, cwd, gate): (&[OsString], &Path, StartGate),
     state: &mut RunState<'_>,
     on_started: Option<&mut dyn FnMut()>,
     readings: &Readings,
@@ -152,6 +168,7 @@ async fn run_held<H: HeldPrompt>(
         records: held.records(),
         label: hook_label!("run"),
     };
+    let opened = held.opening();
     let turn = Mutex::new((held, state));
     let mut on_record = |line: &[u8]| {
         let mut turn = turn.lock().unwrap();
@@ -164,14 +181,14 @@ async fn run_held<H: HeldPrompt>(
     };
     let (hold, held_stop) = crate::system::process::stop_channel();
     let child = Box::pin(crate::system::process::run_child_with_settlement(
-        invocation, &mut on_record, &held_stop, deadline, on_started, &settle,
+        (invocation, gate, opened), &mut on_record, &held_stop, deadline, on_started, &settle,
     ));
     image_input::within_acceptance(child, || turn.lock().unwrap().0.expire(), hold, stop).await
 }
 
 /// The last check before a held prompt is written: no stop, no timeout, and
 /// readings that still pass the guard.
-fn admit_prompt(
+pub(super) fn admit_prompt(
     run: Run<'_>,
     settled: Settled,
 ) -> (Vec<OsString>, impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
@@ -198,7 +215,10 @@ async fn run_image_turn<H: HeldPrompt>(
 ) -> (H, Result<Exit>) {
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let exit = run_held(run, &mut held, command, state, Some(&mut started), readings, record).await;
+    // The mode takes no images.
+    let gate = StartGate::never_in_local_only(run.local_only, "This image run");
+    let (argv, cwd) = command;
+    let exit = run_held(run, &mut held, (argv, cwd, gate), state, Some(&mut started), readings, record).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     let exit = exit.map_err(|error| {
         error.code().and_then(|code| held.limited(code, &state.decoder, run.stop)).map_or(error, Into::into)
@@ -261,7 +281,7 @@ pub(super) async fn send_generation(
         generation_run_result(&state.decoder, held.released(), &exit?)?;
         held.route.outcome(staging.is_some())?;
         let paths = staging.as_ref().map(Staging::paths).unwrap_or_default();
-        validator::validate_outputs(&paths, probe, stop, deadline)
+        validator::validate_outputs(&paths, probe, run.local_only, stop, deadline)
             .await
             .map_err(|failure| match failure.code {
                 "cancelled" | "timeout" => failure,
@@ -276,25 +296,40 @@ pub(super) async fn send_generation(
     checked
 }
 
-/// Run a Claude prompt that its own process holds until the usage guard passes.
-/// The started event follows the delivery of the prompt, not the process start.
-pub(super) async fn send_own_usage(
+/// Run a Claude prompt that its own process holds until the usage guard
+/// passes, until it proved "local calls only", or both. The started event
+/// follows the delivery of the prompt, not the process start.
+pub(super) async fn send_held(
     run: Run<'_>,
-    proof: OwnUsage,
+    (command, hold, readings): (Vec<OsString>, Hold, Readings),
     cwd: &Path,
     state: &mut RunState<'_>,
 ) -> Result<()> {
-    let (command, policy) = proof.into_parts();
-    let readings = Arc::clone(&policy.readings);
-    let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
-    let env = claude_session::guarded::environment(restricted_environment());
+    let Run { stop, deadline, local_only, .. } = run;
+    let usage = matches!(hold, Hold::Usage(_));
+    let proof = (local_only != LocalOnly::Off).then(|| Proof::local_only(&command));
+    let proving = proof.is_some();
+    let unproven = proof.as_ref().map(Proof::unproven);
+    let admitted = admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
+    // The chat of the mode is checked at the same place, right before the
+    // process: on the spawner thread, so that nothing comes between.
+    let gate = match state.chat.clone() {
+        Some(chat) => admitted.and(Box::new(move || chat.confirm())),
+        None => admitted,
+    };
+    let mut held = claude_session::guarded::GuardedTurn::new(hold, proof, &run.request.prompt);
+    let env = if usage {
+        claude_session::guarded::environment(restricted_environment())
+    } else {
+        restricted_environment()
+    };
     let writer = state.writer.clone();
-    let turn = run_held(run, &mut held, (&command, cwd), state, None, &readings, |held, line, state| {
+    let turn = run_held(run, &mut held, (&command, cwd, gate), state, None, &readings, |held, line, state| {
         let writer = writer.clone();
         held.record(
             line,
             move || writer.event(RunEvent::Plain(EventKind::Started, None)),
-            |line| state.record(line),
+            |line| run_record(state, line, stop, deadline),
         )
     });
     let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
@@ -302,16 +337,43 @@ pub(super) async fn send_own_usage(
     if held.verified() {
         state.auth_source = Some(AuthSource::Subscription);
     }
-    if held.expired() {
-        return Err(probe_failed().into());
+    // A refusal that contradicts the proof stands as it is: it takes a resumed
+    // chat's entry away, and it names the rule.
+    let contradicted = matches!(&exit, Err(crate::base::failure::Error::Fail(failure))
+        if failure.contradicts_the_proof());
+    if held.expired() && !contradicted {
+        return Err(unproven.unwrap_or_else(probe_failed).into());
     }
     let exit = exit?;
     if !held.released() {
-        return Err(probe_failed().into());
+        return Err(unproven.unwrap_or_else(probe_failed).into());
     }
-    if let Some(failure) = exit.incomplete() {
+    if let Some(failure) = cut_short(&exit, usage || proving) {
         return Err(failure.into());
+    }
+    if !usage {
+        return settle_plain(run, state, exit).await;
     }
     settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
         .map_err(Into::into)
+}
+
+/// A monitored or proven run needs complete output: a later record can contradict.
+fn cut_short(exit: &Exit, monitored: bool) -> Option<crate::base::failure::Failure> {
+    exit.incomplete().filter(|_| monitored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::process::Output;
+
+    #[test]
+    fn a_monitored_run_takes_no_incomplete_output() {
+        for (output, complete) in [(Output::Complete, true), (Output::CutOff, false), (Output::LeftOpen, false)] {
+            let exit = Exit { code: 0, stderr: String::new(), output };
+            assert_eq!(cut_short(&exit, true).is_none(), complete, "{output:?}");
+            assert!(cut_short(&exit, false).is_none(), "{output:?}");
+        }
+    }
 }

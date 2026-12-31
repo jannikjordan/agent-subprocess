@@ -6,6 +6,7 @@ use crate::install::discovery;
 use crate::providers::{Decoder, Launch, Provider, claude_session};
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::platform::{self, Platform};
+use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, check_deadline, command, restricted_environment};
 use crate::wire::protocol::{RunFrame, Writer};
 use std::path::Path;
@@ -25,13 +26,16 @@ mod inventory;
 mod outcome;
 mod probe;
 mod record;
+mod resume;
 mod request;
 
 use admission::new_admission;
 use execute::execute;
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use inventory::provider_info_for;
-pub use inventory::{ProviderInfo, finish_inventory, inventory, invalid_inventory};
+pub(crate) use inventory::inventory;
+pub(crate) use inventory::failed_inventory;
+pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 pub use outcome::RunOutcome;
 use record::RunState;
@@ -99,6 +103,7 @@ struct Run<'a> {
     stop: &'a Stop,
     deadline: Instant,
     cleanup: &'a RunCleanup<'a>,
+    local_only: LocalOnly,
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.
@@ -118,12 +123,20 @@ pub(crate) fn is_python_space(character: char) -> bool {
 
 pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env = restricted_environment();
+    isolate_profile(&mut env, profiles);
+    env
+}
+
+/// Point Claude at an empty Anthropic profile.
+pub(crate) fn isolate_profile(
+    env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    profiles: &ProfileDirectory,
+) {
     env.retain(|(key, _)| {
         !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
             && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
     });
     env.push(("ANTHROPIC_CONFIG_DIR".into(), profiles.path().as_os_str().into()));
-    env
 }
 
 #[cfg(test)]
@@ -151,6 +164,7 @@ pub(crate) async fn find_installation<'a>(
         platform,
         executable,
         (launches, HelpCache::default()),
+        LocalOnly::Off,
         cwd,
         stop,
         deadline,
@@ -167,11 +181,14 @@ pub(crate) async fn select_installation<'a>(
     platform: Platform,
     executable: Option<&[String]>,
     (launches, help): (&[&Launch], HelpCache),
+    local_only: LocalOnly,
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline, help.clone());
+    let candidate = |argv| {
+        Installation::new(provider, argv, cwd, stop, deadline, help.clone()).local_only(local_only)
+    };
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -279,7 +296,13 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
 }
 
 /// Run one provider session and return its outcome.
-pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Instant) -> RunOutcome {
+pub(crate) async fn run(
+    request: RunFrame,
+    writer: &Writer,
+    stop: &Stop,
+    deadline: Instant,
+    local_only: LocalOnly,
+) -> RunOutcome {
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
     } else {
@@ -287,7 +310,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
-            .persistent(request.persistent, request.resume_session_id.as_deref())
+            .persistent(request.persistent, request.resume_session_id.as_deref()).one_session(local_only != LocalOnly::Off)
             .collect_usage(request.run_usage)
             .expect_max_turns(request.max_turns),
         answer_bytes: 0,
@@ -295,6 +318,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         inventory_events: request.inventory_events,
         writer,
         claim: None,
+        chat: None,
         schema: None,
         private_file: None,
         structured_output: None,
@@ -310,7 +334,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
     let cleanup = RunCleanup::new(writer, &request.run_id, request.provider, stop);
-    let run = Run { request: &request, stop, deadline, cleanup: &cleanup };
+    let run = Run { request: &request, stop, deadline, cleanup: &cleanup, local_only };
     let execution = async {
         check_deadline(deadline)?;
         let image_route = new_admission(&request)?;
@@ -325,6 +349,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
         let mut env = crate::system::process::CHILD_ENVIRONMENT
             .sync_scope(folder.environment.clone(), || isolated_claude_environment(profiles));
+        crate::providers::restrict_environment(&mut env, local_only);
         if image_route.is_some() {
             let (name, value) = claude_session::images::NO_COMPACTION;
             env.push((name.into(), value.into()));
@@ -356,6 +381,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
+        chat: state.chat,
         private_file: state.private_file,
         claude_profile_directory,
         app_tools: request.app_tools.is_some(),
@@ -2001,6 +2027,7 @@ mod schema_tests {
             inventory_events: false,
             writer: &Writer::new(),
             claim: None,
+            chat: None,
             schema: None,
             private_file: None,
             structured_output: None,
@@ -3680,14 +3707,14 @@ mod report_tests {
         crate::system::process::start_test_spawner();
         let (_handle, stop) = crate::system::process::stop_channel();
         let exit = run_child(
-            Invocation {
+            (Invocation {
                 argv: &argv,
                 cwd: root.path(),
                 input: Vec::new(),
                 interactive: false,
                 records: crate::system::process::RecordMode::Json,
                 label: "run",
-            },
+            }, crate::system::process::StartGate::off()),
             &mut |record: &[u8]| seen.read(&mut decoder, record),
             &stop,
             Instant::now() + Duration::from_secs(10),
@@ -4444,14 +4471,14 @@ mod report_tests {
         let (_handle, stop) = crate::system::process::stop_channel();
         let run = async |argv: &[std::ffi::OsString]| {
             run_child(
-                Invocation {
+                (Invocation {
                     argv,
                     cwd,
                     input: b"Synthetic prompt".to_vec(),
                     interactive: false,
                     records: crate::system::process::RecordMode::Json,
                     label: "run",
-                },
+                }, crate::system::process::StartGate::off()),
                 &mut |_| Ok(Reply::Nothing),
                 &stop,
                 Instant::now() + Duration::from_secs(10),

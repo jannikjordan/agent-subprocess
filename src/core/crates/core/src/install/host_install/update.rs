@@ -1,5 +1,6 @@
 //! Report and run the CLI's own update for the two official layouts.
 
+use crate::system::policy::LocalOnly;
 use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
 use crate::install::compat::{self, HelpCache, Installation};
@@ -43,6 +44,21 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Read by the stdin reader.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
+}
+
+impl Request {
+    /// The action the result of a refused request echoes.
+    pub(crate) fn refused(&self, id: &protocol::RunIdentity, failure: &Failure) -> Value {
+        json!({
+            "operation_id": id.run_id, "provider": id.provider.name(), "action": self.action,
+            "outcome": "error", "error": failure.to_json(),
+        })
+    }
 }
 
 pub(crate) async fn run(
@@ -50,6 +66,7 @@ pub(crate) async fn run(
     request: Option<Request>,
     stop: &Stop,
     start: Instant,
+    local_only: LocalOnly,
 ) -> Value {
     let mut result = json!({"operation_id": id.run_id, "provider": id.provider.name()});
     // A request the core cannot read ran no stage and names no action.
@@ -71,6 +88,7 @@ pub(crate) async fn run(
             provider: id.provider,
             stop,
             deadline,
+            local_only,
         };
         match request.action {
             Action::Check => operation.check(&mut result).await,
@@ -111,6 +129,7 @@ struct Operation<'a> {
     provider: Provider,
     stop: &'a Stop,
     deadline: Instant,
+    local_only: LocalOnly,
 }
 
 /// The account home and the CLI's effective configuration folder, both absolute.
@@ -185,6 +204,7 @@ impl Operation<'_> {
             env: verify::environment(&account.home),
             stop: self.stop,
             deadline: self.deadline,
+            local_only: self.local_only,
         };
         let bound = destination
             .fingerprint("update-bind", &ctx)
@@ -370,6 +390,7 @@ impl Operation<'_> {
                 env: verify::environment(home),
                 stop: self.stop,
                 deadline: self.deadline,
+                local_only: self.local_only,
             };
             let keep_interruption = |error| stage_failure(error, check_failed());
             #[cfg(any(target_os = "linux", windows))]
@@ -411,7 +432,7 @@ impl Operation<'_> {
             env,
             label: hook_label!("update-command"),
         };
-        verify::vendor_command(spec, self.stop, self.deadline).await
+        verify::vendor_command(spec, (self.stop, self.deadline, self.local_only)).await
     }
 }
 

@@ -29,6 +29,8 @@
     "auth_provider": "provider must be codex or claude.",
     "auth_method": "method must be browser, code, device, gui or terminal.",
     "include_identity": "include_identity must be a boolean.",
+    "local_only_options": "local_only and require_local_only must be booleans.",
+    "old_core_local_only": "The core is older than this SDK and has no local calls only. Update the core or remove the option.",
     "run_id": "The run ID must be 1 to 128 safe characters.",
     "session_ref": "The session reference must be 1 to 128 safe characters.",
     "command_id": "The command ID must be 1 to 128 safe characters.",
@@ -127,7 +129,10 @@
         "core_error",
         "session_not_found",
         "session_busy",
-        "agent_limit"
+        "agent_limit",
+        "local_only_required",
+        "local_only_refused",
+        "policy_invalid"
       ]
     },
     "native_tools": {

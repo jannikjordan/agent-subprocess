@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use shape::*;
 
 mod claude;
+pub(crate) use claude::starts_background_work;
 mod claude_result;
 mod codex;
 pub(super) mod codex_items;
@@ -64,6 +65,8 @@ pub struct Decoder {
     pub(crate) turn_cutoff: bool,
     app_tools: bool,
     native_web_search: bool,
+    /// "Local calls only": the checks of a native tool run hold for the whole run.
+    closed: bool,
     output_schema: bool,
     /// Claude refused the prompt as a command, so the run has no answer.
     refused: bool,
@@ -75,6 +78,8 @@ pub struct Decoder {
     started: bool,
     persistent: bool,
     resume: Option<String>,
+    /// Every record has to name the session of the start.
+    one_session: bool,
 }
 
 /// A member that counts only as text. Missing, null and any other type all
@@ -160,6 +165,7 @@ impl Decoder {
             turn_cutoff: false,
             app_tools: false,
             native_web_search: false,
+            closed: false,
             output_schema: false,
             refused: false,
             codex_authority: None,
@@ -169,6 +175,7 @@ impl Decoder {
             started: false,
             persistent: false,
             resume: None,
+            one_session: false,
         }
     }
 
@@ -180,6 +187,12 @@ impl Decoder {
             resume: resume.map(str::to_owned),
             ..self
         }
+    }
+
+    /// In "local calls only" the ID of the proven start is the only one.
+    pub(crate) fn one_session(mut self, enabled: bool) -> Self {
+        self.one_session = enabled;
+        self
     }
 
     pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
@@ -272,6 +285,15 @@ impl Decoder {
         self.native_web_search = true;
     }
 
+    pub(crate) fn require_closed(&mut self) {
+        self.closed = true;
+    }
+
+    /// Whether every record is held to the requested profile.
+    fn strict_profile(&self) -> bool {
+        self.native_web_search || self.closed
+    }
+
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
         self.decode_record(record, crate::run::operation::MAX_ANSWER_BYTES)
     }
@@ -290,6 +312,7 @@ impl Decoder {
         let native_tools = self.provider == Provider::Claude && self.native_web_search;
         let shape = match self.provider {
             _ if native_tools => &NATIVE_CLAUDE_EVENT,
+            Provider::Claude if self.closed => &CLOSED_CLAUDE_EVENT,
             _ if self.capped_answer.is_some() => &CAPPED_CLAUDE_EVENT,
             Provider::Codex if self.reports.is_some() || self.output_schema => &IDENTIFIED_CODEX_EVENT,
             Provider::Codex => &CODEX_EVENT,
@@ -311,7 +334,7 @@ impl Decoder {
                 ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
             ],
         };
-        let strict = native_tools || self.max_turns.is_some();
+        let strict = native_tools || self.closed || self.max_turns.is_some();
         let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
@@ -319,7 +342,7 @@ impl Decoder {
         let Some(kind) = event.str_at("type").map(str::to_owned) else {
             return Err(invalid_record());
         };
-        if native_tools
+        if (native_tools || self.closed)
             && !matches!(
                 kind.as_str(),
                 "system"
@@ -336,6 +359,9 @@ impl Decoder {
                 Some(&kind),
                 "unexpected_tool",
             ));
+        }
+        if self.provider == Provider::Claude && self.one_session {
+            self.check_session(&kind, &event)?;
         }
         if self.provider == Provider::Claude && kind == "assistant" {
             self.note_refused_command(&event);

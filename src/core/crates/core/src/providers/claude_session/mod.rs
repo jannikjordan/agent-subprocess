@@ -27,6 +27,7 @@ mod file_scope;
 pub(crate) mod guarded;
 mod handoff;
 pub(crate) mod images;
+pub(crate) mod proof;
 mod prompt;
 mod provider_turns;
 mod cli_lane;
@@ -40,6 +41,7 @@ mod verify;
 
 pub(crate) use command::{configured_requirements, requirements, requirements_for, supported};
 
+use crate::system::policy::LocalOnly;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
@@ -86,6 +88,7 @@ struct Claude {
     executable: Vec<OsString>,
     store: Store,
     policy: Option<configured::Policy>,
+    local_only: LocalOnly,
 }
 
 pub(crate) async fn prepare(
@@ -169,6 +172,7 @@ pub(crate) async fn prepare(
         executable: installation.argv,
         store,
         policy,
+        local_only: request.local_only,
     })
 }
 

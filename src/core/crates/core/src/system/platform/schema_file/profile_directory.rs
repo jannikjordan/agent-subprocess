@@ -1,4 +1,7 @@
 //! Private Anthropic profile roots held until restricted process settlement.
+//!
+//! The owner outlives the CLI that uses the root: a future drops the process it
+//! waits for before what was bound ahead of it.
 
 use super::{Access, Base, Kind, Namespace, Node, os, refused};
 use crate::base::failure::Failure;
@@ -10,11 +13,18 @@ const MARKER_NAME: &str = ".agent-subprocess-owner";
 const MARKER_CONTENT: &[u8] = b"agent-subprocess restricted Claude profile directory\n";
 const PROFILE_NAME: &str = "profiles";
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The only temporary base of this task, so that a test counts its own roots.
+    pub(crate) static TEST_PROFILE_BASE: PathBuf;
+}
+
 pub(crate) struct ProfileDirectory {
     security: Namespace,
     base: Base,
     root: Node,
-    marker: Node,
+    /// Taken by the removal, which is tried once.
+    marker: Option<Node>,
     path: PathBuf,
 }
 
@@ -99,7 +109,7 @@ impl ProfileDirectory {
             security,
             base,
             root,
-            marker,
+            marker: Some(marker),
             path,
         };
         if let Err(error) = os::create(
@@ -128,7 +138,8 @@ impl ProfileDirectory {
     }
 
     /// Remove only the pinned directory with its original ownership marker.
-    pub(crate) fn cleanup(self) -> Result<(), Failure> {
+    /// An owner that is dropped without this removes it the same way.
+    pub(crate) fn cleanup(mut self) -> Result<(), Failure> {
         self.remove(|| Ok(())).map_err(|_| {
             cleanup_diagnostic();
             Failure::new(
@@ -138,7 +149,8 @@ impl ProfileDirectory {
         })
     }
 
-    fn remove(self, before_delete: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fn remove(&mut self, before_delete: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let own = self.marker.take().ok_or_else(refused)?;
         self.base.verify(&self.security)?;
         let root_path = self.path.parent().ok_or_else(refused)?;
         let name = root_path.file_name().ok_or_else(refused)?;
@@ -158,7 +170,7 @@ impl ProfileDirectory {
             os::open_read_file(&root.handle, OsStr::new(MARKER_NAME))?,
             Kind::File,
         )?;
-        self.marker.require(&marker, Kind::File)?;
+        own.require(&marker, Kind::File)?;
         let mut contents = Vec::new();
         (&marker.handle)
             .take((MARKER_CONTENT.len() + 1) as u64)
@@ -168,9 +180,18 @@ impl ProfileDirectory {
         }
         // Close both marker handles before deletion on Windows.
         drop(marker);
-        drop(self.marker);
+        drop(own);
         before_delete()?;
         os::remove_tree(self.base.handle(), name, &root)
+    }
+}
+
+impl Drop for ProfileDirectory {
+    /// The way out of an early return or a dropped future.
+    fn drop(&mut self) {
+        if self.marker.is_some() && self.remove(|| Ok(())).is_err() {
+            cleanup_diagnostic();
+        }
     }
 }
 
@@ -179,6 +200,10 @@ fn random_name() -> std::ffi::OsString {
 }
 
 fn candidates() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Ok(base) = TEST_PROFILE_BASE.try_with(Clone::clone) {
+        return vec![base];
+    }
     let mut bases = Vec::new();
     #[cfg(debug_assertions)]
     bases.extend(["TMPDIR", "TEMP", "TMP"].into_iter().filter_map(|name| {
@@ -260,7 +285,7 @@ mod tests {
     fn cleanup_preserves_a_replacement_installed_after_validation() {
         let temp = TemporaryDirectory::for_test();
         let name = OsStr::new("owned");
-        let run = ProfileDirectory::create(temp.path(), name).unwrap();
+        let mut run = ProfileDirectory::create(temp.path(), name).unwrap();
         let nested = run.path().join("nested");
         fs::create_dir(&nested).unwrap();
         fs::write(nested.join("run-output"), b"owned").unwrap();
@@ -293,6 +318,25 @@ mod tests {
                 "cleanup must remove the original directory by handle"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_owner_removes_its_root_and_leaves_another() {
+        let temp = TemporaryDirectory::for_test();
+        let root_of = |run: &ProfileDirectory| run.path().parent().unwrap().to_owned();
+        let run = ProfileDirectory::create(temp.path(), OsStr::new("dropped")).unwrap();
+        let root = root_of(&run);
+        let waiting = async move {
+            let _run = run;
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(std::time::Duration::ZERO, waiting).await.is_err());
+        assert!(!root.exists());
+        let run = ProfileDirectory::create(temp.path(), OsStr::new("changed")).unwrap();
+        let root = root_of(&run);
+        fs::write(root.join(MARKER_NAME), b"changed").unwrap();
+        drop(run);
+        assert!(root.is_dir());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 mod codex_probe;
 
+use crate::system::policy::LocalOnly;
+use crate::system::process::StartGate;
 use super::*;
 pub(crate) use codex_probe::first_party_config;
 use codex_probe::{CodexProbe, CodexStep};
@@ -38,6 +40,7 @@ async fn settle_probe(
     argv: &[OsString],
     cwd: &Path,
     probe: &mut dyn ControlProbe,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::run::operation::RunCleanup<'_>,
@@ -52,7 +55,7 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let exit = run_probe(invocation, &mut reply, stop, deadline, cleanup, |_| None).await?;
+    let exit = run_probe((invocation, StartGate::never_in_local_only(local_only, "Codex usage")), &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -60,7 +63,7 @@ async fn settle_probe(
 }
 
 pub(super) async fn run_probe(
-    invocation: Invocation<'_>,
+    (invocation, gate): (Invocation<'_>, StartGate),
     collect: &mut dyn FnMut(&[u8]) -> std::result::Result<Reply, Failure>,
     stop: &Stop,
     deadline: Instant,
@@ -81,10 +84,9 @@ pub(super) async fn run_probe(
         };
         cleanup.probe_unsettled(failure, Vec::new());
     };
-    let outcome = run_child_with_settlement(
-        invocation, collect, stop, deadline, None, &report,
-    ).await;
-    let outcome = outcome.and_then(|exit| exit.complete());
+    let start = (invocation, gate, None);
+    let run = run_child_with_settlement(start, collect, stop, deadline, None, &report);
+    let outcome = run.await.and_then(|exit| exit.complete());
     let primary = match &outcome { Err(Error::Fail(failure)) => Some(failure), _ => None };
     while settle_orphans(deadline.min(Instant::now())).await.is_err() {
         report(primary, outcome.as_ref().ok());
@@ -281,8 +283,7 @@ pub(crate) async fn preflight(
     task_cwd: &Path,
     guard: &Guard,
     route: &Route,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
     cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<Snapshot> {
     #[cfg(test)]
@@ -300,7 +301,7 @@ pub(crate) async fn preflight(
         ..Default::default()
     };
     let argv = command(argv, account_launch(provider, probe_cwd)?.argv());
-    settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
+    settle_probe(&argv, probe_cwd, &mut probe, local_only, stop, deadline, cleanup).await?;
     if !matches!(probe.step, CodexStep::Finished) {
         return Err(probe_failed().into());
     }
@@ -321,20 +322,20 @@ pub(crate) async fn claude_state(
     argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
-    deadline: Instant,
+    (deadline, local_only): (Instant, crate::system::policy::LocalOnly),
     cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<std::path::PathBuf> {
     let env = restricted_environment();
     let path = Provider::Claude.store(&env, cwd).ok_or_else(unverified)?;
     let configured = Provider::Claude.configured_folder(&env).map(|_| path.as_path());
-    let state = Provider::Claude
-        .state_folder(configured, &path)
+    let state = Provider::Claude.state_folder(configured, &path)
         .ok_or_else(unverified)?
         .join(".claude.json");
     let store = crate::account::folder::bound_store(Provider::Claude)
         .unwrap_or_else(|| Store::new(Provider::Claude, Some(path)));
-    let account = claude_account_with(argv, cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
-    claude_subscription_plan(account)?;
+    let checked =
+        claude_account_with(argv, cwd, stop, deadline, Some(&store), local_only, Some(cleanup)).await?;
+    claude_subscription_plan(checked, local_only)?;
     if store.bound_path().is_none_or(|folder| !folder.is_dir()) {
         return Err(unverified().into());
     }

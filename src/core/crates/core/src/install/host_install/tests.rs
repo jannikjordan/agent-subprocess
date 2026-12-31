@@ -86,7 +86,7 @@ async fn installer_rejects_overrides_and_invalid_requests_without_execution() {
         let Inbound::InstallCli(id, request) = protocol::parse_frame(frame.as_bytes(), true) else {
             panic!("attributable request");
         };
-        let report = run(id, request, &stop, Instant::now()).await;
+        let report = run(id, request, &stop, Instant::now(), crate::system::policy::LocalOnly::Off).await;
         assert_eq!(report["error"]["code"], code);
         assert_eq!(report["error"]["reason"].as_str(), reason);
     }
@@ -96,7 +96,7 @@ async fn installer_rejects_overrides_and_invalid_requests_without_execution() {
     };
     handle.request(process::StopReason::Cancel);
     assert_eq!(
-        run(id, request, &stop, Instant::now()).await["error"]["code"],
+        run(id, request, &stop, Instant::now(), crate::system::policy::LocalOnly::Off).await["error"]["code"],
         "cancelled"
     );
 }
@@ -201,5 +201,32 @@ fn the_setup_page_is_always_the_providers_own() {
         let mut result = json!({});
         report_error(&mut result, provider, &refusal("unsafe_home"));
         assert_eq!(result["setup_url"], page);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installer_processes_start_nothing_in_the_mode() {
+    use crate::system::policy::{LocalOnly, Source};
+    use crate::system::process::{marker_program, start_test_spawner};
+    start_test_spawner();
+    for (local_only, ran) in [(LocalOnly::On(Source::Client), false), (LocalOnly::Off, true)] {
+        let root = crate::system::platform::TemporaryDirectory::new().unwrap();
+        let (argv, mark) = marker_program(root.path());
+        let (_handle, stop) = process::stop_channel();
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        let ctx = verify::Context {
+            cwd: root.path(),
+            env: Vec::new(),
+            stop: &stop,
+            deadline,
+            local_only,
+        };
+        let fallback = verify::destination_failure();
+        let _ = ctx.capture(&argv, fallback).await;
+        assert_eq!(mark.exists(), ran, "probe {local_only:?}");
+        let _ = std::fs::remove_file(&mark);
+        let _ = ctx.run_installer(argv.clone()).await;
+        assert_eq!(mark.exists(), ran, "installer {local_only:?}");
     }
 }

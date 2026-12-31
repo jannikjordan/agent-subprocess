@@ -3,6 +3,8 @@
 
 use super::sys;
 use crate::base::failure::{Error, Failure, Result};
+use crate::rules::local_only::refused;
+use crate::system::policy::LocalOnly;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
@@ -12,6 +14,58 @@ use std::time::Duration;
 
 /// What a record handler wants sent back to an interactive process.
 pub(crate) type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
+
+/// What a process start is asked right before its process is created, on the
+/// spawner thread. Every start takes one by value, so none can lose the check
+/// of "local calls only" by running somewhere else.
+pub struct StartGate(Option<InputGate>);
+
+impl StartGate {
+    /// A program that is no provider, such as a system tool or the
+    /// application's own tool server. "Local calls only" does not check it.
+    pub(crate) fn not_a_provider() -> Self {
+        Self(None)
+    }
+
+    /// A provider start that the mode has no check for, under the decision of
+    /// this operation: open while the mode is off, refused while it is on.
+    pub(crate) fn never_in_local_only(local_only: LocalOnly, function: &'static str) -> Self {
+        Self(local_only.is_on().then(|| {
+            Box::new(move || Err(refused(function, "this start has no check"))) as InputGate
+        }))
+    }
+
+    /// A start in a test that is not about the mode.
+    #[cfg(test)]
+    pub(crate) fn off() -> Self {
+        Self(None)
+    }
+
+    /// A start that only happens while `gate` agrees.
+    pub(crate) fn checked(gate: InputGate) -> Self {
+        Self(Some(gate))
+    }
+
+    /// Ask `then` too, after the checks that are already there.
+    pub(crate) fn and(self, mut then: InputGate) -> Self {
+        Self(Some(match self.0 {
+            None => then,
+            Some(mut first) => Box::new(move || {
+                first()?;
+                then()
+            }),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn ask(self) -> std::result::Result<(), Failure> {
+        self.0.map_or(Ok(()), |mut gate| gate())
+    }
+}
 
 /// A frame that may be sent while `gate` agrees.
 pub(crate) struct Released {
@@ -123,4 +177,25 @@ pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
         return env;
     }
     crate::providers::child_environment()
+}
+
+/// A program that only leaves a mark where it ran, and the path of the mark.
+/// The shell runs it, so a freshly written file is never executed itself.
+#[cfg(all(test, unix))]
+pub(crate) fn marker_program(root: &std::path::Path) -> (Vec<OsString>, PathBuf) {
+    let script = root.join("program");
+    std::fs::write(&script, ": > \"$0.ran\"\n").unwrap();
+    (vec!["/bin/sh".into(), script.into()], root.join("program.ran"))
+}
+
+/// Copy a program for a test. `cp` writes it, so no process that this test run
+/// forks meanwhile holds it open for writing, which would refuse its start.
+#[cfg(all(test, unix))]
+pub(crate) fn copy_program(from: &std::path::Path, to: &std::path::Path) {
+    if cfg!(unix) {
+        let copied = std::process::Command::new("cp").arg(from).arg(to).status().unwrap();
+        assert!(copied.success(), "{to:?}");
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
 }

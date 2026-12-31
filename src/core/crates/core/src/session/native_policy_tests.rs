@@ -92,6 +92,7 @@ async fn stalled(provider: Provider) {
         environment.push((key.into(), home.as_os_str().into()));
     }
     let request = OpenSession {
+        local_only: crate::system::policy::LocalOnly::Off,
         child_requests: crate::session::authority::ChildRequests::AsBefore,
         provider_turns: false,
         context_events: false,

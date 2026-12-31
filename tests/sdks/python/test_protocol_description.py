@@ -188,7 +188,7 @@ class ProtocolDescriptionTest(unittest.TestCase):
                     codes[reader].add(frame["error_code"])
         tables = self.reader.description.tables
         expected = {id(table) for reader in ("hello", "event", "finished", "auth_event", "status", "checked",
-                                                  "commands_done")
+                                                  "commands_done", "local_only")
                     for table in self.reader.readers(reader).values()}
         expected |= {f"{name}:{kind}" for name in (*DATA_OF_TYPE.values(), "SESSION_COMMANDS")
                      for kind in tables[name].tables}

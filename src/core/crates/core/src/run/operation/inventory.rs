@@ -6,8 +6,11 @@ use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::HelpCache;
 use crate::providers::{Provider, claude_session};
 use crate::rules::evidence;
+use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use crate::system::policy::LocalOnly;
 use crate::system::process::{CHILD_ENVIRONMENT, Stop, StopReason};
 use crate::wire::protocol::InventoryFrame;
 use serde_json::{Value, json};
@@ -118,19 +121,13 @@ pub(crate) async fn provider_info_for(
     stop: &Stop,
     deadline: Instant,
 ) -> ProviderInfo {
-    provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
+    let asked = (include_usage, false, LocalOnly::Off);
+    provider_info_with_models(provider, executable, asked, operation, stop, deadline).await
 }
 
-async fn provider_info_with_models(
-    provider: Provider,
-    executable: Option<&[String]>,
-    include_usage: bool,
-    include_models: bool,
-    operation: Option<&str>,
-    stop: &Stop,
-    deadline: Instant,
-) -> ProviderInfo {
-    let mut info = ProviderInfo {
+/// An entry with nothing probed yet.
+fn blank_info(provider: Provider, include_usage: bool) -> ProviderInfo {
+    ProviderInfo {
         provider,
         executable: None,
         version: None,
@@ -153,7 +150,18 @@ async fn provider_info_with_models(
             "not_requested"
         },
         error: None,
-    };
+    }
+}
+
+async fn provider_info_with_models(
+    provider: Provider,
+    executable: Option<&[String]>,
+    (include_usage, include_models, local_only): (bool, bool, LocalOnly),
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    let mut info = blank_info(provider, include_usage);
     if matches!(
         operation,
         Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
@@ -163,6 +171,7 @@ async fn provider_info_with_models(
             operation == Some("auth_with_gui"),
             &mut info,
             executable,
+            local_only,
             stop,
             deadline,
         )
@@ -170,19 +179,25 @@ async fn provider_info_with_models(
         return info;
     }
     let help = HelpCache::default();
-    let folder = crate::account::folder::environment(provider, stop, deadline).await;
+    let isolated = provider == Provider::Claude && local_only != LocalOnly::Off;
+    let profiles = isolated.then(ProfileDirectory::new).transpose();
+    let folder = match &profiles {
+        Ok(_) => crate::account::folder::environment(provider, stop, deadline).await,
+        Err(failure) => Err(failure.clone().into()),
+    };
+    let profiles = profiles.ok().flatten();
     let (probed, folder) = match folder {
         Ok(folder) => {
             let probes = probe_provider(
                 &mut info,
                 (executable, &help),
-                include_usage,
-                include_models,
+                (include_usage, include_models, local_only),
                 operation,
                 stop,
                 deadline,
             );
-            (CHILD_ENVIRONMENT.scope(folder.environment.clone(), folder.keep(probes)).await, Some(folder))
+            let environment = claude_environment(&folder, profiles.as_ref(), local_only);
+            (CHILD_ENVIRONMENT.scope(environment, folder.keep(probes)).await, Some(folder))
         }
         Err(error) => (Err(error), None),
     };
@@ -215,38 +230,65 @@ async fn provider_info_with_models(
         info.feature_checks = Some(json!({operation: facts}));
     }
     if let Some(folder) = folder {
-        let facts = app_tools_facts(&mut info, operation, executable, &help, stop, deadline);
-        CHILD_ENVIRONMENT.scope(folder.environment.clone(), folder.keep(facts)).await;
+        let asked = (executable, local_only);
+        let facts = app_tools_facts(&mut info, operation, asked, &help, stop, deadline);
+        let environment = claude_environment(&folder, profiles.as_ref(), local_only);
+        CHILD_ENVIRONMENT.scope(environment, folder.keep(facts)).await;
     }
     info
+}
+
+/// The bound folder's environment, restricted for Claude in "local only".
+fn claude_environment(
+    folder: &crate::account::folder::Binding,
+    profiles: Option<&ProfileDirectory>,
+    local_only: LocalOnly,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut environment = folder.environment.clone();
+    // Present exactly for a Claude entry in the mode.
+    if let Some(profiles) = profiles {
+        crate::providers::restrict_environment(&mut environment, local_only);
+        super::isolate_profile(&mut environment, profiles);
+    }
+    environment
 }
 
 /// Facts about the app profile only extend an operation that has its own.
 async fn app_tools_facts(
     info: &mut ProviderInfo,
     operation: Option<&str>,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     help: &HelpCache,
     stop: &Stop,
     deadline: Instant,
 ) {
     let provider = info.provider;
+    let extra_arguments = executable.is_some_and(|words| words.len() > 1);
+    let app_run = Operation::Run(Route {
+        profile: Profile::AppTools,
+        extra_arguments,
+        ..Route::default()
+    });
     let route = match operation {
-        Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
-        Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
+        Some("run") => Some(("run", claude_session::app_tools::Route::Run, app_run)),
+        Some("interactive") => {
+            Some(("interactive", claude_session::app_tools::Route::Session, Operation::Chat))
+        }
         _ => None,
     };
-    if let Some((operation, route)) = route
+    // What the mode refuses is not discovered.
+    let route = route.filter(|(_, _, asked)| check(local_only, provider, *asked).is_ok());
+    if let Some((operation, route, _)) = route
         && let Some(platform) = platform::current()
         && let Some(checks) = &mut info.feature_checks
         && checks[operation].is_object()
     {
         let discover = |named, system_prompt| {
-            Box::pin(claude_session::app_tools::discovery(
+            Box::pin(claude_session::app_tools::discovery_in(
                 provider,
                 claude_session::app_tools::Needs { route, named, system_prompt },
                 platform,
-                executable,
+                (executable, local_only),
                 help.clone(),
                 stop,
                 deadline,
@@ -261,37 +303,82 @@ async fn app_tools_facts(
 }
 
 /// Probe both providers concurrently and return their entries.
-pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
+pub(crate) async fn inventory(
+    request: InventoryFrame,
+    stop: &Stop,
+    start: Instant,
+    local_only: LocalOnly,
+) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
+    let claude_operation = if request.operation_facts_v1 {
+        Some("auth_with_gui")
+    } else {
+        request.operation.as_deref()
+    };
+    let entry = |provider, executable, operation| {
+        admitted_entry(local_only, provider, executable, &request, operation, stop, deadline)
+    };
     let (codex, claude) = tokio::join!(
-        provider_info_with_models(
-            Provider::Codex,
-            request.codex.as_deref(),
-            request.include_usage,
-            request.include_models,
-            request.operation.as_deref(),
-            stop,
-            deadline
-        ),
-        provider_info_with_models(
-            Provider::Claude,
-            request.claude.as_deref(),
-            request.include_usage,
-            request.include_models,
-            if request.operation_facts_v1 {
-                Some("auth_with_gui")
-            } else {
-                request.operation.as_deref()
-            },
-            stop,
-            deadline
-        ),
+        entry(Provider::Codex, request.codex.as_deref(), request.operation.as_deref()),
+        entry(Provider::Claude, request.claude.as_deref(), claude_operation),
     );
     let mut entries = vec![codex, claude];
     for entry in &mut entries {
         entry.model_names = request.model_names;
     }
     entries
+}
+
+/// One provider's entry. The table is asked for what the entry starts first
+/// (the account status, or a plain run), and a refused one starts nothing. The
+/// probes ask it again for every further launch.
+async fn admitted_entry(
+    local_only: LocalOnly,
+    provider: Provider,
+    executable: Option<&[String]>,
+    request: &InventoryFrame,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    let extra_arguments = executable.is_some_and(|words| words.len() > 1);
+    let offered = |asked| check(local_only, provider, asked);
+    // The sign-in that the facts of this operation would start, by code or not.
+    let by_code = match operation {
+        Some("auth_with_gui") => Some(false),
+        Some("auth_sign_in_probe") => Some(true),
+        _ => None,
+    };
+    let first = if by_code.is_some() || operation == Some("auth") {
+        Operation::Probe { extra_arguments }
+    } else {
+        Operation::Run(Route {
+            profile: Profile::PromptOnly,
+            extra_arguments,
+            ..Route::default()
+        })
+    };
+    let refused = offered(first).err();
+    let no_sign_in = by_code.is_some_and(|by_code| {
+        offered(Operation::SignIn { by_code, extra_arguments }).is_err()
+    });
+    let mut info = match refused {
+        Some(failure) => {
+            let mut info = blank_info(provider, request.include_usage);
+            info.error = Some(failure);
+            info
+        }
+        None => {
+            let asked = (request.include_usage, request.include_models, local_only);
+            let operation = if no_sign_in { Some("auth") } else { operation };
+            provider_info_with_models(provider, executable, asked, operation, stop, deadline).await
+        }
+    };
+    // Claude's sign-in facts need a reason of their own, never Codex's.
+    if no_sign_in && provider == Provider::Claude && operation == Some("auth_with_gui") {
+        info.gui_sign_in_reason = Some("unsupported_setting");
+    }
+    info
 }
 
 /// The probes ran before `failure`, so their success no longer holds. Every
@@ -381,6 +468,11 @@ pub fn finish_inventory(
 
 /// The inventory answer to an invalid `list_providers` frame.
 pub fn invalid_inventory() -> Vec<Value> {
+    failed_inventory(&Failure::unreadable_frame())
+}
+
+/// An entry per provider that carries only `failure`: nothing was probed.
+pub(crate) fn failed_inventory(failure: &Failure) -> Vec<Value> {
     Provider::ALL
         .iter()
         .map(|provider| {
@@ -393,7 +485,7 @@ pub fn invalid_inventory() -> Vec<Value> {
                 "plan": null,
                 "limits": [],
                 "usage_status": "not_requested",
-                "error": Failure::unreadable_frame().to_json(),
+                "error": failure.to_json(),
             })
         })
         .collect()

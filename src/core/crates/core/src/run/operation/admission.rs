@@ -11,6 +11,7 @@ use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
+use crate::system::claims::StartedChat;
 use crate::system::platform;
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
 use crate::system::process::{command, restricted_environment};
@@ -20,9 +21,10 @@ use std::sync::{Arc, Mutex};
 
 use super::execute::Prepared;
 use super::record::RunState;
+use super::resume::bind_chat;
 use super::request::{Checked, prompt_problem};
 use super::outcome::generation_unavailable;
-use super::{Run, find_installation};
+use super::{Run, select_installation};
 #[cfg(test)]
 use super::TEST_IMAGE_ROUTE;
 
@@ -44,6 +46,8 @@ pub(super) struct Settled {
     command: Vec<OsString>,
     /// The usage guard with the preflight readings that admitted the run.
     gate: Option<(Guard, Arc<Snapshot>)>,
+    /// The chat of "local calls only", confirmed before the prompt goes out.
+    chat: Option<StartedChat>,
     readings: Readings,
 }
 
@@ -59,8 +63,16 @@ impl Settled {
         Readings,
     ) {
         let admitted = Arc::clone(&self.readings);
-        let gate = self.gate.map(|(guard, admission)| {
-            move || admission.admit(&guard, &mut admitted.lock().unwrap())
+        let Self { gate: guarded, chat, .. } = self;
+        let gate = (guarded.is_some() || chat.is_some()).then(|| {
+            // Short file checks on this thread: moved elsewhere they would
+            // leave a gap between the check and the write of the prompt.
+            move || {
+                chat.as_ref().map_or(Ok(()), StartedChat::confirm)?;
+                guarded.as_ref().map_or(Ok(()), |(guard, admission)| {
+                    admission.admit(guard, &mut admitted.lock().unwrap())
+                })
+            }
         });
         (self.command, gate, self.readings)
     }
@@ -116,19 +128,22 @@ pub(super) async fn admit<'a>(
     prepared: &Prepared<'_>,
     state: &mut RunState<'_>,
 ) -> Result<Admitted<'a>> {
-    let Run { request, stop, deadline, .. } = run;
+    let Run { request, stop, deadline, local_only, .. } = run;
     let guard = usage_guard(request)?;
+    // Before the first process: a resume that the mode did not start ends here.
+    bind_chat(run, checked, prepared, state).await?;
     let platform = checked.platform();
     let probe = prepared.probe.path();
     let account = account_launch(request.provider, probe)?;
     let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
     let launches: Vec<_> = [&account, &prepared.launch].into_iter().chain(&usage).collect();
-    let installation = find_installation(
+    let installation = select_installation(
         false,
         request.provider,
         platform,
         request.executable.as_deref(),
-        &launches,
+        (&launches, Default::default()),
+        local_only,
         probe,
         stop,
         deadline,
@@ -175,7 +190,10 @@ pub(super) async fn admit<'a>(
     let mut plan = None;
     if request.usage_guard.is_none() {
         let subscription =
-            check_subscription(request.provider, &installation.argv, probe, stop, deadline, false).await?;
+            check_subscription(
+                request.provider, &installation.argv, probe, stop, deadline, false, local_only,
+            )
+            .await?;
         plan = Some(subscription.plan);
         state.auth_source = Some(AuthSource::Subscription);
     }
@@ -192,7 +210,7 @@ impl Admitted<'_> {
         prepared: &mut Prepared<'_>,
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
-        let Run { request, stop, deadline, cleanup } = run;
+        let Run { request, stop, deadline, cleanup, local_only } = run;
         let Admitted { argv, plan, guard } = self;
         let mut command = command_line(run, checked, prepared, &argv, state).await?;
         let probe = prepared.probe.path();
@@ -201,7 +219,8 @@ impl Admitted<'_> {
                 let policy = claude_session::guarded::Policy {
                     guard: guard.clone(),
                     route,
-                    state: claude_state(&argv, checked.cwd(), stop, deadline, cleanup).await?,
+                    state: claude_state(&argv, checked.cwd(), stop, (deadline, local_only), cleanup)
+                        .await?,
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,
@@ -212,7 +231,7 @@ impl Admitted<'_> {
                 let gate = match guard {
                     Some((guard, route)) => {
                         let admission = preflight(
-                            request.provider, &argv, probe, checked.cwd(), guard, &route, stop, deadline, cleanup,
+                            request.provider, &argv, probe, checked.cwd(), guard, &route, (stop, deadline, local_only), cleanup,
                         ).await?;
                         state.auth_source = Some(AuthSource::Subscription);
                         admission.admit(guard, &mut state.usage_readings)?;
@@ -222,7 +241,8 @@ impl Admitted<'_> {
                 };
                 name_model(run, prepared, &argv, &mut command, state).await?;
                 let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
-                Usage::Open(Settled { command, gate, readings })
+                let chat = state.chat.clone();
+                Usage::Open(Settled { command, gate, chat, readings })
             }
         };
         Ok(Cleared { plan, usage })
@@ -239,11 +259,14 @@ async fn command_line(
 ) -> Result<Vec<OsString>> {
     let Run { request, stop, deadline, .. } = run;
     let cwd = checked.cwd();
-    if let Session::Resume(id) = prepared.session {
+    // In "local calls only" the claim was taken at admission.
+    if let Session::Resume(id) = prepared.session
+        && state.claim.is_none()
+    {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = crate::account::folder::store(provider, &restricted_environment(), cwd);
-        state.claim = Some(store.claim(id, true, stop, deadline).await?);
+        state.claim = Some(store.claim_without_mode(id, stop, deadline).await?);
     }
     let mut command = command(argv, prepared.launch.argv());
     if let (Some(schema), Some(operand)) = (&state.schema, prepared.schema_operand.take()) {
@@ -274,7 +297,7 @@ async fn name_model(
         return Ok(());
     };
     let name = (family, request.selection.effort.as_deref());
-    let id = codex_family_id(argv, prepared.probe.path(), name, stop, deadline).await?;
+    let id = codex_family_id(argv, prepared.probe.path(), name, (stop, deadline, run.local_only)).await?;
     validate_model_effort(Provider::Codex, Some(&id), None)?;
     operand.bind(&mut command[argv.len()..], std::ffi::OsStr::new(&id));
     state.resolved_model = Some(id);

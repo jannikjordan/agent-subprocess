@@ -61,6 +61,7 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         session_sink: SessionSink | None = None,
         trace=None,
         started: float | None = None,
+        wishes: tuple[str, ...] = (),
     ):
         self._loop = asyncio.get_running_loop()
         # The budget counts from the call (or `started`), so startup and the handshake count.
@@ -68,6 +69,8 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         self._observations = itertools.count()
         self._core = core
         self._operation = operation
+        #: The "local only" members every request of this client carries.
+        self._wishes = wishes
         self._sink = sink
         self._on_settled = on_settled
         self._session_sink = session_sink

@@ -2,6 +2,7 @@
 
 use super::{Asked, PROVIDERS};
 use crate::rules::evidence::schema_fake_cli;
+use crate::system::policy::LocalOnly;
 use crate::system::process::stop_channel;
 use crate::wire::protocol::{FEATURES, Inbound, parse_frame};
 use serde_json::{Map, Value, json};
@@ -146,7 +147,7 @@ async fn inventory(frame: &Value) -> Vec<Value> {
     };
     let (_handle, stop) = stop_channel();
     let negotiated = request.operation_facts_v1;
-    let entries = crate::run::operation::inventory(request, &stop, Instant::now()).await;
+    let entries = crate::run::operation::inventory(request, &stop, Instant::now(), LocalOnly::Off).await;
     // Installer facts are only checked for their shape, so none are looked up.
     let installers = negotiated.then(|| {
         ["https://developers.openai.com/codex/cli/", "https://code.claude.com/docs/en/setup"]

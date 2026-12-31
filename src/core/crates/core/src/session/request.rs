@@ -1,5 +1,6 @@
 //! What a session is opened with, checked from its frame.
 
+use crate::system::policy::LocalOnly;
 use super::*;
 use crate::rules::check::chat;
 use crate::rules::run_rules::table;
@@ -73,6 +74,8 @@ pub(crate) struct OpenSession {
     /// The context window, in tokens, the app asked the CLI to work with.
     pub(crate) context_window: Option<u64>,
     pub(crate) sub_agents: SubAgents,
+    /// The decision every process of the session starts under.
+    pub(crate) local_only: LocalOnly,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
@@ -114,7 +117,12 @@ fn readable(frame: &Map<String, Value>) -> Result<()> {
 }
 
 impl OpenSession {
-    pub(super) fn parse(provider: Provider, frame: Map<String, Value>, one_turn: bool) -> Result<Self> {
+    pub(super) fn parse(
+        provider: Provider,
+        frame: Map<String, Value>,
+        one_turn: bool,
+        local_only: LocalOnly,
+    ) -> Result<Self> {
         if frame.contains_key(crate::wire::protocol::REMOVED_ATTESTATION) {
             return Err(invalid());
         }
@@ -165,6 +173,7 @@ impl OpenSession {
             .filter(|path| path.is_dir())
             .ok_or_else(Failure::missing_directory)?;
         Ok(Self {
+            local_only,
             cwd: cwd.into_os_string().into_string().map_err(|_| invalid())?,
             executable,
             mode: mode.to_owned(),

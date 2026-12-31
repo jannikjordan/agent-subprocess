@@ -1,12 +1,15 @@
-//! Quota admission for a Claude run in the process that then answers it. The
-//! CLI reports its sign-in and its usage first, and the prompt follows only
-//! when both match Claude's own record and the readings pass the guard.
+//! A Claude run whose prompt waits in the process that then answers it. With a
+//! proof, the CLI first shows that everything is closed. With a usage guard,
+//! it reports its sign-in and its usage, and the prompt follows only when both
+//! match Claude's own record and the readings pass the guard.
 //!
 //! The usage reply carries no time. The time comes from `cachedUsageUtilization`
 //! in `.claude.json`, an undocumented record. If it disappears or changes, the
 //! readings are unavailable. Nothing read here reaches events, errors or logs.
 
 use super::images::{line, user};
+use super::proof::Proof;
+use crate::providers::decode::starts_background_work;
 use crate::account::auth::Window;
 use crate::account::auth::guard::{claude_readings, probe_failed, strict_record};
 use crate::account::auth::unverified;
@@ -191,9 +194,19 @@ const HELD: u8 = 0;
 const RELEASED: u8 = 1;
 const EXPIRED: u8 = 2;
 
+/// What decides the release besides the proof.
+pub(crate) enum Hold {
+    /// The usage guard.
+    Usage(Box<Policy>),
+    /// No usage guard: only what the run checks at every write.
+    Gate(InputGate),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Initialize,
+    Settings,
+    Servers,
     Usage,
     Admission,
     Attested,
@@ -201,8 +214,11 @@ enum Stage {
 }
 
 pub(crate) struct GuardedTurn {
-    policy: Policy,
+    /// None once the gate was taken for the release.
+    hold: Option<Hold>,
+    proof: Option<Proof>,
     prompt: Vec<u8>,
+    prompt_id: String,
     stage: Stage,
     login: Option<Login>,
     sent: Option<Clock>,
@@ -210,25 +226,37 @@ pub(crate) struct GuardedTurn {
     phase: Arc<AtomicU8>,
     verified: Arc<AtomicBool>,
     delivered: Arc<AtomicBool>,
+    /// Whether the open request of a proof was written completely.
+    asked: Arc<AtomicBool>,
 }
 
 impl GuardedTurn {
-    pub(crate) fn new(policy: Policy, prompt: &str) -> Self {
+    pub(crate) fn new(hold: Hold, proof: Option<Proof>, prompt: &str) -> Self {
         let id = crate::providers::session_events::PromptIds::default().next();
+        // Without a proof no request has to be tracked.
+        let asked = Arc::new(AtomicBool::new(proof.is_none()));
         Self {
-            policy,
+            hold: Some(hold),
+            proof,
             prompt: line(&user(&id, true, &json!([{"type":"text","text":prompt}]))),
+            prompt_id: id,
             stage: Stage::Initialize,
             login: None,
             sent: None,
             phase: Arc::new(AtomicU8::new(HELD)),
             verified: Arc::default(),
             delivered: Arc::default(),
+            asked,
         }
     }
 
     pub(crate) fn start() -> Vec<u8> {
         line(&super::codec::control("initialize", "initialize"))
+    }
+
+    /// The flag to set once the opening request is written completely.
+    pub(crate) fn opening(&self) -> Option<Arc<AtomicBool>> {
+        self.proof.is_some().then(|| Arc::clone(&self.asked))
     }
 
     /// The CLI has the whole prompt.
@@ -241,12 +269,20 @@ impl GuardedTurn {
         self.verified.load(Ordering::Acquire)
     }
 
+    pub(crate) fn guards_usage(&self) -> bool {
+        matches!(self.hold, Some(Hold::Usage(_)))
+    }
+
     pub(crate) fn expired(&self) -> bool {
         self.phase.load(Ordering::Acquire) == EXPIRED
     }
 
-    /// Give up on a prompt that is still held. Returns whether it was.
+    /// Give up on a prompt that is still held. Returns whether it was. A proven
+    /// release can be taken back until the last byte is handed over.
     pub(crate) fn expire(&self) -> bool {
+        if self.proof.is_some() {
+            return !self.released() && self.phase.swap(EXPIRED, Ordering::AcqRel) != EXPIRED;
+        }
         self.phase.compare_exchange(HELD, EXPIRED, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
@@ -260,32 +296,130 @@ impl GuardedTurn {
         if self.delivered.load(Ordering::Acquire) {
             return self.released_record(record, provider_record);
         }
-        let message = strict_record(record, MAX_RECORD)?;
+        let reply = self.held_record(record, on_delivery);
+        if reply.is_err() && self.proof.is_some() {
+            self.phase.store(EXPIRED, Ordering::Release);
+        }
+        reply
+    }
+
+    fn held_record(
+        &mut self,
+        record: &[u8],
+        on_delivery: impl FnOnce() + Send + 'static,
+    ) -> Result<Reply, Failure> {
+        let message = strict_record(record, MAX_RECORD).map_err(|_| self.broken())?;
+        if let Some(proof) = &self.proof
+            && changes_the_session(&message)
+        {
+            return Err(proof.refuse("Claude changed its session before the prompt"));
+        }
+        if let Some(proof) = &self.proof {
+            proof.lifecycle(&message, &self.prompt_id)?;
+        }
         if !super::codec::is_activity(&message) {
             return Ok(Reply::Nothing);
+        }
+        if !self.asked.load(Ordering::Acquire) {
+            return Err(self.broken());
         }
         let reply = &message["response"];
         let result = &reply["response"];
         if message["type"] != "control_response" || reply["subtype"] != "success" || !result.is_object() {
-            return Err(probe_failed());
+            return Err(self.broken());
         }
         match (self.stage, reply["request_id"].as_str()) {
             (Stage::Initialize, Some("initialize")) => {
-                self.login = Some(Login::read(result).ok_or_else(unverified)?);
-                self.sent = Some(Clock::now());
-                self.stage = Stage::Usage;
-                Ok(Reply::Send(line(&json!({
-                    "type":"control_request", "request_id":"usage",
-                    "request":{"subtype":"get_usage","skip_behaviors":true},
-                }))))
+                if let Some(proof) = &self.proof {
+                    proof.initialized(result)?;
+                }
+                if matches!(self.hold, Some(Hold::Usage(_))) {
+                    self.login = Some(Login::read(result).ok_or_else(unverified)?);
+                }
+                if self.proof.is_some() {
+                    Ok(self.ask(Stage::Settings, "settings", json!({"subtype":"get_settings"})))
+                } else {
+                    self.after_proof(on_delivery)
+                }
+            }
+            (Stage::Settings, Some("settings")) => {
+                self.proof.as_ref().ok_or_else(probe_failed)?.settings(result)?;
+                Ok(self.ask(Stage::Servers, "mcp", json!({"subtype":"mcp_status"})))
+            }
+            (Stage::Servers, Some("mcp")) => {
+                self.proof.as_ref().ok_or_else(probe_failed)?.no_servers(result)?;
+                self.after_proof(on_delivery)
             }
             (Stage::Usage, Some("usage")) => {
                 let reported = claude_readings(result)?;
                 self.stage = Stage::Admission;
-                Ok(Reply::Prepare(self.release(reported, on_delivery)?, Arc::clone(&self.delivered)))
+                let release = self.release(reported, on_delivery)?;
+                Ok(Reply::Prepare(self.revocable(release), Arc::clone(&self.delivered)))
             }
-            _ => Err(probe_failed()),
+            _ => Err(self.broken()),
         }
+    }
+
+    /// What an answer that does not fit the exchange means.
+    fn broken(&self) -> Failure {
+        self.proof.as_ref().map_or_else(probe_failed, Proof::unproven)
+    }
+
+    /// The release of a proven prompt asks at every write whether it still holds.
+    fn revocable(&self, release: Prepared) -> Prepared {
+        if self.proof.is_none() {
+            return release;
+        }
+        let phase = Arc::clone(&self.phase);
+        let revoked = self.broken();
+        Box::pin(async move {
+            let mut released = release.await?;
+            let mut gate = released.gate;
+            released.gate = Box::new(move || {
+                if phase.load(Ordering::Acquire) != RELEASED {
+                    return Err(revoked.clone());
+                }
+                gate()
+            });
+            Ok(released)
+        })
+    }
+
+    fn ask(&mut self, stage: Stage, id: &str, request: Value) -> Reply {
+        self.stage = stage;
+        let frame = line(&json!({
+            "type":"control_request", "request_id":id, "request":request,
+        }));
+        if self.proof.is_none() {
+            return Reply::Send(frame);
+        }
+        // An answer counts only after its own request was written.
+        self.asked = Arc::default();
+        Reply::SendGuarded(frame, Box::new(|| Ok(())), Arc::clone(&self.asked))
+    }
+
+    /// Ask for the usage, or release a prompt that only the proof held.
+    fn after_proof(
+        &mut self,
+        on_delivery: impl FnOnce() + Send + 'static,
+    ) -> Result<Reply, Failure> {
+        if matches!(self.hold, Some(Hold::Usage(_))) {
+            self.sent = Some(Clock::now());
+            let request = json!({"subtype":"get_usage","skip_behaviors":true});
+            return Ok(self.ask(Stage::Usage, "usage", request));
+        }
+        let Some(Hold::Gate(gate)) = self.hold.take() else {
+            return Err(probe_failed());
+        };
+        self.stage = Stage::Admission;
+        let prompt = std::mem::take(&mut self.prompt);
+        let phase = Arc::clone(&self.phase);
+        let release: Prepared = Box::pin(async move {
+            phase.compare_exchange(HELD, RELEASED, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| probe_failed())?;
+            Ok(crate::system::process::Released { data: prompt, gate, delivered: Box::new(on_delivery) })
+        });
+        Ok(Reply::Prepare(self.revocable(release), Arc::clone(&self.delivered)))
     }
 
     fn release(
@@ -294,7 +428,10 @@ impl GuardedTurn {
         on_delivery: impl FnOnce() + Send + 'static,
     ) -> Result<Prepared, Failure> {
         let (login, sent) = self.login.take().zip(self.sent).ok_or_else(probe_failed)?;
-        let policy = self.policy.clone();
+        let Some(Hold::Usage(policy)) = &self.hold else {
+            return Err(probe_failed());
+        };
+        let policy = Policy::clone(policy);
         let prompt = std::mem::take(&mut self.prompt);
         let (phase, verified) = (Arc::clone(&self.phase), Arc::clone(&self.verified));
         Ok(Box::pin(async move {
@@ -312,26 +449,57 @@ impl GuardedTurn {
         record: &[u8],
         provider_record: impl FnOnce(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
-        let message: Value = serde_json::from_slice(record)
-            .map_err(|_| Failure::protocol("Claude returned an invalid record."))?;
+        let invalid = || Failure::protocol("Claude returned an invalid record.");
+        // A proven run takes no repeated member.
+        let message: Value = match self.proof {
+            Some(_) => strict_record(record, MAX_RECORD).map_err(|_| invalid())?,
+            None => serde_json::from_slice(record).map_err(|_| invalid())?,
+        };
+        if let Some(proof) = &self.proof
+            && changes_the_session(&message)
+        {
+            return Err(proof.refuse("Claude changed its session after the prompt"));
+        }
+        // The decoder's closed list has no such record: it is judged here.
+        if let Some(proof) = &self.proof
+            && proof.lifecycle(&message, &self.prompt_id)?
+        {
+            return Ok(Reply::Nothing);
+        }
         if !super::codec::is_activity(&message) {
             return if self.stage == Stage::Finished { Ok(Reply::Nothing) } else { provider_record(record) };
         }
         if self.stage == Stage::Finished || message["type"] == "control_response" {
-            return Err(Failure::protocol("Claude continued after the guarded turn."));
+            let failure = Failure::protocol("Claude continued after the guarded turn.");
+            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
         }
         // The prompt is already sent. This stops a run that uses an API key,
         // it does not prevent it.
         if message["type"] == "system" && message["subtype"] == "init" {
+            if let Some(proof) = &self.proof {
+                proof.report(&message)?;
+            }
             if message["apiKeySource"] != "none" {
                 return Err(unverified());
             }
             self.stage = Stage::Attested;
         }
+        // Nothing of a turn is passed on before its report was checked.
+        let turn = matches!(
+            message["type"].as_str(),
+            Some("assistant" | "user" | "stream_event" | "tool_progress")
+        );
+        if let Some(proof) = &self.proof
+            && turn
+            && self.stage != Stage::Attested
+        {
+            return Err(proof.refuse("Claude sent turn data before its report"));
+        }
         let answers = message["type"] == "assistant"
             || message["type"] == "result" && message["is_error"] == false;
         if answers && self.stage != Stage::Attested {
-            return Err(unverified());
+            let failure = unverified();
+            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
         }
         let reply = provider_record(record)?;
         if message["type"] != "result" {
@@ -340,6 +508,13 @@ impl GuardedTurn {
         self.stage = Stage::Finished;
         Ok(Reply::Close)
     }
+}
+
+/// A record that says the session is no longer the one that was asked for.
+fn changes_the_session(message: &Value) -> bool {
+    message["type"] == "system"
+        && (message.get("permissionMode").is_some_and(|mode| mode != "dontAsk")
+            || message.as_object().is_some_and(starts_background_work))
 }
 
 #[cfg(test)]

@@ -1,7 +1,12 @@
 //! Claude authentication delegates sign-in to the native CLI.
 
+use crate::system::process::StartGate;
 use super::{Action, Codes, Event, Identity, Method, Progress, Request, Snapshot, Status};
 use crate::account::auth::{self, ClaudeAccount};
+use crate::account::local_only::admit_start;
+use crate::providers::{local_only_account_arguments, restrict_environment};
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use crate::system::policy::LocalOnly;
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
 use crate::run::operation::{self, ProviderInfo};
@@ -94,6 +99,9 @@ struct Context {
     directory: crate::system::platform::TemporaryDirectory,
     store: Store,
     env: Vec<(OsString, OsString)>,
+    local_only: LocalOnly,
+    /// The empty Anthropic profile of "local calls only".
+    _profiles: Option<ProfileDirectory>,
 }
 
 struct Bound<'a> {
@@ -104,7 +112,12 @@ struct Bound<'a> {
 }
 
 impl Context {
-    async fn new(action: Action, stop: &Stop, deadline: Instant) -> Result<Self> {
+    async fn new(
+        action: Action,
+        local_only: LocalOnly,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> Result<Self> {
         let directory = operation::probe_directory(Provider::Claude)?;
         let host_cwd = std::env::current_dir()?;
         let mut env = process::restricted_environment();
@@ -145,12 +158,30 @@ impl Context {
         if explicit {
             env.push((STORE.into(), home.as_os_str().into()));
         }
+        restrict_environment(&mut env, local_only);
+        let profiles = (local_only != LocalOnly::Off).then(ProfileDirectory::new).transpose()?;
+        if let Some(profiles) = &profiles {
+            operation::isolate_profile(&mut env, profiles);
+        }
         Ok(Self {
+            _profiles: profiles,
             include_identity: false,
             directory,
             store,
             env,
+            local_only,
         })
+    }
+
+    /// Refuse a sign-in or sign-out before any probe, so that the message names it.
+    async fn refuse_early(&self, action: Action, stop: &Stop, deadline: Instant) -> Result<()> {
+        if action == Action::Status {
+            return Ok(());
+        }
+        let cwd = self.directory.path();
+        let early = admit_start(self.local_only, function_of(action), cwd, stop, deadline);
+        process::CHILD_ENVIRONMENT.scope(self.env.clone(), early).await?;
+        Ok(())
     }
 
     async fn select(
@@ -170,7 +201,7 @@ impl Context {
                     self.directory.path(),
                     stop,
                     deadline,
-                    detected,
+                    (detected, self.local_only),
                     async |installation, candidate_deadline| {
                         let commands = installation.declared_commands("auth").await?;
                         let bound = Bound {
@@ -206,6 +237,7 @@ impl Bound<'_> {
             stop,
             deadline,
             Some(&self.context.store),
+            self.context.local_only,
             None,
         )
         .await?;
@@ -271,13 +303,20 @@ impl Bound<'_> {
             }
             env
         };
+        let mut arguments = local_only_account_arguments(self.context.local_only);
+        arguments.extend(["auth", command].map(str::to_owned));
         Spec {
-            argv: process::command(&self.argv, ["auth", command]),
+            argv: process::command(&self.argv, arguments),
             cwd: self.context.directory.path().to_owned(),
             env,
             label,
         }
     }
+}
+
+/// The function a refusal of the mode names.
+fn function_of(action: Action) -> &'static str {
+    if action == Action::SignOut { "Claude sign-out" } else { "Claude sign-in" }
 }
 
 pub(super) async fn execute(
@@ -286,7 +325,7 @@ pub(super) async fn execute(
     events: &Event<'_>,
     deadline: Instant,
     snapshot: &mut Snapshot,
-    codes: &Codes,
+    (codes, local_only): (&Codes, LocalOnly),
 ) -> Result<()> {
     let gui = request.method == Some(Method::Gui);
     match request.method {
@@ -300,7 +339,8 @@ pub(super) async fn execute(
         _ => {}
     }
     let stop = events.stop;
-    let mut context = Context::new(id.action, stop, deadline).await?;
+    let mut context = Context::new(id.action, local_only, stop, deadline).await?;
+    context.refuse_early(id.action, stop, deadline).await?;
     context.include_identity = request.asks_identity();
     let _locks = if id.action != Action::Status {
         Some(claims::auth_mutation(&context.store, stop, deadline).await?)
@@ -344,11 +384,14 @@ pub(super) async fn execute(
             } else {
                 AuthProgress::Quiet
             };
+            let directory = bound.context.directory.path();
+            let function = function_of(id.action);
+            let start = admit_start(local_only, function, directory, stop, deadline).await?;
             let command = bound.command(id.action, false);
             let result = if request.method == Some(Method::Code) {
-                code::login(command, events, deadline, codes).await
+                code::login((command, start), events, deadline, codes).await
             } else {
-                process::run_auth_command(command, stop, deadline, progress).await
+                process::run_auth_command((command, start), stop, deadline, progress).await
             };
             if matches!(&result, Err(crate::base::failure::Error::Fail(failure))
                 if failure.message == process::AUTH_VERIFICATION_UNSAFE)
@@ -387,8 +430,10 @@ impl Bound<'_> {
             events.emit(Progress::Gui, deadline)
         };
         let report_unsafe = |error| events.finish(Snapshot::default(), None, Some(error));
+        // The mode offers sign-in by code only.
+        let gate = StartGate::never_in_local_only(self.context.local_only, "This sign-in");
         let result = process::run_auth_command(
-            self.command(Action::SignIn, true),
+            (self.command(Action::SignIn, true), gate),
             events.stop,
             deadline,
             AuthProgress::Gui {
@@ -457,7 +502,7 @@ pub(super) async fn inventory(
     sign_in: bool,
     gui_facts: bool,
     info: &mut ProviderInfo,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     stop: &Stop,
     deadline: Instant,
 ) {
@@ -473,7 +518,7 @@ pub(super) async fn inventory(
         );
     }
     let outcome = async {
-        let context = Context::new(Action::Status, stop, deadline).await?;
+        let context = Context::new(Action::Status, local_only, stop, deadline).await?;
         let selected = context
             .select(
                 executable,

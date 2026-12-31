@@ -13,7 +13,7 @@ pub use super::events::failed_result;
 pub(crate) use super::fields::{
     ModelSelection, deadline, executable, is_wire_id, string_if_present,
 };
-pub(crate) use super::frames::{REMOVED_ATTESTATION, model_choice};
+pub(crate) use super::frames::{REMOVED_ATTESTATION, local_status_answer, model_choice};
 pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity, SignInCode};
 #[cfg(test)]
 pub(crate) use super::frames::StatusFrame;
@@ -80,6 +80,8 @@ pub const FEATURES: &[&str] = &[
     "x_test_interactive",
     #[cfg(debug_assertions)]
     "x_test_interactive_control",
+    // Optional: no SDK requires it, only a client that sets its options.
+    "local_only",
 ];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;

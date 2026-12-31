@@ -215,6 +215,8 @@ impl Writer {
                     Outbound::Frame(line, flushed) => {
                         output.write_all(&line).await?;
                         output.flush().await?;
+                        // On Unix the flush never yields and the runtime has
+                        // one thread: no reader runs before this confirmation.
                         if let Some(flushed) = flushed {
                             let _ = flushed.send(());
                         }
