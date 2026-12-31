@@ -135,6 +135,10 @@ pub(crate) trait Route {
     fn screened(&mut self, _reply: &Value) -> Result<(), Failure> {
         Ok(())
     }
+    /// Codex spoke of the turn before it can have read the prompt.
+    fn premature(&self) -> Failure {
+        unexpected_response()
+    }
     /// What a message shows that the route must never see, whenever it comes
     /// and however else it is malformed.
     fn forbidden(&self, _message: &Message) -> Option<Failure> {
@@ -291,6 +295,9 @@ impl<R: Route> HeldTurn<R> {
             return Err(failure);
         }
         account_drift(&self.plan, &message)?;
+        if R::CONFIRMS_DELIVERY && self.ahead_of_prompt(&message) {
+            return Err(self.route.premature());
+        }
         let reply = match message {
             Message::Notification { method, params } => {
                 let params = params.unwrap_or_default();
@@ -344,6 +351,20 @@ impl<R: Route> HeldTurn<R> {
         self.route.turn_settings(&mut params);
         let turn = self.request("turn/start", params);
         Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
+    }
+
+    /// Whether `message` speaks of the turn before its prompt was fully written.
+    fn ahead_of_prompt(&self, message: &Message) -> bool {
+        if !self.released() || self.delivered.load(Ordering::Acquire) {
+            return false;
+        }
+        match message {
+            Message::Response { id, .. } => self.answers(id),
+            Message::Notification { method, .. } => {
+                ["turn/", "item/", "thread/tokenUsage/"].iter().any(|kind| method.starts_with(kind))
+            }
+            _ => false,
+        }
     }
 
     fn answers(&self, id: &RequestId) -> bool {

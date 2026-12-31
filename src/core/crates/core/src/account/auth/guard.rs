@@ -56,7 +56,7 @@ async fn settle_probe(
     };
     let exit = run_probe((invocation, codex_start(local_only)), &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
-        return Err(probe_failed().into());
+        return Err(probe.diagnose(&exit.stderr).unwrap_or_else(probe_failed).into());
     }
     Ok(())
 }
@@ -300,8 +300,8 @@ pub(crate) async fn preflight(
         ..Default::default()
     };
     let argv = command(argv, account_launch(provider, probe_cwd, local_only)?.argv());
-    screen_codex(&argv, probe_cwd, local_only, stop, deadline).await?;
-    settle_probe(&argv, probe_cwd, &mut probe, (stop, deadline, local_only), cleanup).await?;
+    let mut read = super::screen::screened(&mut probe, local_only);
+    settle_probe(&argv, probe_cwd, &mut read, (stop, deadline, local_only), cleanup).await?;
     if !matches!(probe.step, CodexStep::Finished) {
         return Err(probe_failed().into());
     }

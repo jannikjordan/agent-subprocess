@@ -89,11 +89,10 @@ async fn check_codex(
         home: None,
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd, local_only)?.argv());
-    screen_codex(&probe, cwd, local_only, stop, deadline).await?;
     let code = run_control_probe(
         (&probe, codex_start(local_only)),
         cwd,
-        &mut account,
+        &mut super::screen::screened(&mut account, local_only),
         hook_label!("account"),
         stop,
         deadline,

@@ -329,6 +329,10 @@ pub(super) async fn send_local_text(
     if !held.released() {
         return Err(ended_unproven(&state.decoder, &exit).into());
     }
+    // As on Claude's route: a record lost at the end can contradict the proof.
+    if let Some(failure) = cut_short(&exit, true) {
+        return Err(failure.into());
+    }
     settle_plain(run, state, exit).await
 }
 
@@ -338,11 +342,8 @@ fn ended_unproven(decoder: &Decoder, exit: &Exit) -> Failure {
     if let Some(failure) = exit.incomplete() {
         return failure;
     }
-    let unknown = exit.stderr.split_once("unknown configuration field `features.")
-        .and_then(|(_, rest)| rest.split_once('`'))
-        .filter(|(name, _)| crate::providers::codex_required_features().any(|known| known == *name));
-    if let Some((name, _)) = unknown {
-        return refused("This run", &format!("Codex does not know the switch features.{name}"));
+    if let Some(switch) = crate::providers::unknown_required_switch(&exit.stderr) {
+        return crate::rules::local_only::unknown_switch("This run", switch);
     }
     decoder.recognize_run_stderr(&exit.stderr)
         .unwrap_or_else(|| refused("This run", "Codex ended before it proved that everything is closed"))

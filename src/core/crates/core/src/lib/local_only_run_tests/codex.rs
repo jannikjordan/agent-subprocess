@@ -102,6 +102,19 @@ impl Server {
         Self { resumed: true, ..Self::new().kept() }
     }
 
+    fn feature(&mut self, name: &str, enabled: bool) {
+        let rows = self.features["data"].as_array_mut().unwrap();
+        rows.retain(|row| row["name"] != name);
+        rows.push(json!({"name":name, "enabled":enabled, "defaultEnabled":true}));
+    }
+
+    fn answers(&mut self, text: &str) {
+        let mut turn = vec![self.turn[0].clone()];
+        turn.extend(answer("answer", text));
+        turn.push(turn_ended("completed", Value::Null));
+        self.turn = turn;
+    }
+
     fn script(&self) -> Vec<Value> {
         let asked = |id: u64, method: &str| json!({"expect":{"id":id, "method":method}});
         let open = if self.resumed { "thread/resume" } else { "thread/start" };
@@ -145,24 +158,27 @@ fn account_folder(fake: &Fake) -> PathBuf {
     fs::canonicalize(fake.root.path()).unwrap().join(".codex")
 }
 
-/// The account processes before a run: the requirements, then the account.
+/// What an account probe of the mode adds after its handshake.
+fn asks_requirements() -> [Value; 2] {
+    let id = "local-only-requirements";
+    [
+        json!({"expect":{"id":id, "method":"configRequirements/read"}}),
+        json!({"emit":{"id":id, "result":{"requirements":null}}}),
+    ]
+}
+
+/// The account process before a run.
 fn account_scripts(home: &Path) -> Value {
-    let started = |id: u64, method: &str| json!([
-        {"expect":{"id":1, "method":"initialize"}},
-        {"emit":{"id":1, "result":{"codexHome":home}}},
-        {"expect":{"method":"initialized"}},
-        {"expect":{"id":id, "method":method}},
-    ]);
-    let with = |method: &str, result: Value| {
-        let mut script = started(2, method);
-        script.as_array_mut().unwrap().push(json!({"emit":{"id":2, "result":result}}));
-        script
-    };
-    json!([
-        with("configRequirements/read", json!({"requirements":null})),
-        with("account/read", json!({"account":{"type":"chatgpt", "planType":"plus"},
-            "requiresOpenaiAuth":true})),
-    ])
+    let mut script = vec![
+        json!({"expect":{"id":1, "method":"initialize"}}),
+        json!({"emit":{"id":1, "result":{"codexHome":home}}}),
+        json!({"expect":{"method":"initialized"}}),
+    ];
+    script.extend(asks_requirements());
+    script.push(json!({"expect":{"id":2, "method":"account/read"}}));
+    script.push(json!({"emit":{"id":2, "result":{"account":{"type":"chatgpt", "planType":"plus"},
+        "requiresOpenaiAuth":true}}}));
+    json!([script])
 }
 
 fn install_script(fake: &Fake, script: Vec<Value>) {
@@ -519,6 +535,7 @@ async fn only_the_personal_file_itself_or_its_link_target_is_accepted() {
         ("link", json!([file]), "succeeded"),
         ("target", json!([fs::canonicalize(&target).unwrap()]), "succeeded"),
         ("twice", json!([file, file]), "failed"),
+        ("beside its target", json!([file, fs::canonicalize(&target).unwrap()]), "failed"),
         ("relative", json!([".codex/AGENTS.md"]), "failed"),
         ("another name", json!([account_folder(&fake).join("mine.md")]), "failed"),
     ] {
@@ -595,7 +612,7 @@ async fn a_contradicted_entry_that_cannot_be_removed_resumes_nothing() {
     let extra = json!({"session":"persistent", "resume_session_id":THREAD});
     let mut server = Server::resumed();
     server.turn.insert(1, loosened());
-    let result = TEST_REMOVAL_FAILS.scope((), run(&fake, &server, extra.clone())).await;
+    let result = TEST_REMOVAL_FAILS.scope(false, run(&fake, &server, extra.clone())).await;
     let message = result["error"]["message"].as_str().unwrap();
     assert!(message.contains("could not be removed"), "{result}");
     assert_eq!(entries(&fake).len(), 1);
@@ -645,22 +662,32 @@ async fn codex_answers_with_a_schema_fresh_and_resumed() {
 
 /// Run one account frame of the mode against the scripted App Server.
 async fn account_call(fake: &Fake, script: Vec<Value>, frame: Value) -> Value {
+    account_call_reporting(fake, Value::Null, script, frame).await
+}
+
+/// The same, with `requirements` as what Codex reports about them.
+async fn account_call_reporting(
+    fake: &Fake,
+    requirements: Value,
+    script: Vec<Value>,
+    frame: Value,
+) -> Value {
     let launch = fake.observations().len();
     assert_eq!(launch, 0);
     install_script(fake, Vec::new());
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let screen = account_scripts(&account_folder(fake))[0].clone();
     let home = account_folder(fake);
     let mut steps = vec![
         json!({"expect":{"id":1, "method":"initialize"}}),
         respond(1, json!({"userAgent":"fake", "codexHome":home, "platformFamily":"unix",
             "platformOs":"linux"})),
         json!({"expect":{"method":"initialized"}}),
+        json!({"expect":{"id":2, "method":"configRequirements/read"}}),
+        respond(2, json!({"requirements":requirements})),
     ];
     steps.extend(script);
-    scenario["session"] = json!({"select_argv":{"contains":[MODE_PIN]}, "first":[screen],
-        "script":steps});
+    scenario["session"] = json!({"select_argv":{"contains":[MODE_PIN]}, "script":steps});
     fs::write(path, scenario.to_string()).unwrap();
     dispatch(fake, frame, true).await
 }
@@ -681,13 +708,13 @@ async fn a_codex_sign_in_by_device_code_runs_in_the_mode() {
     const LOGIN: &str = "00000000-0000-4000-8000-00000000000a";
     let fake = host();
     let script = vec![
-        json!({"expect":{"id":2, "method":"account/login/start",
+        json!({"expect":{"id":3, "method":"account/login/start",
             "params":{"type":"chatgptDeviceCode"}}}),
-        respond(2, json!({"type":"chatgptDeviceCode", "loginId":LOGIN,
+        respond(3, json!({"type":"chatgptDeviceCode", "loginId":LOGIN,
             "verificationUrl":crate::rules::run_rules::table::AUTH_DEVICE_URL, "userCode":"ABCD-EFGH"})),
         notify("account/login/completed", json!({"loginId":LOGIN, "success":true})),
-        json!({"expect":{"id":3, "method":"account/read"}}),
-        respond(3, signed(json!({"type":"chatgpt", "planType":"plus"}))),
+        json!({"expect":{"id":4, "method":"account/read"}}),
+        respond(4, signed(json!({"type":"chatgpt", "planType":"plus"}))),
     ];
     let frame = auth_frame(&fake, json!({"action":"sign_in", "method":"device"}));
     let result = account_call(&fake, script, frame).await;
@@ -705,12 +732,12 @@ async fn a_codex_sign_in_by_device_code_runs_in_the_mode() {
 async fn a_codex_sign_out_runs_in_the_mode() {
     let fake = host();
     let script = vec![
-        json!({"expect":{"id":2, "method":"account/read"}}),
-        respond(2, signed(json!({"type":"chatgpt", "planType":"plus"}))),
-        json!({"expect":{"id":3, "method":"account/logout"}}),
-        respond(3, json!({})),
-        json!({"expect":{"id":4, "method":"account/read"}}),
-        respond(4, signed(Value::Null)),
+        json!({"expect":{"id":3, "method":"account/read"}}),
+        respond(3, signed(json!({"type":"chatgpt", "planType":"plus"}))),
+        json!({"expect":{"id":4, "method":"account/logout"}}),
+        respond(4, json!({})),
+        json!({"expect":{"id":5, "method":"account/read"}}),
+        respond(5, signed(Value::Null)),
     ];
     let frame = auth_frame(&fake, json!({"action":"sign_out"}));
     let result = account_call(&fake, script, frame).await;
@@ -754,13 +781,13 @@ async fn a_guarded_codex_run_of_the_mode_reaches_its_prompt() {
         probe.push(respond(index as u64 + 1, reply));
         if index == 0 {
             probe.push(json!({"expect":{"method":"initialized"}}));
+            probe.extend(asks_requirements());
         }
     }
     Server::new().install(&fake);
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let screen = account_scripts(&account_folder(&fake))[0].clone();
-    scenario["session"]["first"] = json!([screen, probe]);
+    scenario["session"]["first"] = json!([probe]);
     fs::write(path, scenario.to_string()).unwrap();
     let frame = run_frame(&fake, &json!({"provider":"codex", "max_used_percent":{"weekly":80}}));
     let result = dispatch(&fake, frame, true).await;
@@ -771,12 +798,146 @@ async fn a_guarded_codex_run_of_the_mode_reaches_its_prompt() {
 #[tokio::test]
 async fn a_codex_account_call_with_managed_requirements_does_nothing() {
     let fake = host();
-    let path = fake.root.path().join("scenario.json");
-    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    scenario["account"]["requirements"] = json!({"allowedSandboxModes":["read-only"]});
-    fs::write(&path, scenario.to_string()).unwrap();
     let frame = auth_frame(&fake, json!({"action":"sign_out"}));
-    let result = dispatch(&fake, frame, true).await;
+    let managed = json!({"allowedSandboxModes":["read-only"]});
+    let result = account_call_reporting(&fake, managed, Vec::new(), frame).await;
     assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
     assert!(sent(&fake, "account/logout").is_empty());
+}
+
+#[tokio::test]
+async fn an_entry_that_cannot_be_taken_back_is_told() {
+    let fake = host();
+    let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let mut server = Server::resumed();
+    server.turn.insert(1, loosened());
+    let extra = json!({"session":"persistent", "resume_session_id":THREAD});
+    let result = TEST_REMOVAL_FAILS.scope(true, run(&fake, &server, extra)).await;
+    assert_eq!(result["status"], "failed", "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("could not be taken back"), "{result}");
+}
+
+#[tokio::test]
+async fn a_report_after_the_end_of_the_turn_fails_the_run() {
+    let fake = host();
+    let mut server = Server::new().kept();
+    server.turn.push(loosened());
+    let result = run(&fake, &server, json!({"session":"persistent"})).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(entries(&fake).is_empty());
+}
+
+/// Output that is not read to its end can hide a report that contradicts.
+#[tokio::test]
+async fn output_cut_off_after_the_answer_is_no_success() {
+    let schema = json!({"type":"object", "properties":{"ok":{"type":"boolean"}},
+        "required":["ok"], "additionalProperties":false});
+    for extra in [json!({"session":"persistent"}), json!({"session":"persistent", "output_schema":schema})] {
+        let fake = host();
+        let mut server = Server::new().kept();
+        if extra.get("output_schema").is_some() {
+            server.answers(r#"{"ok":true}"#);
+        }
+        // A descendant that leaves the process group keeps the output open.
+        server.turn.push(json!({"spawn":{"steps":[{"setsid":true}, {"touch":"left"},
+            {"sleep_ms":4000}]}}));
+        server.turn.push(json!({"wait_for_file":"left", "timeout_ms":3000}));
+        let result = run(&fake, &server, extra).await;
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(entries(&fake).is_empty(), "{result}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_ahead_of_the_prompt_is_a_contradiction() {
+    let fake = host();
+    let server = Server::new().kept();
+    let mut script = server.script();
+    let reply = script.len() - server.turn.len() - 1;
+    let acknowledged = script.remove(reply)["send"].to_string();
+    let servers = script.remove(reply - 2)["send"].to_string();
+    // Both in one write, so that the second is read before the prompt goes out.
+    script.insert(reply - 2, json!({"stdout":format!("{servers}\n{acknowledged}\n")}));
+    install_script(&fake, script);
+    let frame = run_frame(&fake, &json!({"provider":"codex", "session":"persistent"}));
+    let result = dispatch(&fake, frame, true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("before it had the prompt"), "{result}");
+}
+
+/// The person's own `config.toml` may switch features on that only the thread
+/// switches off again. A report that still has one on refuses.
+#[tokio::test]
+async fn a_thread_pin_that_the_report_contradicts_refuses() {
+    for resumed in [false, true] {
+        let fake = host();
+        let mut extra = json!({"session":"persistent"});
+        let mut server = Server::new().kept();
+        if resumed {
+            let first = run(&fake, &Server::new().kept(), extra.clone()).await;
+            assert_eq!(first["status"], "succeeded", "{first}");
+            extra["resume_session_id"] = json!(THREAD);
+            server = Server::resumed();
+        }
+        server.config["features"] = json!({"tool_suggest":true});
+        server.feature("tool_suggest", true);
+        let result = run(&fake, &server, extra).await;
+        assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+        assert!(sent(&fake, "turn/start").len() == usize::from(resumed), "{result}");
+    }
+}
+
+/// A person may link their own `sessions` folder.
+#[tokio::test]
+async fn a_linked_sessions_folder_of_the_person_is_accepted() {
+    let fake = host();
+    let kept = fake.workspace.join("kept");
+    fs::create_dir(&kept).unwrap();
+    std::os::unix::fs::symlink(&kept, account_folder(&fake).join("sessions")).unwrap();
+    for path in [kept.join("rollout.jsonl"), account_folder(&fake).join("sessions/rollout.jsonl")] {
+        let mut server = Server::new().kept();
+        server.opened["thread"]["path"] = json!(path);
+        let result = run(&fake, &server, json!({"session":"persistent"})).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+    }
+    let mut server = Server::new().kept();
+    server.opened["thread"]["path"] = json!(fake.workspace.join("rollout.jsonl"));
+    let result = run(&fake, &server, json!({"session":"persistent"})).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+}
+
+/// A CLI without one of the switches does not start; the check before the run
+/// names the switch.
+#[tokio::test]
+async fn an_unknown_switch_is_named_by_the_account_check() {
+    let fake = host();
+    let path = fake.root.path().join("scenario.json");
+    Server::new().install(&fake);
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["session"] = json!({"script":[
+        {"stderr":"unknown configuration field `features.hooks` for -c/--config"}, {"exit":1}]});
+    fs::write(&path, scenario.to_string()).unwrap();
+    let result = dispatch(&fake, run_frame(&fake, &json!({"provider":"codex"})), true).await;
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("features.hooks"), "{result}");
+}
+
+#[tokio::test]
+async fn a_codex_listing_with_managed_requirements_reads_no_account() {
+    let fake = host();
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["account"]["result"] = signed(json!({"type":"chatgpt", "planType":"plus"}));
+    scenario["account"]["requirements"] = json!({"allowedSandboxModes":["read-only"]});
+    fs::write(&path, scenario.to_string()).unwrap();
+    let frame = json!({"type":"list_providers", "include_usage":true, "include_models":true,
+        "deadline_seconds":18.0, "executables":{"codex":[launcher(&fake)]}});
+    let result = dispatch(&fake, frame, true).await;
+    let codex = result["providers"].as_array().unwrap().iter()
+        .find(|entry| entry["provider"] == "codex").unwrap();
+    assert!(codex.to_string().contains("managed requirements"), "{codex}");
+    assert!(codex["plan"].is_null() && codex["limits"].as_array().is_none_or(Vec::is_empty), "{codex}");
 }

@@ -77,6 +77,14 @@ pub(crate) fn codex_thread_features() -> impl Iterator<Item = String> {
     off.map(|(name, _)| format!("features.{name}"))
 }
 
+/// The switch of the mode that the CLI, as its last words say, does not know.
+pub(crate) fn unknown_required_switch(stderr: &str) -> Option<&str> {
+    stderr.split_once("unknown configuration field `features.")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+        .filter(|name| codex_required_features().any(|known| known == *name))
+}
+
 /// The settings every Codex launch of the mode has on its command line.
 fn codex_mode_settings() -> impl Iterator<Item = String> {
     // Its feature pin is one of the table's.

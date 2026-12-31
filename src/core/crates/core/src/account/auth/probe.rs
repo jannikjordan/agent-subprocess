@@ -3,7 +3,7 @@
 
 use crate::system::process::StartGate;
 use super::*;
-use super::screen::screen_codex;
+use super::screen::screened;
 use crate::account::local_only::{admit_start, codex_start};
 use crate::providers::{restrict_codex_launch, restrict_launch};
 use crate::system::policy::LocalOnly;
@@ -16,6 +16,10 @@ fn control(request_id: &str, request: Value) -> Vec<u8> {
 pub(super) trait ControlProbe {
     fn initial(&self) -> Vec<u8>;
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure>;
+    /// What the CLI's last words say about why it ended.
+    fn diagnose(&self, _stderr: &str) -> Option<Failure> {
+        None
+    }
 }
 
 pub(super) struct ClaudeUsageRead {
@@ -220,10 +224,11 @@ pub(super) async fn run_control_probe(
         records: crate::system::process::RecordMode::Json,
         label,
     };
-    let code = run_child((invocation, gate), &mut reply, stop, deadline, None)
+    let exit = run_child((invocation, gate), &mut reply, stop, deadline, None)
         .await?
-        .complete()?
-        .code;
+        .complete()?;
+    let code = exit.code;
+    let rejection = rejection.or_else(|| (code != 0).then(|| probe.diagnose(&exit.stderr)).flatten());
     match rejection {
         Some(failure) => Err(failure.into()),
         None => Ok(code),
@@ -350,14 +355,14 @@ async fn read_catalog(
         }
     };
     let argv = command(argv, launch.argv());
-    if provider == Provider::Codex {
-        screen_codex(&argv, cwd, local_only, stop, deadline).await?;
-    }
     let mut probe = CatalogProbe {
         provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None, complete: false,
     };
     let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
-    let read = run_control_probe((&argv, start), cwd, &mut probe, hook_label!("account"), stop, budget);
+    // Claude's probe is no App Server.
+    let screen = if provider == Provider::Codex { local_only } else { LocalOnly::Off };
+    let mut screened = screened(&mut probe, screen);
+    let read = run_control_probe((&argv, start), cwd, &mut screened, hook_label!("account"), stop, budget);
     match read.await {
         Ok(0) if probe.complete => Ok(probe),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),

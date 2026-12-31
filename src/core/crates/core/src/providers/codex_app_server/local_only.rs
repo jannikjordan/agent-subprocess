@@ -104,7 +104,7 @@ pub(crate) fn held_turn(
 ) -> HeldTurn<LocalText> {
     let settings = codex_local_only_settings(run.private);
     HeldTurn::new(plan, selection, prompt, LocalText {
-        pinned: pinned_features(&settings),
+        pinned: expected_features(&settings),
         config: expected_config(&settings),
         private: run.private.to_owned(),
         store: Store::new(Provider::Codex, Some(run.account_folder.clone())),
@@ -129,6 +129,15 @@ fn unproven() -> Failure {
 /// A report that contradicts the proof.
 fn contradicted(rule: &str) -> Failure {
     refused(FUNCTION, rule).contradicting()
+}
+
+/// The pins of the launch and those only the thread carries: the report has
+/// to agree with each of them that it lists.
+fn expected_features(settings: &[String]) -> BTreeMap<String, bool> {
+    let mut pinned = pinned_features(settings);
+    let thread = codex_thread_features().filter_map(|key| Some(key.strip_prefix("features.")?.to_owned()));
+    pinned.extend(thread.map(|name| (name, false)));
+    pinned
 }
 
 /// Only the launch, the person's and the system's file, and a project layer
@@ -190,10 +199,12 @@ fn personal(source: &Path, account_folder: &Path) -> bool {
 /// Every instruction source is a personal file, and none is named twice.
 fn own_instructions(opened: &Value, account_folder: &Path) -> Result<(), Failure> {
     let sources = opened["instructionSources"].as_array().ok_or_else(unproven)?;
+    // By the file they mean, so that a link beside its target counts twice.
     let mut seen = HashSet::new();
     let own = sources.iter().all(|source| {
         source.as_str().is_some_and(|source| {
-            personal(Path::new(source), account_folder) && seen.insert(source)
+            personal(Path::new(source), account_folder)
+                && canonicalize(source).is_ok_and(|file| seen.insert(file))
         })
     });
     let outside = "Codex loads instructions from outside the personal files of its account folder";
@@ -277,6 +288,10 @@ impl Route for LocalText {
         no_requirements(reply, FUNCTION)?;
         let home = canonicalize(&self.account_folder).map_err(|_| unproven())?;
         verify_sqlite_home(reply, &self.sqlite_home, &self.environment, Path::new(&self.private), &home)
+    }
+
+    fn premature(&self) -> Failure {
+        contradicted("Codex answered before it had the prompt")
     }
 
     fn forbidden(&self, message: &Message) -> Option<Failure> {

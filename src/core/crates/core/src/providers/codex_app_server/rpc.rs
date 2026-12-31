@@ -99,7 +99,7 @@ impl RemoteError {
 }
 
 impl Message {
-    pub(super) fn decode(line: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(line: &[u8]) -> Option<Self> {
         // Provider results can authorize startup, so preserve duplicate-key
         // detection throughout the envelope and its payload.
         let mut fields = parse_object(std::str::from_utf8(line).ok()?, &Shape::Unique)?;

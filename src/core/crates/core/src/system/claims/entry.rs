@@ -17,8 +17,9 @@ use tokio::time::Instant;
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Set where a test lets the removal of an entry fail.
-    pub(crate) static TEST_REMOVAL_FAILS: ();
+    /// Set where a test lets the removal of an entry fail, and with `true`
+    /// the writing of its marker too.
+    pub(crate) static TEST_REMOVAL_FAILS: bool;
 }
 /// What is left in an entry that was taken back and could not be removed.
 const RETRACTED: &[u8] = b"retracted";
@@ -26,6 +27,7 @@ const RETRACTED: &[u8] = b"retracted";
 const MAX_ENTRY_BYTES: u64 = 1024;
 #[cfg(unix)]
 const UNREMOVED: &str = "The record that lets local calls only resume this chat could not be removed.";
+const UNTAKEN: &str = "The record that lets local calls only resume this chat could not be taken back.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -174,9 +176,9 @@ impl Store {
                 _ => {
                     // An emptied entry resumes nothing, and the next start of
                     // the chat tries the removal again.
-                    retract(&path);
-                    eprintln!("{UNREMOVED}");
-                    Err(kept())
+                    let text = if retract(&path).is_ok() { UNREMOVED } else { UNTAKEN };
+                    eprintln!("{text}");
+                    Err(Failure::new("core_error", text))
                 }
             },
         }
@@ -290,15 +292,20 @@ fn remove(path: &Path) -> io::Result<()> {
 
 /// Overwrite an entry that could not be removed, without following a link.
 #[cfg(unix)]
-fn retract(path: &Path) {
+fn retract(path: &Path) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
+    #[cfg(test)]
+    if TEST_REMOVAL_FAILS.try_with(|marker_too| *marker_too).unwrap_or(false) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    let _ = file.and_then(|mut file| file.write_all(RETRACTED));
+        .open(path)?;
+    file.write_all(RETRACTED)?;
+    file.sync_all()
 }
 
 // Windows has no "local calls only" yet.

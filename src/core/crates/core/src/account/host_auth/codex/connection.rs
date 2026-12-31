@@ -102,6 +102,17 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         }
     }
 
+    /// Refuse the operation where Codex reports a managed requirement.
+    pub(super) async fn require_unmanaged(&mut self) -> Result<()> {
+        let id = self
+            .writer
+            .request_without_params("configRequirements/read")
+            .map_err(|_| failed())?;
+        let reply = self.reply(&id, ReplyFor::Other).await?;
+        crate::providers::codex_app_server::proof::no_requirements(&reply, "This Codex account call")
+            .map_err(Into::into)
+    }
+
     pub(super) async fn snapshot(&mut self, include_identity: bool) -> Result<Snapshot> {
         let id = self
             .writer

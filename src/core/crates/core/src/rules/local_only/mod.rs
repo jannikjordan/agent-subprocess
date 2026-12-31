@@ -31,6 +31,11 @@ pub(crate) fn refused(function: &str, rule: &str) -> Failure {
     )
 }
 
+/// A CLI that does not know a switch the mode relies on.
+pub(crate) fn unknown_switch(function: &str, switch: &str) -> Failure {
+    refused(function, &format!("Codex does not know the switch features.{switch}"))
+}
+
 /// The application requires the host's policy and the host has not set it.
 pub(crate) fn required() -> Failure {
     Failure::new(

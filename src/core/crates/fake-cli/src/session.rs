@@ -22,6 +22,8 @@
 //! `{"$template": name, ...}` (a recorded shape; the other keys are a JSON
 //! merge patch, RFC 7396, so `null` removes a key).
 
+mod features;
+
 use crate::scenario::Observer;
 use crate::stdio::{self, Stream};
 use crate::steps::{StepResult, common_step, count, status, stdout, wait_for_file, write_bytes};
@@ -254,17 +256,6 @@ fn read_line(input: &mut impl BufRead) -> (Inbound, Value) {
     (inbound, record)
 }
 
-/// Codex's apps server, which starts when the pin of its feature is lost.
-const APPS_STARTING: &str = r#"{"method":"mcpServer/startupStatus/updated","params":{"name":"codex_apps","status":"starting"}}"#;
-
-/// Like Codex: a `features` table in the configuration of a thread replaces
-/// every feature pin of the launch.
-fn replaces_features(frame: &Value) -> bool {
-    matches!(frame["method"].as_str(), Some("thread/start" | "thread/resume"))
-        && frame["params"]["config"]["features"].is_object()
-        && std::env::args().any(|argument| argument == "features.apps=false")
-}
-
 /// A request that a script may leave out, as if the CLI never answered it.
 fn optional(frame: &Value) -> bool {
     frame["type"] == "control_request" && frame["request"]["subtype"] == "get_context_usage"
@@ -295,8 +286,8 @@ impl Session<'_> {
             };
             let frame = self.expect(&pattern, exact, &defer, timeout(step)?)?;
             self.capture(step, &frame)?;
-            if replaces_features(&frame) {
-                self.send(step, APPS_STARTING)?;
+            if features::replaces_features(&frame) {
+                self.send(step, features::APPS_STARTING)?;
             }
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
