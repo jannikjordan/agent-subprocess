@@ -87,8 +87,6 @@ struct Session<'a> {
     vars: Map<String, Value>,
     /// Frames received or deferred but not consumed yet, in wire order.
     queued: VecDeque<(Value, u64)>,
-    /// Whether the last `command` step's input ran as that command.
-    command_taken: bool,
     inbox: Receiver<Inbound>,
     closed: bool,
     allow_unexpected: bool,
@@ -139,7 +137,6 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         observer,
         vars,
         queued: VecDeque::new(),
-        command_taken: true,
         inbox,
         closed: false,
         allow_unexpected: spec.get("allow_unexpected") == Some(&Value::Bool(true)),
@@ -266,7 +263,7 @@ fn optional(frame: &Value) -> bool {
 impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
-        if command::skips(step, self.command_taken) {
+        if command::skips(step, &self.vars) {
             return Ok(None);
         }
         if let Some(frame) = step.get("send") {
@@ -292,7 +289,7 @@ impl Session<'_> {
             let frame = self.expect(&pattern, exact, &defer, timeout(step)?)?;
             self.capture(step, &frame)?;
             if let Some(command) = step.get("command") {
-                self.command_taken = command::take(command, &frame, &mut self.vars);
+                command::take(command, &frame, &mut self.vars);
             }
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
