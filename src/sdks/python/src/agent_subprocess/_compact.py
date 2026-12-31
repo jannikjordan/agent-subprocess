@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ._codec.inbound import InboundFrames
@@ -59,11 +60,11 @@ class CompactOperation(RunOperation):
         return self.decoders[-1].message if self.decoders else None
 
 
-def compact_request(provider: Provider, session_id: str, cwd: object, model: str | None,
+def compact_request(provider: Provider, session_id: str, cwd: str | Path, model: str | None,
                     deadline_seconds: float) -> RunRequest:
     """The request of a compaction: the settings of a restricted chat and no prompt."""
     return RunRequest(
-        provider, Prompt(""), cwd, model, permissions="prompt_only", session="persistent",
+        provider, cwd, Prompt(""), model, permissions="prompt_only", session="persistent",
         resume_session_id=session_id, deadline_seconds=deadline_seconds,
     )
 
