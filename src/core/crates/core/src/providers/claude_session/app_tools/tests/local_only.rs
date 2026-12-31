@@ -10,6 +10,7 @@ use crate::providers::claude_session::proof::Proof;
 use crate::providers::claude_session::proof::tests::{initialize_reply, settings_reply};
 #[cfg(unix)]
 use crate::system::policy::Asked;
+use crate::system::platform::schema_file::profile_directory::TEST_PROFILE_BASE;
 #[cfg(unix)]
 use std::fs;
 use std::ffi::OsString;
@@ -293,11 +294,14 @@ async fn an_app_tools_chat_is_refused_at_its_own_start() {
         id, Some(frame), &writer, frames, closed, &stop, Instant::now(),
         (mode, crate::system::policy::LocalOnly::On(crate::system::policy::Source::Client)),
     );
-    crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope(
-        [2, 1, 353],
-        process::CHILD_ENVIRONMENT.scope(fake.environment(), session),
-    )
-    .await;
+    // The start fails after the profile root is made, and must take it along.
+    let base = fake.directory.join("profile-base");
+    crate::system::platform::create_private_directory(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let session = process::CHILD_ENVIRONMENT.scope(fake.environment(), session);
+    let session = crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope([2, 1, 353], session);
+    TEST_PROFILE_BASE.scope(base.clone(), session).await;
+    assert!(std::fs::read_dir(&base).unwrap().next().is_none(), "a profile root is left");
     drop((commands, close));
     let result = writer.take_finished_for_test().expect("expected terminal frame");
     assert_eq!(result["session"]["error"]["code"], "local_only_refused", "{result}");

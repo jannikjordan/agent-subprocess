@@ -6,6 +6,7 @@ use super::*;
 use crate::run::operation::TEST_DISCOVERY_CANDIDATES;
 use crate::system::claims::TEST_NAMESPACE;
 use crate::system::platform::create_private_directory;
+use crate::system::platform::schema_file::profile_directory::TEST_PROFILE_BASE;
 use crate::system::policy::Asked;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,13 +36,23 @@ pub(super) fn claims(fake: &Fake) -> PathBuf {
 }
 
 /// Run `operation` in the environment, the claim folder and the test evidence
-/// of `fake`.
+/// of `fake`. No Anthropic profile root may be left when it ends.
 pub(super) async fn scoped<T>(fake: &Fake, operation: impl Future<Output = T>) -> T {
     let launcher = launcher(fake);
     let run = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), operation);
     // The fake's copy stands for the fake in the test evidence of the routes.
     let run = TEST_DISCOVERY_CANDIDATES.scope(vec![launcher], run);
-    evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run)).await
+    let base = fake.root.path().join("profile-base");
+    if !base.exists() {
+        create_private_directory(&base).unwrap();
+    }
+    let base = base.canonicalize().unwrap();
+    let run = evidence::TEST_RUN_ROUTES.scope(routes(), TEST_NAMESPACE.scope(claims(fake), run));
+    // Boxed: one more scope is too much for the stack of a test thread.
+    let outcome = TEST_PROFILE_BASE.scope(base.clone(), Box::pin(run)).await;
+    let left: Vec<_> = fs::read_dir(&base).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "profile roots are left: {left:?}");
+    outcome
 }
 
 /// Send one frame to the dispatcher and give what it finished with.
@@ -411,6 +422,49 @@ async fn route_status_of_the_inventory() {
     cache_organization_settings(&fake);
     dispatch(&fake, inventory_frame(&fake), true).await;
     assert!(fake.observations().is_empty(), "no process may start");
+}
+
+/// How the CLI misbehaves, as steps of its scenario.
+fn misbehaves() -> [Value; 2] {
+    [json!({"exit":1}), json!({"sleep_ms":60000})]
+}
+
+/// `scoped` requires that each of these leaves no profile root.
+#[tokio::test]
+async fn an_account_call_that_fails_or_is_stopped_leaves_nothing() {
+    let calls = [("account", json!({"action":"status"})), ("account", json!({"action":"sign_out"})),
+        ("logout", json!({"action":"sign_out"})),
+        ("login", json!({"action":"sign_in", "method":"code"})), ("account", json!({}))];
+    for (command, action) in calls {
+        for step in misbehaves() {
+            let fake = account_host();
+            let path = fake.root.path().join("scenario.json");
+            let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            scenario[command]["before"] = json!([step]);
+            fs::write(path, scenario.to_string()).unwrap();
+            let mut frame = if action.get("action").is_some() {
+                auth_frame(&fake, action.clone())
+            } else {
+                inventory_frame(&fake)
+            };
+            frame["deadline_seconds"] = json!(3.0);
+            dispatch(&fake, frame, true).await;
+            assert!(!fake.observations().is_empty(), "{command} {step}: nothing started");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_fails_or_is_stopped_leaves_nothing() {
+    for step in misbehaves() {
+        let (fake, _) = proven("max", |script| {
+            script.truncate(7);
+            script.push(step.clone());
+        });
+        let frame = run_frame(&fake, &json!({"deadline_seconds":3.0}));
+        let result = dispatch(&fake, frame, true).await;
+        assert_ne!(result["status"], "succeeded", "{result}");
+    }
 }
 
 /// Fails when the table refuses nothing: these would reach a CLI.
