@@ -489,6 +489,26 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
                 check = await self.checked(session)
                 self.assertEqual(check.status, "unproven", check)
 
+    async def test_blocked_updates_stay_blocked(self):
+        blocked = {"env": {"DISABLE_UPDATES": "1"}}
+        managed = self.root / "policy"
+        managed.mkdir(exist_ok=True)
+        for name, own, environment, policy in (
+            ("own settings", blocked, {}, {}),
+            ("the call", {}, {"DISABLE_UPDATES": "1"}, {}),
+            ("managed settings", {}, {}, blocked),
+        ):
+            with self.subTest(name), self.on_path(self.cli.directory), patch.dict(os.environ, environment):
+                (self.account / "settings.json").write_text(json.dumps(own))
+                (managed / "managed-settings.json").write_text(json.dumps(policy))
+                self.reply = _latest("claude", "1.2.3")
+                check = await self.closed.check_cli_update("claude")
+                self.assertEqual((check.outcome, check.reason), ("checked", "updates_disabled"), check)
+                await self.closed.update_cli("claude")
+                update = [call for call in self.cli.calls() if call["argv"][-1] == "update"][-1]
+                # The updater reads a managed source itself.
+                self.assertEqual(update["env"]["DISABLE_UPDATES"], None if policy else "1", update)
+
     async def test_check_asks_the_channel_of_the_person(self):
         self.own_settings(autoUpdatesChannel="stable")
         self.reply = _latest("claude", "1.2.3")

@@ -47,7 +47,7 @@
         "selected": {"$ref": "install-cli.schema.json#/$defs/artifact"},
         "available_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 32},
         "update_available": {"type": "boolean"},
-        "reason": {"enum": ["update_channel_unknown", "package_managed_installation"]},
+        "reason": {"enum": ["update_channel_unknown", "package_managed_installation", "updates_disabled"]},
         "check": {"$ref": "#/$defs/version_check"},
         "setup_url": {"$ref": "install-cli.schema.json#/$defs/setup_url", "x-frame": {"type": "string", "minLength": 1, "maxLength": 256}},
         "remedy": {"$ref": "install-cli.schema.json#/$defs/result/properties/remedy"},
@@ -78,6 +78,15 @@
           "properties": {"action": {"const": "check"}, "outcome": {"const": "checked"}},
           "required": ["action", "installed", "available_version", "update_available"],
           "maxProperties": 7
+        },
+        {
+          "properties": {
+            "action": {"const": "check"},
+            "outcome": {"const": "checked"},
+            "reason": {"const": "updates_disabled"}
+          },
+          "required": ["action", "installed", "available_version", "update_available", "reason"],
+          "maxProperties": 8
         },
         {
           "properties": {

@@ -99,11 +99,15 @@ Before the thread opens, Codex reports the account folder it uses, its configura
 - The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
 - The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
 - The update channel and the minimum version still apply. The library reads them from the person's `settings.json` and passes them on. A value it cannot read refuses the call, and so does a managed source that sets either.
+- `DISABLE_UPDATES` in the person's `env`, in a managed `env` or in the environment of the call
+  still blocks the update. The updater then answers as it does without the mode, and
+  `check_cli_update` says `updates_disabled` in `reason`. `DISABLE_AUTOUPDATER` and
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stop only background updates, so they are not passed on.
 - The person's settings are not changed.
 - An app whose SDK cannot read [the check of the new version](installers.md#check-of-the-new-version) is refused for an update.
 - After an update the new version has to show, without a prompt, that it is closed: its setup, its settings and its MCP servers. A contradiction gives `check.status` `unfit`, anything else that stops the proof gives `unproven`. No model is called.
 
-This has not been shown with a signed-in account: that the updater and the processes it starts stay closed during a real update. Other settings of the person that control updates, such as `env.DISABLE_UPDATES`, do not reach the updater in the mode.
+This has not been shown with a signed-in account: that the updater and the processes it starts stay closed during a real update.
 
 ## Resume
 

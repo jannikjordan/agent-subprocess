@@ -833,7 +833,7 @@ UPDATE_FINISHED = {
             'available_version': Field(_text(0, 32, pattern='[0-9]+\\.[0-9]+\\.[0-9]+'), required=False, unique=True),
             'update_available': Field(_is_bool, required=False, unique=True),
             'reason': Field(
-                _one_of('update_channel_unknown', 'package_managed_installation'),
+                _one_of('update_channel_unknown', 'package_managed_installation', 'updates_disabled'),
                 required=False,
                 unique=True,
             ),

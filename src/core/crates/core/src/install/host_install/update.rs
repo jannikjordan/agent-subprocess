@@ -190,6 +190,13 @@ impl Operation<'_> {
             Provider::Claude => {
                 let channel = if self.local_only.is_on() {
                     let own = channel::own(&account.store, self.stop, self.deadline).await?;
+                    let off = self.updates_off(&own)
+                        || channel::managed_blocks_updates(&account.store, self.stop, self.deadline)
+                            .await?;
+                    // An SDK that reads the check also knows this reason.
+                    if off && self.version_check {
+                        result["reason"] = json!("updates_disabled");
+                    }
                     Some(own.channel().to_owned())
                 } else {
                     let found = channel::read(&account.store, self.stop, self.deadline).await?;
@@ -314,6 +321,15 @@ impl Operation<'_> {
             .await;
         // An earlier error keeps precedence over a removal that timed out.
         outcome.and_then(|value| removal.map(|()| value))
+    }
+
+    /// Whether the call's environment or the person's settings block updates.
+    fn updates_off(&self, own: &channel::Own) -> bool {
+        let called = platform::environment()
+            .get(OsStr::new(channel::UPDATES_OFF))
+            .and_then(|value| value.to_str())
+            .is_some_and(channel::is_on);
+        called || own.updates_off
     }
 
     fn check_running(&self) -> Result<(), Failure> {
@@ -447,14 +463,18 @@ impl Operation<'_> {
 
     async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
-        let kept = match self.local_only.is_on() {
-            true => channel::own(&account.store, self.stop, self.deadline).await?.into_settings(),
-            false => Default::default(),
-        };
-        // The mode's environment is already the closed one.
-        let base = match self.local_only.is_on() {
-            true => restricted_environment().into_iter().collect(),
-            false => platform::environment(),
+        // The mode's environment is already the closed one. What the person and
+        // the call say about updates has to reach the updater all the same.
+        let (base, kept) = match self.local_only.is_on() {
+            true => {
+                let own = channel::own(&account.store, self.stop, self.deadline).await?;
+                let mut base: Environment = restricted_environment().into_iter().collect();
+                if self.updates_off(&own) {
+                    base.insert(channel::UPDATES_OFF.into(), "1".into());
+                }
+                (base, own.into_settings())
+            }
+            false => (platform::environment(), Default::default()),
         };
         let mut argv = vec![binary.as_os_str().into()];
         argv.extend(local_only_update_arguments(self.local_only, kept).into_iter().map(OsString::from));

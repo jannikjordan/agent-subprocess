@@ -44,6 +44,9 @@ The Claude channel is `autoUpdatesChannel` from managed settings, then from `set
 An empty, dangling or unreadable source, or disagreeing managed sources, give
 `update_channel_unknown`. All sources together have one limit of 256 files and 8 MB.
 
+With [local calls only](local-only.md#updates), a `DISABLE_UPDATES` that blocks the update gives
+`updates_disabled` in `reason`, next to the available version.
+
 A missing file sets nothing. WSL also gives it, because Windows policy
 cannot be read there. `update_cli` still works.
 

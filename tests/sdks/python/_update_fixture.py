@@ -10,7 +10,8 @@ from _scenarios import install_sidecar, read_observations, write_scenario
 
 VERSIONS = {"codex": "codex-cli {}", "claude": "{} (Claude Code)"}
 _ENV = ("CODEX_NON_INTERACTIVE", "CODEX_EXEC_SERVER_URL", "DO_NOT_TRACK", "CODEX_HOME",
-        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CRON", "HTTPS_PROXY", "PLANTED_VARIABLE")
+        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CRON", "HTTPS_PROXY", "PLANTED_VARIABLE",
+        "DISABLE_UPDATES")
 
 
 def binary_name(provider):

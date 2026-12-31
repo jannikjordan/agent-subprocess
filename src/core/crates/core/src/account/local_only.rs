@@ -121,9 +121,10 @@ pub(crate) fn judged(settings: &Map<String, Value>) -> bool {
     settings.iter().all(|(name, value)| {
         let repeated = match (value, switches.get(name)) {
             // An `env` may set some of the variables, each to the same value.
-            (Value::Object(set), Some(Value::Object(ours))) => {
-                set.iter().all(|(name, value)| ours.get(name) == Some(value))
-            }
+            // Blocking updates only takes something away.
+            (Value::Object(set), Some(Value::Object(ours))) => set
+                .iter()
+                .all(|(name, value)| name == "DISABLE_UPDATES" || ours.get(name) == Some(value)),
             (value, Some(ours)) => value == ours,
             (value, None) => name == "channelsEnabled" && *value == Value::Bool(false),
         };
