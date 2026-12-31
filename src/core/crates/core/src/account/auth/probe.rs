@@ -1,7 +1,11 @@
 //! The account and model reads of a CLI: control messages over stdin, without
 //! a prompt.
 
+use crate::system::process::StartGate;
 use super::*;
+use crate::account::local_only::admit_start;
+use crate::providers::restrict_launch;
+use crate::system::policy::LocalOnly;
 
 fn control(request_id: &str, request: Value) -> Vec<u8> {
     rpc(&[json!({ "type": "control_request", "request_id": request_id, "request": request })])
@@ -186,7 +190,7 @@ pub(crate) fn codex_reported_plan(params: &Value) -> Option<String> {
 /// Run a control probe. A rejected answer closes stdin, so the child can
 /// release its working directory, and is reported after cleanup.
 pub(super) async fn run_control_probe(
-    argv: &[OsString],
+    (argv, gate): (&[OsString], StartGate),
     cwd: &Path,
     probe: &mut dyn ControlProbe,
     label: &'static str,
@@ -215,7 +219,7 @@ pub(super) async fn run_control_probe(
         records: crate::system::process::RecordMode::Json,
         label,
     };
-    let code = run_child(invocation, &mut reply, stop, deadline, None)
+    let code = run_child((invocation, gate), &mut reply, stop, deadline, None)
         .await?
         .complete()?
         .code;
@@ -289,6 +293,7 @@ impl ControlProbe for CatalogProbe {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn inventory_models(
     provider: Provider,
     argv: &[OsString],
@@ -296,7 +301,19 @@ pub(crate) async fn inventory_models(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Vec<crate::rules::model_catalog::Model>> {
-    let probe = read_catalog(provider, argv, cwd, stop, deadline).await?;
+    models_of(provider, argv, cwd, LocalOnly::Off, stop, deadline).await
+}
+
+/// The models the CLI lists, read without a thread or prompt.
+pub(crate) async fn models_of(
+    provider: Provider,
+    argv: &[OsString],
+    cwd: &Path,
+    local_only: LocalOnly,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Vec<crate::rules::model_catalog::Model>> {
+    let probe = read_catalog(provider, argv, cwd, local_only, stop, deadline).await?;
     Ok(match provider {
         Provider::Codex => probe.catalog.inventory(),
         Provider::Claude => probe.models.ok_or_else(crate::rules::model_catalog::unavailable)?,
@@ -308,10 +325,9 @@ pub(crate) async fn codex_family_id(
     argv: &[OsString],
     cwd: &Path,
     (family, effort): (&str, Option<&str>),
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<String> {
-    let probe = read_catalog(Provider::Codex, argv, cwd, stop, deadline).await?;
+    let probe = read_catalog(Provider::Codex, argv, cwd, local_only, stop, deadline).await?;
     Ok(probe.catalog.resolve(family, effort)?)
 }
 
@@ -320,19 +336,25 @@ async fn read_catalog(
     provider: Provider,
     argv: &[OsString],
     cwd: &Path,
+    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<CatalogProbe> {
-    let launch = match provider {
-        Provider::Codex => account_launch(provider, cwd)?,
-        Provider::Claude => claude_usage_launch(),
+    let (launch, start) = match provider {
+        Provider::Codex => (account_launch(provider, cwd)?, StartGate::never_in_local_only(local_only, "Codex models")),
+        Provider::Claude => {
+            let mut launch = claude_usage_launch();
+            restrict_launch(&mut launch, local_only);
+            (launch, admit_start(local_only, "Claude models", cwd, stop, deadline).await?)
+        }
     };
     let argv = command(argv, launch.argv());
     let mut probe = CatalogProbe {
         provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None, complete: false,
     };
     let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
-    match run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget).await {
+    let read = run_control_probe((&argv, start), cwd, &mut probe, hook_label!("account"), stop, budget);
+    match read.await {
         Ok(0) if probe.complete => Ok(probe),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
         _ => Err(crate::rules::model_catalog::unavailable().into()),

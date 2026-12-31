@@ -14,12 +14,14 @@ mod start;
 mod title;
 mod turn;
 
+use crate::system::policy::LocalOnly;
 pub(super) use account::{account_changed, account_drift};
 pub(super) use failures::{
     remote_failure, turn_failure, turn_outcome, typed_turn_failure, unexpected_response,
 };
 pub(super) use turn::turn_id;
 
+use crate::system::process::StartGate;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -67,6 +69,7 @@ pub(super) struct AppServer {
     /// A configured one-turn run: ordinary sources, existing trust and stricter attestation.
     configured: bool,
     settings: CodexSettings,
+    local_only: LocalOnly,
 }
 
 pub(crate) async fn prepare(
@@ -160,6 +163,7 @@ async fn prepare_with(
         store,
         configured,
         settings: settings.unwrap_or_default(),
+        local_only: request.local_only,
     })
 }
 
@@ -314,7 +318,7 @@ impl AppServer {
                 connection.drive(controls, &self.store, close_by, diagnostic).await
             };
             let session =
-                process::with_session_child(spec, stop, startup, exchange, |next| match next {
+                process::with_session_child((spec, StartGate::never_in_local_only(self.local_only, "A Codex chat")), stop, startup, exchange, |next| match next {
                     Next::Close | Next::Drained if self.configured => {
                         Some(*close_by.get_or_init(|| one_turn_close(events, diagnostic)))
                     }

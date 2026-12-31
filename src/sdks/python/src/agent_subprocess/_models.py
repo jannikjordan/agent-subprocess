@@ -261,9 +261,7 @@ class RunRequest(_ModelSelection, _RunInput):
         removed = [definition.name for definition in fields(self)].index("max_used_percent")
         if len(state) > removed and type(state[removed]) is bool:
             if state[removed]:
-                raise RunSettingError(
-                    "unsupported_setting", INPUT_MESSAGES["attested_removed"],
-                )
+                raise RunSettingError("unsupported_setting", INPUT_MESSAGES["attested_removed"])
             state = [*state[:removed], *state[removed + 1:]]
         _restore_slots(self, state)
 
@@ -432,6 +430,8 @@ class _Origin:
     core_version: str
     features: tuple[str, ...]
     system: str
+    wishes: tuple[str, ...] = ()  # the client's "local only" members
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)

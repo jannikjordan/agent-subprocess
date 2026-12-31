@@ -6,6 +6,7 @@ mod auth;
 pub(crate) mod delivery;
 pub(crate) mod facts;
 mod legacy;
+pub(crate) mod local;
 mod run;
 #[cfg(test)]
 mod tests;

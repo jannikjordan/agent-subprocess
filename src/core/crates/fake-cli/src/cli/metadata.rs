@@ -67,6 +67,10 @@ pub(crate) fn help(context: &Context, scenario: &Value, args: &[String]) -> Outc
     }
     let field = |name: &str| spec.and_then(|spec| spec.get(name));
     let mut scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    // "Local calls only" puts its settings before the probed command.
+    if scope.first() == Some(&"--settings") {
+        scope.drain(..scope.len().min(2));
+    }
     if scope.len() > 1
         && let Some(before) = field("nested_before")
         && let Some(code) = run_before(context, json!({"before": before}).as_object().unwrap())?

@@ -1,6 +1,8 @@
 //! The state of a one-shot turn and the checks of what Claude reports.
 
 use super::*;
+use super::calls::stream_continuation;
+use tokio::sync::oneshot;
 
 pub(super) struct Turn<'a> {
     pub(super) request: &'a RunFrame,
@@ -18,6 +20,8 @@ pub(super) struct Turn<'a> {
 #[derive(Default)]
 pub(super) struct Control {
     next_id: u64,
+    /// Answers once the outstanding request is written completely.
+    pub(super) written: Option<oneshot::Receiver<()>>,
     pub(super) outstanding: Option<(String, &'static str, Instant)>,
 }
 
@@ -27,7 +31,13 @@ impl Control {
         let id = format!("app-tools-{}", self.next_id);
         let frame = codec::control(&id, subtype);
         self.outstanding = Some((id, subtype, deadline));
+        self.written = None;
         frame
+    }
+
+    /// Whether Claude has the whole outstanding request.
+    pub(super) fn delivered(&mut self) -> bool {
+        self.written.take().is_some_and(|mut written| written.try_recv().is_ok())
     }
 
     pub(super) fn overdue(&self) -> bool {
@@ -118,6 +128,28 @@ pub(super) fn carries_turn(kind: &str, frame: &Value) -> bool {
     }
 }
 
+/// Whether a record after the result shows that Claude still works. Answers to
+/// the core's requests and the other traffic of the app servers do not.
+pub(super) fn continues(frame: &Value) -> bool {
+    match frame["type"].as_str() {
+        Some("control_response") => false,
+        Some("control_request") => {
+            frame["request"]["subtype"] != "mcp_message"
+                || frame["request"]["message"]["method"] == "tools/call"
+        }
+        Some(kind) => !is_stream_ping(kind, frame) && carries_turn(kind, frame),
+        None => false,
+    }
+}
+
+/// Stream pings and extensions, which take part in nothing.
+pub(super) fn is_stream_ping(kind: &str, frame: &Value) -> bool {
+    kind == "stream_event"
+        && frame["event"]["type"]
+            .as_str()
+            .is_some_and(|kind| kind != "message_start" && !stream_continuation(kind))
+}
+
 pub(super) fn check_mode(frame: &Value) -> Result<()> {
     if frame
         .get("permissionMode")
@@ -150,6 +182,13 @@ pub(super) fn check_provenance(server: &Value, name: &str) -> Result<()> {
         return Err(mismatch("Claude reported different app MCP launch metadata.").into());
     }
     Ok(())
+}
+
+/// "Local calls only" needs what today's CLI reports for a server over the
+/// control channel, not only the absence of a contradiction.
+pub(super) fn complete_provenance(server: &Value) -> bool {
+    let named = |name: &str| server[name].as_str().is_some_and(|value| !value.is_empty());
+    named("transport") && named("scope") && named("source")
 }
 
 pub(super) fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> Result<bool> {

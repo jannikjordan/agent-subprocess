@@ -9,6 +9,7 @@ use super::transport;
 use crate::base::failure::Failure;
 use crate::system::process::{self, Stop};
 use crate::providers::Provider;
+use crate::system::policy::LocalOnly;
 use host::{Account, Script};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -21,10 +22,9 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(5);
 pub(super) async fn run(
     provider: Provider,
     result: &mut Value,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<(), Failure> {
-    let account = host::prerequisites(provider, stop, deadline).await?;
+    let account = host::prerequisites(provider, (stop, deadline, local_only)).await?;
     // Lock the account directory itself so aliases and separate core processes
     // share one claim, without creating a mutable lock file. Windows has a
     // claim file per account.
@@ -45,7 +45,7 @@ pub(super) async fn run(
     })
     .await?;
     let folder = scratch.path();
-    let outcome = install(provider, &account, &destination, folder, result, stop, deadline).await;
+    let outcome = install(provider, &account, &destination, folder, result, (stop, deadline, local_only)).await;
     // A cancelled or expired run still removes its folder before it answers, so
     // only a stall of the filesystem abandons the removal.
     let (_handle, running) = process::stop_channel();
@@ -65,8 +65,7 @@ async fn install(
     destination: &Destination,
     folder: &Path,
     result: &mut Value,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
 ) -> Result<(), Failure> {
     let recipe = super::recipe(provider);
     let script_path = folder.join(recipe.script.unwrap_or_default());
@@ -75,6 +74,7 @@ async fn install(
         env: host::installer_environment(provider, account),
         stop,
         deadline,
+        local_only,
     };
     let before = destination.fingerprint("destination-inspect", &ctx).await?;
 

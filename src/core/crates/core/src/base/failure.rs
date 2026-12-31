@@ -15,6 +15,8 @@ pub struct Failure {
     setting: Option<Box<(Option<String>, &'static str)>>,
     /// When a limit resets, as ISO time.
     resets_at: Option<Box<str>>,
+    /// The CLI reported something that contradicts the proof of "local calls only".
+    contradiction: bool,
 }
 
 impl Failure {
@@ -25,7 +27,17 @@ impl Failure {
             reason: None,
             setting: None,
             resets_at: None,
+            contradiction: false,
         }
+    }
+
+    pub(crate) fn contradicting(mut self) -> Self {
+        self.contradiction = true;
+        self
+    }
+
+    pub(crate) fn contradicts_the_proof(&self) -> bool {
+        self.contradiction
     }
 
     /// The request asks for something this route cannot do.

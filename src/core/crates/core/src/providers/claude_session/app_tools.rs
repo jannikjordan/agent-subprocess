@@ -16,9 +16,16 @@ pub(crate) mod session;
 mod tests;
 mod turn;
 
+use crate::system::process::StartGate;
+use crate::account::local_only::admit_start;
+use crate::providers::claude_session::proof::Proof;
+use crate::providers::restrict_launch;
+use crate::system::policy::LocalOnly;
 pub(crate) use calls::ToolEvent;
 pub(crate) use config::{Config, config, session_config};
-pub(crate) use launch::{Needs, Route, discovery, minimum};
+#[cfg(test)]
+pub(crate) use launch::discovery;
+pub(crate) use launch::{Needs, Route, discovery_in, minimum};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -55,7 +62,7 @@ use relay::Relay;
 #[cfg(test)]
 use turn::count_informational;
 use turn::{
-    Control, Turn, carries_turn, check_mode, check_provenance, contradicts_account, observe_account,
+    Control, Turn, carries_turn, check_mode, check_provenance, complete_provenance, contradicts_account, observe_account,
     status_matches,
 };
 
@@ -159,7 +166,7 @@ async fn prepare(
     provider: Provider,
     route: Route,
     selection: &ModelSelection,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     config: &Config,
     window: Option<u64>,
     cwd: &Path,
@@ -171,12 +178,13 @@ async fn prepare(
     crate::providers::validate_model_effort(provider, model, effort)?;
     let (mut launch, operand) = launch(config, model, effort);
     super::add_window(&mut launch, window);
+    restrict_launch(&mut launch, local_only);
     let probe = crate::run::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
         provider,
         config.needs(route),
         platform,
-        executable,
+        (executable, local_only),
         (&launch, None),
         probe.path(),
         stop,
@@ -202,6 +210,7 @@ async fn prepare(
         stop,
         deadline,
         &store,
+        local_only,
     )
     .await?;
     let mut command = process::command(&installation.argv, launch.argv());
@@ -245,7 +254,7 @@ async fn beside_servers<T, Fut: Future<Output = Result<T>>>(
         };
         let revoke = server::Revoke(fence);
         servers.push(Some(Box::pin(process::with_server_child(
-            app,
+            (app, StartGate::not_a_provider()),
             &halted,
             startup,
             move |input, output| async move {
@@ -359,7 +368,7 @@ pub(crate) async fn run(
         &mut Option<PrivateFile>,
     ),
     writer: &Writer,
-    stop: &Stop,
+    (local_only, stop): (LocalOnly, &Stop),
     deadline: Instant,
 ) -> Result<()> {
     let Prepared {
@@ -370,7 +379,7 @@ pub(crate) async fn run(
         request.provider,
         Route::Run,
         &request.selection,
-        request.executable.as_deref(),
+        (request.executable.as_deref(), local_only),
         config,
         None,
         cwd,
@@ -389,6 +398,7 @@ pub(crate) async fn run(
     let claude = |links| async move {
         let (relay, replies) = connect(config, fence, links, stop, startup).await?;
         verify_store(store, startup).await?;
+        let admitted = admit_start(local_only, "This app tools run", cwd, stop, deadline).await?;
         let mut turn = Turn {
             request,
             writer,
@@ -406,7 +416,8 @@ pub(crate) async fn run(
                 relay,
                 startup,
                 Some(deadline),
-            ),
+            )
+            .proving((local_only != LocalOnly::Off).then(|| Proof::for_app_tools(command))),
             replies,
         };
         let spec = Spec {
@@ -415,8 +426,8 @@ pub(crate) async fn run(
             env: process::restricted_environment(),
             label: hook_label!("run"),
         };
-        process::with_one_turn_child_diagnostics(
-            spec,
+        let run = process::with_one_turn_child_diagnostics(
+            (spec, admitted),
             stop,
             deadline,
             |input, output| async {
@@ -425,8 +436,8 @@ pub(crate) async fn run(
                 outcome
             },
             classify_policy_conflict,
-        )
-        .await
+        );
+        run.await
     };
     let ended = beside_servers(config, cwd, fence, writer, startup, claude).await;
     *auth_source = account.source();
@@ -438,6 +449,7 @@ pub(crate) async fn run(
         (Err(_), Err(crate::base::failure::Error::Fail(failure)))
             if lost.get()
                 && failure.reason().is_none()
+                && !failure.contradicts_the_proof()
                 && matches!(failure.code, "provider_error" | "protocol_error") =>
         {
             Err(server_error(true).into())

@@ -1,5 +1,6 @@
 //! The stop, settle and verdict contract of each way to run a child.
 
+use crate::system::process::StartGate;
 use super::session::Closed;
 use super::*;
 use crate::base::failure::{Error, Failure, Result};
@@ -56,7 +57,7 @@ async fn an_observed_helper_counts_as_settled_when_it_never_started() {
     let helper = Helper::new(serde_json::json!([{"touch":"started"}, {"exit":0}]));
     let (handle, stop) = stop_channel();
     handle.request(StopReason::Cancel);
-    let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async {
+    let (result, settled) = with_observed_child((helper.spec(), crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |_, _| async {
         Ok(())
     })
     .await;
@@ -72,7 +73,7 @@ async fn an_observed_helper_that_fails_after_its_spawn_is_not_settled() {
     spec.argv = vec![helper.directory.path().join("missing").into()];
     let (_handle, stop) = stop_channel();
     let (result, settled) =
-        with_observed_child(spec, &stop, Instant::now() + PATIENCE, |_, _| async { Ok(()) }).await;
+        with_observed_child((spec, crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |_, _| async { Ok(()) }).await;
     assert!(result.is_err());
     // POSIX creates the child before it can report a failed exec.
     assert_eq!(settled, cfg!(windows));
@@ -82,7 +83,7 @@ async fn an_observed_helper_that_fails_after_its_spawn_is_not_settled() {
 async fn an_observed_helper_returns_its_exchange_and_settles() {
     let helper = Helper::new(serde_json::json!([{"exit":0}]));
     let (_handle, stop) = stop_channel();
-    let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, output| async {
+    let (result, settled) = with_observed_child((helper.spec(), crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |_, output| async {
         read_to_end(output).await?;
         Ok(7)
     })
@@ -95,7 +96,7 @@ async fn an_observed_helper_returns_its_exchange_and_settles() {
 async fn a_stop_ends_an_observed_exchange() {
     let helper = Helper::new(serde_json::json!([{"sleep_ms":60000}, {"exit":0}]));
     let (handle, stop) = stop_channel();
-    let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async move {
+    let (result, settled) = with_observed_child((helper.spec(), crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |_, _| async move {
         handle.request(StopReason::Cancel);
         std::future::pending::<Result<()>>().await
     })
@@ -109,7 +110,7 @@ async fn an_auth_exchange_handles_its_own_stop() {
     let helper = Helper::new(serde_json::json!([{"sleep_ms":60000}, {"exit":0}]));
     let (handle, stop) = stop_channel();
     let waited = stop.clone();
-    let result = with_auth_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async move {
+    let result = with_auth_child((helper.spec(), crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |_, _| async move {
         handle.request(StopReason::Cancel);
         waited.wait().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -124,7 +125,7 @@ async fn a_session_stop_beats_the_result_of_its_exchange() {
     let helper = Helper::new(serde_json::json!([{"sleep_ms":60000}, {"exit":0}]));
     let (handle, stop) = stop_channel();
     let result = with_session_child_diagnostics(
-        helper.spec(),
+        (helper.spec(), crate::system::process::StartGate::off()),
         &stop,
         Instant::now() + PATIENCE,
         |_, _| async move {
@@ -144,7 +145,7 @@ async fn a_session_stop_beats_the_result_of_its_exchange() {
 async fn a_one_turn_reports_the_session_error_before_the_exit_status() {
     let helper = Helper::new(serde_json::json!([{"exit":7}]));
     let (_handle, stop) = stop_channel();
-    let result = with_one_turn_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, output| async {
+    let result = with_one_turn_child((helper.spec(), crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |_, output| async {
         read_to_end(output).await?;
         Err::<(), _>(Failure::protocol("The session failed.").into())
     })
@@ -203,13 +204,12 @@ async fn a_spawn_gate_is_asked_on_the_spawner_and_can_refuse() {
             label: "run",
         };
         let (_handle, stop) = stop_channel();
-        let result = run_child_gated(
-            invocation,
+        let result = run_child(
+            (invocation, StartGate::checked(gate)),
             &mut |_| Ok(Reply::Nothing),
             &stop,
             Instant::now() + PATIENCE,
             None,
-            Some(gate),
         )
         .await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -222,6 +222,20 @@ async fn a_spawn_gate_is_asked_on_the_spawner_and_can_refuse() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_start_without_a_check_creates_no_process_in_the_mode() {
+    let helper = Helper::new(serde_json::json!([{"touch":"started"}, {"exit":0}]));
+    let (_handle, stop) = stop_channel();
+    let deadline = Instant::now() + PATIENCE;
+    let on = crate::system::policy::LocalOnly::On(crate::system::policy::Source::Client);
+    // A second check behind it does not open the start again.
+    let gate = StartGate::never_in_local_only(on, "Test").and(Box::new(|| Ok(())));
+    let started = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, gate);
+    let failure = started.await.err().expect("refused");
+    assert_eq!(code(failure.error), "local_only_refused");
+    assert!(!helper.directory.path().join("started").exists());
 }
 
 #[tokio::test]
@@ -249,8 +263,8 @@ async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
     // A first spec may build the fake CLI, which must not use up the deadline.
     let (held_spec, queued_spec) = (helper.spec(), helper.spec());
     let deadline = Instant::now() + PATIENCE;
-    let first = start(held_spec, &stop, deadline, StdioMode::Pipes, None, Some(blocker));
-    let queued = start(queued_spec, &stop, deadline, StdioMode::Pipes, None, Some(gate));
+    let first = start(held_spec, &stop, deadline, StdioMode::Pipes, None, StartGate::checked(blocker));
+    let queued = start(queued_spec, &stop, deadline, StdioMode::Pipes, None, StartGate::checked(gate));
     tokio::pin!(first, queued);
     // One poll sends each request; the held gate keeps both unanswered.
     tokio::select! {
@@ -308,7 +322,7 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
     assert!(!sys::orphan_adoption_available());
     let (_handle, stop) = stop_channel();
     let (entered, exchange_entered) = tokio::sync::oneshot::channel();
-    let abandoned = with_auth_child(spec, &stop, Instant::now() + PATIENCE, |input, output| async move {
+    let abandoned = with_auth_child((spec, crate::system::process::StartGate::off()), &stop, Instant::now() + PATIENCE, |input, output| async move {
         let _pipes = (input, output);
         entered.send(()).unwrap();
         std::future::pending::<Result<()>>().await
@@ -354,7 +368,7 @@ impl Grouped {
         let helper = Helper::new(steps.into());
         let spec = helper.spec();
         let (_handle, stop) = stop_channel();
-        let mut child = start(spec, &stop, Instant::now() + PATIENCE, StdioMode::Pipes, None, None)
+        let mut child = start(spec, &stop, Instant::now() + PATIENCE, StdioMode::Pipes, None, crate::system::process::StartGate::off())
             .await
             .map_err(|failure| failure.error)
             .unwrap();

@@ -185,6 +185,7 @@ class AssistantSession:
 
     def __init__(
         self, core: CoreLocation, request: SessionRequest, executable: tuple[str, ...] | None,
+        wishes: tuple[str, ...] = (),
     ):
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
@@ -198,7 +199,7 @@ class AssistantSession:
         self._finished: SessionResult | None = None
         self._transport = CoreTransport(
             core, SessionOperation(self._ref, request, executable), lambda frame: None,
-            on_settled=self._settle, session_sink=self._on_frame,
+            on_settled=self._settle, session_sink=self._on_frame, wishes=wishes,
         )
         self._receipts = _ReceiptDispatcher(self._transport)
 

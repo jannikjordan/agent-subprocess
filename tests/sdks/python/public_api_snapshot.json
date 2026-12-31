@@ -15,6 +15,8 @@
     "AuthGuiStarted",
     "AuthState",
     "AuthTerminalStarted",
+    "LocalOnlyFunction",
+    "LocalOnlyStatus",
     "InstalledCli",
     "InstallerAvailability",
     "InstallResult",
@@ -370,6 +372,72 @@
           {
             "name": "sequence",
             "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "LocalOnlyFunction": {
+      "kind": "class",
+      "doc": "One function a CLI could use to reach beyond this computer.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(name: str, state: Literal['closed_by_switch', 'closed_no_call', 'not_checked'], reason: str) -> None",
+        "fields": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "state",
+            "type": "Literal['closed_by_switch', 'closed_no_call', 'not_checked']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "LocalOnlyStatus": {
+      "kind": "class",
+      "doc": "Whether local calls only is on, who turned it on, and what it closes.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(on: bool, source: Literal['policy', 'client'] | None, functions: tuple[agent_subprocess.LocalOnlyFunction, ...]) -> None",
+        "fields": [
+          {
+            "name": "on",
+            "type": "bool",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "source",
+            "type": "Literal['policy', 'client'] | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "functions",
+            "type": "tuple[agent_subprocess.LocalOnlyFunction, ...]",
             "default": null,
             "default_factory": false,
             "repr": true
@@ -864,6 +932,11 @@
           "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive', 'auth'] | None = None, include_models: bool = False) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
           "doc": "Read provider snapshots without inference; operation opts into extra capability probes."
         },
+        "local_only_status": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.LocalOnlyStatus",
+          "doc": "Read now whether local calls only is on for this client."
+        },
         "open_session": {
           "kind": "coroutine",
           "signature": "(self, request: agent_subprocess.SessionRequest) -> agent_subprocess.AssistantSession",
@@ -901,8 +974,8 @@
         },
         "__init__": {
           "kind": "function",
-          "signature": "(self, *, executables: collections.abc.Mapping[Literal['codex', 'claude'], str | pathlib.Path | tuple[str | pathlib.Path, ...]] | None = None)",
-          "doc": "Initialize self.  See help(type(self)) for accurate signature."
+          "signature": "(self, *, executables: collections.abc.Mapping[Literal['codex', 'claude'], str | pathlib.Path | tuple[str | pathlib.Path, ...]] | None = None, local_only: bool = False, require_local_only: bool = False)",
+          "doc": "`local_only` keeps every operation of this client on this computer;\n`require_local_only` refuses them unless the host's policy does. No\nsetting turns either off again."
         }
       }
     },

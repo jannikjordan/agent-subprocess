@@ -2,6 +2,7 @@
 
 pub(crate) mod check;
 pub(crate) mod evidence;
+pub(crate) mod local_only;
 pub(crate) mod model_catalog;
 pub(crate) mod refusal;
 pub(crate) mod run_rules;

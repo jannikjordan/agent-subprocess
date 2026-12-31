@@ -3,9 +3,12 @@
 //! of the entry as the same fresh question would be.
 
 use super::facts::Facts;
+use super::local::close;
 use super::{LegacyQuery, Query, RunQuery, answer, profiles};
+use crate::base::failure::Failure;
 use crate::rules::run_rules::{self, table};
 use crate::system::platform::Platform;
+use crate::system::policy::LocalOnly;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -21,16 +24,28 @@ const RETENTIONS: [(Option<&str>, bool); 5] = [
 
 /// Add `status_answers` to each entry the core can read back. The entries of an
 /// inventory are otherwise unchanged.
+#[cfg(test)]
 pub(crate) fn attach(
     entries: &mut [Value],
     core_features: &Value,
     requested: Option<&str>,
     platform: Platform,
 ) {
+    attach_under(entries, core_features, requested, platform, &Ok(LocalOnly::Off));
+}
+
+/// As [`attach`], with the answers of an inventory that was admitted under `local`.
+pub(crate) fn attach_under(
+    entries: &mut [Value],
+    core_features: &Value,
+    requested: Option<&str>,
+    platform: Platform,
+    local: &Result<LocalOnly, Failure>,
+) {
     let requested = requested.map(Value::from);
     for entry in entries {
         if let Some(facts) = Facts::read(entry, core_features, requested.as_ref()) {
-            entry["status_answers"] = defaults(&facts, platform);
+            entry["status_answers"] = defaults(&facts, platform, local);
         }
     }
 }
@@ -38,13 +53,14 @@ pub(crate) fn attach(
 /// `queries` lists each `[key, answer numbers]`, `answers` each row once. A key
 /// is `[operation, permissions, session, resume, approval_mode]`, null where
 /// the question carries no such member.
-fn defaults(facts: &Facts, platform: Platform) -> Value {
+fn defaults(facts: &Facts, platform: Platform, local: &Result<LocalOnly, Failure>) -> Value {
     let mut answers = Vec::new();
     let mut numbers = HashMap::new();
     let queries: Vec<Value> = questions()
         .map(|(key, query)| {
             // A question without native tools is never refused.
-            let rows = answer(&query, facts, platform).unwrap_or_default();
+            let mut rows = answer(&query, facts, platform).unwrap_or_default();
+            close(&mut rows, &query, facts, local);
             let rows: Vec<usize> = rows
                 .iter()
                 .map(|status| {

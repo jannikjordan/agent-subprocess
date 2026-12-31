@@ -8,13 +8,14 @@ named with its reason, so a new or removed one fails.
 import ast
 import dataclasses
 import json
+import typing
 import unittest
 from pathlib import Path
 
 from _repository import SCHEMA_DIR
 
 import agent_subprocess
-from agent_subprocess import RunRequest, SessionRequest
+from agent_subprocess import LocalOnlyStatus, RunRequest, SessionRequest
 
 PACKAGE = Path(agent_subprocess.__file__).parent
 
@@ -33,6 +34,8 @@ LITERALS = {
     "_auth.AuthState": ("auth", "$defs/state"),
     "_auth.AuthOutcome": ("auth", "$defs/outcome"),
     "_auth.AuthCancellation": ("auth", "$defs/cancellation"),
+    "_local_only.LocalOnlyFunction.state": ("local-only", "properties/functions/items/properties/state"),
+    "_local_only.LocalOnlyStatus.source": ("local-only", "properties/source"),
     "_client.Client.list_providers.operation": ("list-providers", "properties/operation"),
     "_models.Provider": ("common", "$defs/provider"),
     "_models.AuthStatus": ("common", "$defs/provider_info/properties/auth_status"),
@@ -60,6 +63,8 @@ NO_COUNTERPART = {
     "_codec.fields.Inner": "a type annotation of the codec, not a public value",
     "_models.ProviderInfo.feature_status.permissions": "repeats one value of Permission, which is compared",
 }
+# The schema lists null among these values; the SDK states it as `| None` beside them.
+NULLABLE = {"_local_only.LocalOnlyStatus.source": (LocalOnlyStatus, "source")}
 # Each session event class names its own kind; together they are the schema's kinds.
 EVENT_KINDS = "_session_events."
 # The settings without a default.
@@ -102,7 +107,13 @@ class SchemaValuesTest(unittest.TestCase):
             values = node["enum"] if "enum" in node else node["const"]
             values = values if isinstance(values, list) else [values]
             with self.subTest(name):
-                self.assertEqual(sorted(found[name]), sorted([*values, *SDK_VALUES.get(name, [])]))
+                stated = found[name]
+                if name in NULLABLE:
+                    owner, member = NULLABLE[name]
+                    self.assertIn(type(None), typing.get_args(typing.get_type_hints(owner)[member]))
+                    stated = [*stated, None]
+                # By repr, since a schema can list null beside its texts.
+                self.assertEqual(sorted(stated, key=repr), sorted([*values, *SDK_VALUES.get(name, [])], key=repr))
 
     def test_setting_defaults_are_the_schema_defaults(self):
         for kind, selection in ((RunRequest, "selection"), (SessionRequest, "chat_selection")):

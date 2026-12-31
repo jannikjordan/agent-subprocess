@@ -6,11 +6,13 @@ use tokio::time::Instant;
 #[cfg(target_os = "macos")]
 use super::GRACE;
 use super::{
-    Child, Spec, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, settle_orphans,
+    Child, Spec, StartGate, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, settle_orphans,
     spawn_contained_with_status,
 };
 #[cfg(debug_assertions)]
 use super::{cleanup, start};
+#[cfg(debug_assertions)]
+use crate::system::policy::LocalOnly;
 
 /// Check whether the core can safely supervise a launch in the caller's terminal.
 pub(crate) fn native_auth_terminal() -> bool {
@@ -197,7 +199,7 @@ async fn descendants_gone(child: &mut Child, mode: StdioMode, stop: &Stop, deadl
 
 /// Run a contained authentication command without installing stream readers.
 pub(crate) async fn run_auth_command(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     progress: AuthProgress<'_>,
@@ -215,7 +217,7 @@ pub(crate) async fn run_auth_command(
     };
     let notify = || unsafe_cleanup.notify();
     let notice = cleanup_unsafe.map(|_| &notify as &(dyn Fn() + Sync));
-    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, None).await {
+    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, gate).await {
         Ok(child) => child,
         Err(failure) => {
             unsafe_cleanup.settle(deadline).await?;
@@ -248,8 +250,13 @@ pub(crate) async fn run_auth_command(
 }
 
 #[cfg(debug_assertions)]
-pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
-    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, None).await {
+pub(crate) async fn hold_contained_fake(
+    (spec, local_only): (Spec, LocalOnly),
+    stop: &Stop,
+    deadline: Instant,
+) {
+    let gate = StartGate::never_in_local_only(local_only, "A chat");
+    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, gate).await {
         stop.wait().await;
         cleanup(&mut child).await;
     }

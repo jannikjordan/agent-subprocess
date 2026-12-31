@@ -1,6 +1,7 @@
 //! The command line of an app_tools launch and the version it needs.
 
 use super::*;
+use crate::system::policy::LocalOnly;
 
 /// Build the launch and the operand for the system prompt file, if one is needed.
 pub(super) fn launch(
@@ -126,7 +127,7 @@ pub(super) async fn installation<'a>(
     provider: Provider,
     needs: Needs,
     platform: platform::Platform,
-    executable: Option<&[String]>,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     (run, inventory_help): (&Launch, Option<HelpCache>),
     probe: &'a Path,
     stop: &'a Stop,
@@ -140,6 +141,7 @@ pub(super) async fn installation<'a>(
         platform,
         executable,
         (&[&account, run], inventory_help.unwrap_or_default()),
+        local_only,
         probe,
         stop,
         deadline,
@@ -158,11 +160,26 @@ pub(super) async fn installation<'a>(
     Ok(installation)
 }
 
+#[cfg(test)]
 pub(crate) async fn discovery(
     provider: Provider,
     needs: Needs,
     platform: platform::Platform,
     executable: Option<&[String]>,
+    help: HelpCache,
+    stop: &Stop,
+    deadline: Instant,
+) -> Value {
+    let given = (executable, LocalOnly::Off);
+    discovery_in(provider, needs, platform, given, help, stop, deadline).await
+}
+
+/// What inventory reports about the app tools profile.
+pub(crate) async fn discovery_in(
+    provider: Provider,
+    needs: Needs,
+    platform: platform::Platform,
+    (executable, local_only): (Option<&[String]>, LocalOnly),
     help: HelpCache,
     stop: &Stop,
     deadline: Instant,
@@ -180,7 +197,7 @@ pub(crate) async fn discovery(
                         provider,
                         needs,
                         platform,
-                        executable,
+                        (executable, local_only),
                         (&requirements(needs), Some(help)),
                         probe.path(),
                         stop,

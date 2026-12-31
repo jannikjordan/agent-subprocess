@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod auth_source;
+mod local_only;
 mod relay;
 mod servers;
 mod session;
@@ -210,11 +211,15 @@ fn call(control: &str, tool_use: &str, name: &str) -> Value {
 /// one type that no CLI knows.
 fn with_notices(script: &[Value]) -> Vec<Value> {
     let system = |subtype| json!({"send":{"type":"system", "subtype":subtype, "session_id":ID}});
-    let lifecycle =
-        |state| json!({"send":{"type":"command_lifecycle", "state":state, "session_id":ID}});
+    let lifecycle = |state| json!({"send":{"type":"command_lifecycle", "state":state,
+        "command_uuid":{"$var":"prompt"}, "session_id":ID}});
     script
         .iter()
         .flat_map(|step| {
+            let mut step = step.clone();
+            if step["expect"]["type"] == "user" {
+                step["capture"]["prompt"] = json!("/uuid");
+            }
             let sent = &step["send"];
             let notices = match (sent["type"].as_str(), step["expect"]["type"].as_str()) {
                 _ if sent["request"]["message"]["method"] == "initialize" => {
@@ -235,7 +240,7 @@ fn with_notices(script: &[Value]) -> Vec<Value> {
                 (Some("result"), _) => vec![lifecycle("completed")],
                 _ => Vec::new(),
             };
-            std::iter::once(step.clone()).chain(notices)
+            std::iter::once(step).chain(notices).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -305,7 +310,8 @@ fn answering(fake: &Fake) {
 }
 
 fn server(status: &str) -> Value {
-    json!({"name":"app", "source":"sdk", "status":status, "tools":[{"name":"ping"}]})
+    json!({"name":"app", "source":"sdk", "scope":"dynamic", "transport":"sdk", "status":status,
+        "tools":[{"name":"ping"}]})
 }
 
 fn init(fake: &Fake, native: &[&str]) -> Value {
@@ -314,7 +320,8 @@ fn init(fake: &Fake, native: &[&str]) -> Value {
         .collect();
     json!({"send":{"type":"system","subtype":"init","cwd":fake.workspace,"model":"claude-haiku-4-5",
         "permissionMode":"dontAsk","apiKeySource":"none","session_id":ID,"tools":tools,
-        "mcp_servers":[{"name":"app","source":"sdk","status":"connected"}]}})
+        "mcp_servers":[{"name":"app","source":"sdk","status":"connected"}],
+        "slash_commands":[],"skills":[],"agents":["general-purpose"],"plugins":[]}})
 }
 
 fn result() -> Value {
@@ -1256,7 +1263,7 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
         let (handle, stop) = process::stop_channel();
         let startup = Instant::now() + PATIENCE;
         let running = tokio::sync::Notify::new();
-        let served = process::with_server_child(spec, &stop, startup, |input, output| async {
+        let served = process::with_server_child((spec, crate::system::process::StartGate::off()), &stop, startup, |input, output| async {
             let _open = (input, output);
             running.notify_one();
             std::future::pending().await

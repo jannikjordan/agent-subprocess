@@ -101,7 +101,7 @@ fn guarded(run: &Selection) -> bool {
     run.get("max_used_percent").truthy()
 }
 
-fn has_images(run: &Selection) -> bool {
+pub(crate) fn has_images(run: &Selection) -> bool {
     matches!(
         run.get("prompt"),
         Setting::Present { images: true } | Setting::Invalid { images: true, .. }

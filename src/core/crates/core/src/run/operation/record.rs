@@ -7,7 +7,7 @@ use crate::base::schema_subset::{Schema, ValidationBudget, ValidationError};
 use crate::providers::{Decoder, EventKind, Provider, codex_app_server};
 use crate::run::artifacts::Staging;
 use crate::run::reports::Output as ReportOutput;
-use crate::system::claims::Claim;
+use crate::system::claims::{Claim, StartedChat};
 use crate::system::platform::schema_file::PrivateFile;
 use crate::system::process::{Reply, Stop, check_deadline};
 use crate::wire::protocol::{RunEvent, Writer};
@@ -32,6 +32,8 @@ pub(super) struct RunState<'a> {
     pub(super) inventory_events: bool,
     pub(super) writer: &'a Writer,
     pub(super) claim: Option<Claim>,
+    /// The persistent chat of a run in "local calls only".
+    pub(super) chat: Option<StartedChat>,
     pub(super) schema: Option<SchemaRun>,
     pub(super) private_file: Option<PrivateFile>,
     pub(super) structured_output: Option<Box<RawValue>>,

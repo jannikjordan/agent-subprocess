@@ -13,7 +13,7 @@
   "texts": {
     "src/sdks/python/src/agent_subprocess/_auth.py": 3,
     "src/sdks/python/src/agent_subprocess/_client.py": 8,
-    "src/sdks/python/src/agent_subprocess/_codec/check.py": 5,
+    "src/sdks/python/src/agent_subprocess/_codec/check.py": 3,
     "src/sdks/python/src/agent_subprocess/_codec/frame_reader.py": 7,
     "src/sdks/python/src/agent_subprocess/_codec/inbound.py": 14,
     "src/sdks/python/src/agent_subprocess/_codec/json_syntax.py": 2,

@@ -251,7 +251,7 @@ fn a_dropped_terminal_run_restores_the_console_modes() {
                 let sign_in = TEST_SPAWN_REPLY_DELAY.scope(
                     ("auth", ready.clone(), permit.clone()),
                     run_auth_command(
-                        spec,
+                        (spec, crate::system::process::StartGate::off()),
                         &stop,
                         tokio::time::Instant::now() + Duration::from_secs(30),
                         AuthProgress::Terminal(&started),

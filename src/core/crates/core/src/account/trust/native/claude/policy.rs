@@ -92,18 +92,21 @@ pub(super) fn attest(
 
 fn classify(bytes: &[u8]) -> Result<()> {
     for (name, value) in parse(bytes).map_err(|_| MANAGED)? {
-        // Only settings with a known, trust-independent value shape can pass.
-        let harmless = match name.as_str() {
-            "showTurnDuration" | "alwaysThinkingEnabled" => value.is_boolean(),
-            "managedSourcesBehavior" => matches!(value.as_str(), Some("first-wins" | "merge")),
-            "wslInheritsWindowsSettings" => value.as_bool() == Some(false),
-            _ => false,
-        };
-        if !harmless {
+        if !harmless_setting(&name, &value) {
             return Err(MANAGED);
         }
     }
     Ok(())
+}
+
+/// Only settings with a known, trust-independent value shape are harmless.
+pub(crate) fn harmless_setting(name: &str, value: &Value) -> bool {
+    match name {
+        "showTurnDuration" | "alwaysThinkingEnabled" => value.is_boolean(),
+        "managedSourcesBehavior" => matches!(value.as_str(), Some("first-wins" | "merge")),
+        "wslInheritsWindowsSettings" => value.as_bool() == Some(false),
+        _ => false,
+    }
 }
 
 /// The device and user preference files of the managed policy domain.
@@ -160,14 +163,14 @@ pub(crate) async fn plist_json(
     let argv = ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", "-"].map(Into::into);
     let mut json = Vec::new();
     let exit = process::run_child_in(
-        Invocation {
+        (Invocation {
             argv: &argv,
             cwd: Path::new("/"),
             input,
             interactive: false,
             records: RecordMode::Text,
             label: hook_label!("plist-convert"),
-        },
+        }, process::StartGate::not_a_provider()),
         &mut |record: &[u8]| {
             if json.len() + record.len() > MAX_FILE {
                 return Err(failed());
@@ -360,6 +363,106 @@ pub(crate) fn managed_sources(
         #[cfg(target_os = "macos")]
         preferences,
     })
+}
+
+/// What "local calls only" judges before a Claude process starts. The screen
+/// holds a witness of every file and folder that was read, absent ones too.
+pub(crate) struct LocalSources {
+    pub(crate) screen: Screen,
+    pub(crate) cache: Option<Vec<u8>>,
+    /// Whether this computer has a `managed-mcp.json`.
+    pub(crate) servers: bool,
+    pub(crate) managed: ManagedSources,
+    /// The Windows registry values, which no witness covers.
+    pub(crate) registry: Vec<String>,
+}
+
+/// Read every source once, without following a link.
+pub(crate) fn local_sources(
+    profile: &Path,
+    fixture: Option<&Path>,
+    deadline: Instant,
+) -> std::result::Result<LocalSources, crate::base::failure::Failure> {
+    let unread = || crate::screening::user_cli::screen::refusal(
+        Provider::Claude,
+        crate::screening::user_cli::screen::Refusal::Unsafe,
+    );
+    let root = Sources(fixture.map(|root| root.join("policy"))).root().ok_or_else(unread)?;
+    let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
+    let cache = screen.read(&profile.join("remote-settings.json"))?;
+    let servers = screen.read(&root.join("managed-mcp.json"))?.is_some();
+    let mut paths = vec![root.join("managed-settings.json")];
+    paths.extend(screen.json_directory(&root.join("managed-settings.d"))?);
+    let mut documents = Vec::new();
+    for path in paths {
+        documents.extend(screen.read(&path)?);
+    }
+    #[cfg(target_os = "macos")]
+    let mut preferences = Vec::new();
+    #[cfg(target_os = "macos")]
+    for path in preference_paths(fixture).map_err(|_| unread())? {
+        preferences.extend(screen.read_bytes(&path)?);
+    }
+    let registry = registry_documents(fixture).map_err(|_| unread())?;
+    documents.extend(registry.iter().map(|text| text.clone().into_bytes()));
+    let managed = ManagedSources {
+        documents,
+        #[cfg(target_os = "macos")]
+        preferences,
+    };
+    Ok(LocalSources { screen, cache, servers, managed, registry })
+}
+
+/// The managed settings in the Windows registry, none elsewhere or in a test.
+pub(crate) fn registry_documents(fixture: Option<&Path>) -> io::Result<Vec<String>> {
+    #[cfg(windows)]
+    if fixture.is_none() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let mut documents = Vec::new();
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            documents.extend(registry_settings(hive).map_err(|_| io::ErrorKind::InvalidData)?);
+        }
+        return Ok(documents);
+    }
+    let _ = fixture;
+    Ok(Vec::new())
+}
+
+/// Where a test lays out the managed sources, None on a real computer.
+pub(crate) fn managed_fixture() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    let fixture = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let fixture = None;
+    fixture
+}
+
+/// The documents of `managed` with each preference list in its JSON form,
+/// None when they exceed the budget.
+pub(crate) async fn managed_documents(
+    managed: ManagedSources,
+    budget: Budget,
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<Option<Vec<Vec<u8>>>, crate::base::failure::Failure> {
+    #[cfg(target_os = "macos")]
+    {
+        // Converted here, so a stop returns only after the tool is gone.
+        let (mut documents, mut budget) = (managed.documents, budget);
+        for list in managed.preferences {
+            let json = plist_json(list, stop, deadline).await?;
+            if budget.take(json.len()).is_err() {
+                return Ok(None);
+            }
+            documents.push(json);
+        }
+        Ok(Some(documents))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (budget, stop, deadline);
+        Ok(Some(managed.documents))
+    }
 }
 
 /// One bounded settings file as the CLI would read it, None when nothing is

@@ -13,7 +13,7 @@ use super::test_cleanup;
 #[cfg(target_os = "linux")]
 use super::{POLL, poll_until, sys};
 use super::{
-    ChildInput, ChildOutput, GRACE, ONE_TURN_CLOSE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, start,
+    ChildInput, ChildOutput, GRACE, ONE_TURN_CLOSE, Pipes, Spec, StartGate, StdioMode, Stop, before_stop, cleanup, start,
 };
 
 /// Timing-only observation of the child the core already owns.
@@ -95,7 +95,7 @@ impl<T> Closed<T> {
 /// Lend the managed child pipes to an adapter until it closes or is stopped.
 /// `observe_exit` also waits for the leader's status within the close budget.
 pub(crate) async fn with_session_child<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     startup: Instant,
     exchange: F,
@@ -107,12 +107,12 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    session_child(spec, stop, startup, exchange, close_deadline, diagnostic, observe_exit, |error, _| error).await
+    session_child((spec, gate), stop, startup, exchange, close_deadline, diagnostic, observe_exit, |error, _| error).await
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.
 pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     startup: Instant,
     exchange: F,
@@ -124,13 +124,13 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    session_child(spec, stop, startup, exchange, close_deadline, diagnostic, false, classify)
+    session_child((spec, gate), stop, startup, exchange, close_deadline, diagnostic, false, classify)
         .await
         .map(|closed| closed.value)
 }
 
 async fn session_child<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     startup: Instant,
     exchange: F,
@@ -145,7 +145,7 @@ where
 {
     #[cfg(test)]
     let cleanup_gate = test_cleanup::get(&spec.cwd);
-    let mut child = start(spec, stop, startup, StdioMode::Pipes, None, None).await?;
+    let mut child = start(spec, stop, startup, StdioMode::Pipes, None, gate).await?;
     let Pipes { input, output, stderr } = Pipes::take(&mut child);
     let drain = tokio::spawn(async move {
         let mut sample = Vec::new();
@@ -264,7 +264,7 @@ async fn sample_within_grace(mut drain: JoinHandle<Vec<u8>>) -> Vec<u8> {
 
 /// One-turn completion also requires a timely zero exit and settled descendants.
 pub(crate) async fn with_one_turn_child<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     exchange: F,
@@ -273,11 +273,11 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_one_turn_child_diagnostics(spec, stop, deadline, exchange, |error, _| error).await
+    with_one_turn_child_diagnostics((spec, gate), stop, deadline, exchange, |error, _| error).await
 }
 
 pub(crate) async fn with_one_turn_child_diagnostics<T, F, Fut>(
-    spec: Spec,
+    (spec, gate): (Spec, StartGate),
     stop: &Stop,
     deadline: Instant,
     exchange: F,
@@ -288,7 +288,7 @@ where
     Fut: Future<Output = Result<T>>,
 {
     let closed = session_child(
-        spec,
+        (spec, gate),
         stop,
         deadline,
         |input, output| async move { before_stop(Box::pin(exchange(input, output)), stop, deadline).await? },

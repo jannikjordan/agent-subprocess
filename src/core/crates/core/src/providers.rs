@@ -10,7 +10,7 @@ pub(crate) mod claude_session;
 pub(crate) mod codex_app_server;
 pub(crate) mod compaction;
 pub(crate) mod context;
-mod decode;
+pub(crate) mod decode;
 mod launch;
 pub(crate) mod session_events;
 #[cfg(test)]
@@ -26,6 +26,10 @@ use decode::shape::parse_value;
 use decode::usage;
 pub use decode::{Decoded, Decoder, EventKind};
 pub use launch::claude::{claude_launch, claude_status_launch};
+pub(crate) use launch::local_only::{
+    close_sources, local_only_account_arguments, local_only_arguments, local_only_switches,
+    restrict_environment, restrict_launch,
+};
 pub use launch::codex::{codex_account_launch, codex_config_options, codex_run_launch, config_path};
 pub(crate) use launch::codex::{codex_app_server_launch, codex_auth_launch, codex_image_generation_settings};
 use launch::codex::{

@@ -33,6 +33,8 @@ const MAX_FEATURES: usize = 128;
 pub(crate) struct Facts {
     pub(crate) provider: Provider,
     pub(crate) executable: bool,
+    /// The account's plan, where the entry holds it.
+    pub(crate) plan: Option<String>,
     pub(crate) error_message: Option<String>,
     /// The provider's `features`.
     pub(crate) features: Vec<String>,

@@ -1,4 +1,5 @@
 //! Explicit installation from the qualified official bootstrap recipes.
+use crate::system::policy::LocalOnly;
 use crate::system::claims::LockedFile;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
@@ -24,6 +25,11 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Read by the stdin reader.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
     /// Sent by an SDK that reads the Windows source URLs.
     #[serde(default)]
     windows_install: bool,
@@ -113,8 +119,7 @@ pub(crate) async fn inventory(
     windows_install: bool,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     entries: &[operation::ProviderInfo],
-    stop: &process::Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&process::Stop, Instant, LocalOnly),
 ) -> [Value; 2] {
     #[allow(unused_mut)]
     let mut reasons = [
@@ -128,7 +133,7 @@ pub(crate) async fn inventory(
         Some("prerequisite_check_failed")
     } else {
         // Both Unix recipes need the same tools, so one check answers for both.
-        match unix::prerequisites(Provider::Codex, stop, deadline).await {
+        match unix::prerequisites(Provider::Codex, (stop, deadline, local_only)).await {
             Ok(_account) => {
                 #[cfg(target_os = "macos")]
                 for (reason, info) in reasons.iter_mut().zip(entries) {
@@ -158,7 +163,7 @@ pub(crate) async fn inventory(
     let common = {
         for (reason, provider) in reasons.iter_mut().zip([Provider::Codex, Provider::Claude]) {
             if reason.is_none() {
-                *reason = windows::prerequisites(provider, stop, deadline)
+                *reason = windows::prerequisites(provider, (stop, deadline, local_only))
                     .await
                     .err()
                     .map(|error| prerequisite_reason(&error));
@@ -168,13 +173,18 @@ pub(crate) async fn inventory(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let common = {
-        let _ = (stop, deadline);
+        let _ = (stop, deadline, local_only);
         None
     };
     [
         facts(Provider::Codex, reasons[0].or(common)),
         facts(Provider::Claude, reasons[1].or(common)),
     ]
+}
+
+/// Installing is refused with "local calls only", so no prerequisite is checked.
+pub(crate) fn refused_inventory() -> [Value; 2] {
+    [Provider::Codex, Provider::Claude].map(|provider| facts(provider, Some("local_only")))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -203,6 +213,8 @@ pub(crate) async fn run(
     request: Option<Request>,
     stop: &process::Stop,
     start: Instant,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(unused_variables))]
+    local_only: LocalOnly,
 ) -> Value {
     let mut result = json!({"operation_id": id.run_id, "provider": id.provider.name()});
     let outcome = async {
@@ -222,7 +234,7 @@ pub(crate) async fn run(
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            install::run(id.provider, &mut result, stop, deadline).await
+            install::run(id.provider, &mut result, (stop, deadline, local_only)).await
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Err(Failure::new(

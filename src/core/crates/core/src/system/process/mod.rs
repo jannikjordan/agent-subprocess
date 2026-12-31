@@ -56,12 +56,18 @@ pub(crate) use options::{
 };
 #[cfg(test)]
 pub(crate) use options::{TEST_COMPLETION_READ, TEST_DELAYED_READ_LABEL, TEST_FIRST_READ_DELAY, TEST_RECORD_PAUSE};
-pub use options::{Invocation, RecordHandler, Reply, Spec, command};
+pub use options::{Invocation, RecordHandler, Reply, Spec, StartGate, command};
 use run::CleanupNotice;
 #[cfg(test)]
 pub(crate) use run::{TEST_SPAWN_REPLY_DELAY, TEST_UNCONFIRMED_CLEANUP};
 pub use run::{Exit, Output, run_child};
-pub(crate) use run::{run_child_gated, run_child_in, run_child_with_settlement};
+#[cfg(all(test, unix))]
+pub(crate) use spawn::TEST_CHECKED_STARTS;
+pub(crate) use run::{run_child_in, run_child_with_settlement};
+#[cfg(all(test, unix))]
+pub(crate) use options::copy_program;
+#[cfg(all(test, unix))]
+pub(crate) use options::marker_program;
 pub(crate) use session::{
     CloseDiagnostic, Closed, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
     with_session_child_diagnostics,

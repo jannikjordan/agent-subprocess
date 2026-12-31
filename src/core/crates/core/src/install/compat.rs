@@ -4,9 +4,12 @@
 //! The binary's help must declare the options of every launch, except for
 //! hidden options with separate qualification.
 
+use crate::system::process::StartGate;
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
-use crate::providers::{Launch, Provider};
+use crate::providers::{Launch, Provider, local_only_arguments};
+use crate::account::local_only::admit_start;
+use crate::system::policy::LocalOnly;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
@@ -196,6 +199,8 @@ pub struct Installation<'a> {
     stop: &'a Stop,
     deadline: Instant,
     help: HelpCache,
+    /// Restricts the version and help probes of this candidate.
+    local_only: LocalOnly,
 }
 
 impl<'a> Installation<'a> {
@@ -216,7 +221,14 @@ impl<'a> Installation<'a> {
             stop,
             deadline,
             help,
+            local_only: LocalOnly::Off,
         }
+    }
+
+    /// Check the managed sources before every Claude probe of this candidate.
+    pub(crate) fn local_only(mut self, local_only: LocalOnly) -> Self {
+        self.local_only = local_only;
+        self
     }
 
     pub fn compatible(&self) -> bool {
@@ -501,6 +513,14 @@ impl<'a> Installation<'a> {
         limit: usize,
         deadline: Instant,
     ) -> Result<(Exit, Vec<u8>)> {
+        // Only Claude runs and probes reach a start in "local calls only".
+        let (gate, switches) = match self.provider {
+            Provider::Claude => (
+                admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
+                local_only_arguments(self.local_only),
+            ),
+            Provider::Codex => (StartGate::never_in_local_only(self.local_only, "Codex"), Vec::new()),
+        };
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
             if output.len() + record.len() > limit {
@@ -509,7 +529,7 @@ impl<'a> Installation<'a> {
             output.extend_from_slice(record);
             Ok(Reply::Nothing)
         };
-        let probe = command(&self.argv, args);
+        let probe = command(&self.argv, switches.iter().chain(args));
         let invocation = Invocation {
             argv: &probe,
             cwd: self.cwd,
@@ -522,7 +542,7 @@ impl<'a> Installation<'a> {
                 "help"
             }),
         };
-        let exit = run_child(invocation, &mut collect, self.stop, deadline, None)
+        let exit = run_child((invocation, gate), &mut collect, self.stop, deadline, None)
             .await?
             .complete()?;
         Ok((exit, output))

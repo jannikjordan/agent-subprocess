@@ -1,0 +1,119 @@
+use super::allowlist::{Operation, Profile, Route, check, route_rule};
+use super::rows;
+use crate::providers::Provider;
+use crate::system::policy::{LocalOnly, Source};
+
+const ON: [LocalOnly; 2] = [
+    LocalOnly::On(Source::Client),
+    LocalOnly::On(Source::Policy),
+];
+
+fn operations() -> Vec<Operation> {
+    let plain = Route {
+        profile: Profile::PromptOnly,
+        ..Route::default()
+    };
+    vec![
+        Operation::Run(plain),
+        Operation::Chat,
+        Operation::Probe { extra_arguments: false },
+        Operation::Usage { extra_arguments: false },
+        Operation::Models { extra_arguments: false },
+        Operation::SignIn { by_code: true, extra_arguments: false },
+        Operation::SignOut { extra_arguments: false },
+        Operation::Trust,
+        Operation::Install,
+        Operation::Update,
+    ]
+}
+
+#[test]
+fn without_the_mode_no_operation_is_refused() {
+    for provider in Provider::ALL {
+        for operation in operations() {
+            assert!(check(LocalOnly::Off, provider, operation).is_ok());
+        }
+    }
+}
+
+#[test]
+fn the_table_offers_claude_runs_status_and_code_sign_in_only() {
+    for local in ON {
+        for provider in Provider::ALL {
+            for operation in operations() {
+                let offered = provider == Provider::Claude
+                    && !matches!(
+                        operation,
+                        Operation::Chat | Operation::Trust | Operation::Install | Operation::Update
+                    );
+                let checked = check(local, provider, operation);
+                assert_eq!(checked.is_ok(), offered, "{provider:?} {operation:?}");
+                if let Err(failure) = checked {
+                    assert_eq!(failure.code, "local_only_refused", "{operation:?}");
+                    assert!(failure.message.contains("is not available with local calls only: "));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_reason_names_the_rule() {
+    let reason = |provider, operation| check(ON[0], provider, operation).unwrap_err().message;
+    assert!(reason(Provider::Codex, operations()[0]).contains("Codex is not qualified"));
+    assert!(reason(Provider::Claude, Operation::Chat).contains("interactive chat"));
+}
+
+#[test]
+fn only_listed_routes_are_offered() {
+    let offered = [Profile::PromptOnly, Profile::WorkspaceRead, Profile::AppTools];
+    for profile in offered {
+        assert_eq!(route_rule(Route { profile, ..Route::default() }), None, "{profile:?}");
+    }
+    for permissions in ["user_cli", "full_access", "", "Prompt_Only"] {
+        let route = Route {
+            profile: Profile::parse(permissions),
+            ..Route::default()
+        };
+        assert!(route_rule(route).is_some(), "{permissions}");
+    }
+    let base = Route {
+        profile: Profile::PromptOnly,
+        ..Route::default()
+    };
+    for route in [
+        Route { images: true, ..base },
+        Route { native_tools: true, ..base },
+        Route { extra_arguments: true, ..base },
+    ] {
+        assert!(route_rule(route).is_some(), "{route:?}");
+    }
+}
+
+#[test]
+fn each_function_is_listed_once_with_a_state() {
+    let rows = rows(true);
+    let mut names: Vec<&str> = rows.iter().map(|row| row["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), rows.len());
+    for row in &rows {
+        let state = row["state"].as_str().unwrap();
+        assert!(["closed_by_switch", "closed_no_call", "not_checked"].contains(&state));
+        assert!(!row["reason"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn without_the_mode_nothing_is_claimed_as_closed() {
+    let rows = rows(false);
+    assert_eq!(rows.len(), super::rows(true).len());
+    assert!(rows.iter().all(|row| row["state"] == "not_checked"));
+}
+
+#[test]
+fn the_host_owned_programs_are_named_as_not_checked() {
+    let rows = rows(true);
+    let row = rows.iter().find(|row| row["name"] == "program_ownership").unwrap();
+    assert_eq!(row["state"], "not_checked");
+}

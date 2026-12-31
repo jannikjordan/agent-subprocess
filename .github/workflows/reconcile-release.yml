@@ -5,8 +5,6 @@ on:
     outputs:
       main_sha:
         value: ${{ jobs.sync.outputs.main_sha }}
-      pr:
-        value: ${{ jobs.sync.outputs.pr }}
       head_sha:
         value: ${{ jobs.sync.outputs.head_sha }}
 
@@ -31,6 +29,6 @@ jobs:
       actions: read
       checks: read
       contents: write
-      pull-requests: write
+      pull-requests: read
       statuses: write
     uses: ./.github/workflows/prepare-sync.yml

@@ -9,9 +9,11 @@ mod replace;
 pub(in crate::account::trust) mod replace;
 
 mod policy;
-pub(crate) use policy::{Budget, managed_sources, read_document};
-#[cfg(target_os = "macos")]
-pub(crate) use policy::plist_json;
+pub(crate) use policy::{
+    Budget, LocalSources, harmless_setting, local_sources, managed_documents,
+    managed_fixture, managed_sources, registry_documents,
+    read_document,
+};
 #[cfg(test)]
 pub(crate) use policy::registry_text;
 
@@ -453,6 +455,7 @@ mod tests {
             env: Vec::new(),
             neutral: crate::system::platform::TemporaryDirectory::new().unwrap(),
             banner: b"probed".to_vec(),
+            local_only: crate::system::policy::LocalOnly::Off,
         };
         let paths = Paths::new(&workspace, &base, profile.clone(), ".claude.json").unwrap();
         let (cancel, stop) = process::stop_channel();

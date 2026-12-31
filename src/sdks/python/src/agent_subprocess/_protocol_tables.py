@@ -14,7 +14,8 @@ TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
 TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
 TRUST_LINKED_EFFECTS = frozenset({"does_not_inherit", "may_inherit"})
 TRUST_CODES = frozenset({"cancelled", "cli_missing", "core_error", "invalid_request",
-    "protocol_error", "provider_error", "timeout", "unsupported_setting"})
+    "local_only_refused", "local_only_required", "policy_invalid", "protocol_error",
+    "provider_error", "timeout", "unsupported_setting"})
 TRUST_REASONS = frozenset({"workspace_trust_cancelled", "workspace_trust_config",
     "workspace_trust_consent", "workspace_trust_denied", "workspace_trust_drift",
     "workspace_trust_executable", "workspace_trust_invalid", "workspace_trust_lock_busy",
@@ -30,9 +31,9 @@ NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex
 PROVIDERS = frozenset({"claude", "codex"})
 AUTH_SOURCES = frozenset({"api_key", "subscription"})
 ERROR_CODES = frozenset({"agent_limit", "auth_check_failed", "auth_required", "cancelled",
-    "cli_missing", "core_error", "invalid_request", "permission_denied", "protocol_error",
-    "provider_error", "quota_exceeded", "session_busy", "session_not_found",
-    "subscription_required", "timeout", "unsupported_setting"})
+    "cli_missing", "core_error", "invalid_request", "local_only_refused", "local_only_required",
+    "permission_denied", "policy_invalid", "protocol_error", "provider_error", "quota_exceeded",
+    "session_busy", "session_not_found", "subscription_required", "timeout", "unsupported_setting"})
 RUN_ONLY_ERROR_CODES = frozenset({"image_cleanup_failed", "image_generation_failed",
     "image_validation_failed", "limit_turns", "limit_unsupported", "model_catalog_unavailable",
     "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch",
@@ -203,6 +204,8 @@ INPUT_MESSAGES = {
     'auth_provider': 'provider must be codex or claude.',
     'auth_method': 'method must be browser, code, device, gui or terminal.',
     'include_identity': 'include_identity must be a boolean.',
+    'local_only_options': 'local_only and require_local_only must be booleans.',
+    'old_core_local_only': 'The core is older than this SDK and has no local calls only. Update the core or remove the option.',
     'run_id': 'The run ID must be 1 to 128 safe characters.',
     'session_ref': 'The session reference must be 1 to 128 safe characters.',
     'command_id': 'The command ID must be 1 to 128 safe characters.',
@@ -263,8 +266,8 @@ INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.a
 INSTALL_SETUP_PAGES = {'claude': (None, 'https://code.claude.com/docs/en/setup'), 'codex': (None, 'https://developers.openai.com/codex/cli/')}
 AUTH_EVENT_KINDS = {None: ('started', 'code_answer'), 'browser': ('started', 'code_answer', 'browser_challenge'), 'device': ('started', 'code_answer', 'device_challenge'), 'gui': ('started', 'code_answer', 'gui_started'), 'terminal': ('started', 'code_answer', 'terminal_started'), 'code': ('started', 'code_answer', 'code_challenge')}
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
-INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
-INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})
+INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'local_only_refused', 'local_only_required', 'policy_invalid', 'timeout'})
+INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'local_only', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})
 INSTALL_REMEDIES = frozenset({'manual_install', 'update_override', 'use_verified_executable'})
 APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'qualified_reasons': {'codex': ['file-change scope qualification incomplete'], 'claude': ['file-tool scope qualification incomplete']}, 'unavailable_configured': 'auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
 POLICY_EVIDENCE = (('interactive', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))

@@ -15,7 +15,7 @@ from _repository import REPOSITORY, SCHEMA_DIR
 SCHEMA_OF_TYPE = {
     "hello": "hello", "event": "event", "finished": "finished", "status": "status",
     "checked": "checked", "session_event": "session-event", "commands_done": "commands-done",
-    "auth_event": "auth-event",
+    "auth_event": "auth-event", "local_only": "local-only",
     **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "compact", "close"), "session-command"),
 }
 # Above this length a limit is tried at one place only, not in every frame.
@@ -26,8 +26,12 @@ _INSTALL = {"operation_id": "o1", "provider": "codex"}
 _ARTIFACT = {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}
 _ROW = {"name": "text", "available": True, "code": None, "message": None, "minimum_version": None,
         "deferred_checks": [], "reason": None, "remedy": None, "live_verified": None, "eligible_native_tools": []}
+_FUNCTION = {"name": "remote_control", "state": "closed_by_switch", "reason": "r"}
+_ANSWER = {"type": "local_only", "id": "q1", "on": True, "source": "client", "error": None, "functions": [_FUNCTION]}
 # Frames of the tables that no shared file holds.
 EXTRA_FRAMES = [
+    _ANSWER,
+    {**_ANSWER, "on": False, "source": None, "error": {"code": "local_only_required", "message": "m"}},
     {"type": "status", "id": "run1", "refusal": None, "features": [_ROW]},
     {"type": "status", "id": "run1", "features": [], "refusal": {
         "raise_as": "setting", "code": "unsupported_setting", "message": "Refused.", "reason": None, "tool": None,

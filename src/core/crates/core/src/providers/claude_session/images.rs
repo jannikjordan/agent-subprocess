@@ -420,7 +420,8 @@ pub(crate) mod native {
 
     pub(crate) fn init() -> Value {
         json!({"type":"system","subtype":"init","session_id":SESSION,"model":MODEL,"tools":[],
-            "mcp_servers":[],"apiKeySource":"none","permissionMode":"dontAsk"})
+            "mcp_servers":[],"apiKeySource":"none","permissionMode":"dontAsk",
+            "slash_commands":[],"skills":[],"agents":["general-purpose"],"plugins":[]})
     }
 
     pub(crate) fn replay(id: Value, content: Value) -> Value {
@@ -545,14 +546,14 @@ mod tests {
             )
         };
         let outcome = run_child(
-            Invocation {
+            (Invocation {
                 argv: &argv,
                 cwd: root.path(),
                 input: HeldTurn::start(),
                 interactive: true,
                 records: RecordMode::LongJson(limit),
                 label: "image-held-turn-test",
-            },
+            }, crate::system::process::StartGate::off()),
             &mut on_record,
             &stop,
             deadline,

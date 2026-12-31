@@ -175,6 +175,36 @@ pub(super) const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
+/// A run in "local calls only" is read for both: what its route answers with and
+/// what the checks of a native tool run look at.
+pub(super) const CLOSED_CLAUDE_EVENT: Shape = Shape::Extended(
+    &REPORT_CLAUDE_EVENT,
+    &[
+        ("permissionMode", Shape::Leaf),
+        ("tool_name", Shape::Leaf),
+        ("task_type", Shape::Leaf),
+        ("structured_output", Shape::Raw),
+        ("api_error_status", Shape::Leaf),
+        (
+            "event",
+            Shape::Extended(
+                &CLAUDE_PARTIAL,
+                &[
+                    ("index", Shape::Leaf),
+                    (
+                        "message",
+                        Shape::Object(&[
+                            ("id", Shape::Identity),
+                            ("content", Shape::Array(&CLAUDE_BLOCK)),
+                        ]),
+                    ),
+                    ("content_block", CLAUDE_TEXT_BLOCK),
+                ],
+            ),
+        ),
+    ],
+);
+
 impl Shape {
     pub(super) fn member(&self, name: &str) -> Option<&'static Shape> {
         match self {
