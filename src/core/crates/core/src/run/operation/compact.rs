@@ -58,7 +58,7 @@ mod tests {
     use super::super::RunOutcome;
     use super::*;
     use crate::providers::{Decoder, Permission, Provider};
-    use crate::system::claims::{StartedChat, Store};
+    use crate::system::claims::{Claim, StartedChat, Store};
     use crate::wire::protocol::Writer;
     use std::fs;
     use std::time::Duration;
@@ -66,11 +66,20 @@ mod tests {
 
     const ID: &str = "00000000-0000-4000-8000-0000000000aa";
 
-    /// A compaction has no path that reports a result before `finish`; should
-    /// one ever do, the chat still gets its entry back.
-    #[tokio::test]
-    async fn a_result_sent_early_still_writes_the_entry_back() {
-        let root = std::env::temp_dir().join(format!("compact-early-{}", std::process::id()));
+    /// A chat that the mode resumes, whose entry is taken away under its claim.
+    struct Suspended {
+        root: std::path::PathBuf,
+        store: Store,
+        chat: StartedChat,
+        /// Taken before the removal, this one still asks for the entry.
+        resume: StartedChat,
+        claim: Claim,
+        stop: (crate::system::process::StopHandle, crate::system::process::Stop),
+        deadline: Instant,
+    }
+
+    async fn suspended(name: &str) -> Suspended {
+        let root = std::env::temp_dir().join(format!("compact-{name}-{}", std::process::id()));
         for folder in ["workspace", "store", "claims"] {
             fs::create_dir_all(root.join(folder)).unwrap();
         }
@@ -78,13 +87,39 @@ mod tests {
         let store = Store::new(Provider::Claude, Some(root.join("store")))
             .with_fixture_namespace(root.join("claims"));
         let chat = StartedChat::bind(store.clone(), &root.join("workspace"), "mode", Some(ID.to_owned()));
-        let (mut chat, (_handle, stop)) = (chat.ok().unwrap(), crate::system::process::stop_channel());
+        let (mut chat, stop) = (chat.ok().unwrap(), crate::system::process::stop_channel());
         let deadline = Instant::now() + Duration::from_secs(10);
-        let claim = store.claim(ID, true, &stop, deadline).await.ok().unwrap();
-        // Taken before the removal, this one still asks for the entry.
+        let claim = store.claim(ID, true, &stop.1, deadline).await.ok().unwrap();
         let resume = chat.clone();
         chat.suspend(&claim).ok().unwrap();
         assert!(resume.confirm().is_err());
+        Suspended { root, store, chat, resume, claim, stop, deadline }
+    }
+
+    /// What a stop, the deadline or a failed rewrite leaves stays resumable;
+    /// a contradiction heard before any of them does not.
+    #[tokio::test]
+    async fn a_contradiction_is_remembered_beside_the_failure_that_wins() {
+        let contradiction = Failure::protocol("another chat").contradicting();
+        let cancelled = Failure::cancelled();
+        for (name, heard, kept) in [
+            ("stopped", vec![&cancelled], true),
+            ("contradicted", vec![&contradiction, &cancelled], false),
+        ] {
+            let mut suspended = suspended(name).await;
+            heard.into_iter().for_each(|failure| suspended.chat.heard(failure));
+            suspended.chat.restore(&suspended.claim);
+            assert_eq!(suspended.resume.confirm().is_ok(), kept, "{name}");
+            fs::remove_dir_all(suspended.root).unwrap();
+        }
+    }
+
+
+    /// A compaction has no path that reports a result before `finish`; should
+    /// one ever do, the chat still gets its entry back.
+    #[tokio::test]
+    async fn a_result_sent_early_still_writes_the_entry_back() {
+        let Suspended { root, store, chat, resume, claim, stop, deadline } = suspended("early").await;
         let outcome = RunOutcome {
             run_id: "early".to_owned(),
             resolved_model: None,
@@ -105,10 +140,10 @@ mod tests {
             auth_source: None,
             staging: None,
         };
-        outcome.finish(&Writer::new(), &stop, None, deadline);
+        outcome.finish(&Writer::new(), &stop.1, None, deadline);
         // The resume of this chat finds its entry, and its claim is free.
         assert!(resume.confirm().is_ok());
-        assert!(store.claim(ID, true, &stop, deadline).await.is_ok());
+        assert!(store.claim(ID, true, &stop.1, deadline).await.is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 }
