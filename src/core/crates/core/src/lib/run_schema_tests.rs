@@ -139,6 +139,7 @@ impl Fake {
 
     fn request(&self, schema: Option<&str>, permission: Permission) -> RunFrame {
         RunFrame {
+            auth: Default::default(),
             model_family: None,
             event_window: None,
             workspace_trusted: false,

@@ -1562,6 +1562,7 @@ mod schema_tests {
             ]),
             persistent: session != Session::Ephemeral,
             resume_session_id: match session { Session::Resume(id) => Some(id.to_owned()), _ => None },
+            auth: Default::default(),
             selector_failure: None,
             native_web_search: WIRE_NATIVE_SEARCH.try_with(|_| ()).is_ok(),
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),

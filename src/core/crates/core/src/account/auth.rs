@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use tokio::time::Instant;
 
+pub(crate) mod api_key;
 pub(crate) mod guard;
 mod check;
 mod details;
@@ -34,7 +35,7 @@ pub(crate) enum AuthSource {
 
 /// Whether a failure invalidates authentication evidence already collected.
 pub(crate) fn invalidates_source(code: &str) -> bool {
-    matches!(code, "auth_required" | "subscription_required" | "auth_check_failed")
+    matches!(code, "auth_required" | "subscription_required" | "auth_check_failed" | "auth_mismatch")
 }
 
 /// The category a result may carry next to its error code. A sign-in
@@ -177,6 +178,7 @@ const CLAUDE_STATUS: Shape = Shape::Object(&[
     ("configDirectory", Shape::Leaf),
     // Optional facts: unreadable or repeated, only that value is lost.
     ("loginExpiresAt", Shape::Tolerant(&Shape::Leaf)),
+    ("apiKeySource", Shape::Tolerant(&Shape::Leaf)),
     ("email", Shape::Tolerant(&Shape::Leaf)),
 ]);
 

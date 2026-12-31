@@ -342,6 +342,25 @@ pub(crate) fn decode_claude_account(
     }
 }
 
+/// Ask the CLI, with the key in its environment, which way it would sign in.
+/// Nothing is sent to the provider.
+pub(crate) async fn check_api_key(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    key: &api_key::ApiKey,
+) -> Result<()> {
+    let env = key.environment(crate::system::process::restricted_environment());
+    let status = claude_status(argv, cwd, stop, deadline, None, LocalOnly::Off, None);
+    let (_, status) = crate::system::process::CHILD_ENVIRONMENT.scope(env, status).await?;
+    if api_key::status_names_the_key(&status) {
+        Ok(())
+    } else {
+        Err(api_key::mismatch().into())
+    }
+}
+
 pub(crate) async fn check_app_tools_subscription(
     argv: &[OsString],
     cwd: &Path,
