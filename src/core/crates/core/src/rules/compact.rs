@@ -11,7 +11,7 @@ pub(crate) const FEATURE: &str = "run_compact";
 /// The member of the `run` frame.
 pub(crate) const MEMBER: &str = "compact";
 /// What the CLI is sent, and nothing else.
-const COMMAND: &str = "/compact";
+pub(crate) const COMMAND: &str = "/compact";
 
 const NOT_YET: &str = "compact() is not offered for Codex yet.";
 const OTHER_SETTINGS: &str = "compact() takes a persistent prompt_only Claude chat and no other run option.";
