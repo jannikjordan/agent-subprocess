@@ -422,8 +422,7 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
         self.account = self.root / "account"
         self.account.mkdir(mode=0o700)
         self.enterContext(patch.dict(os.environ, {
-            "CLAUDE_CONFIG_DIR": str(self.account), "PLANTED_VARIABLE": "caller",
-            "HTTPS_PROXY": "http://127.0.0.1:9"}))
+            "CLAUDE_CONFIG_DIR": str(self.account), "PLANTED_VARIABLE": "caller"}))
         self.closed = Client(local_only=True)
         self.cli = self.official("claude")
         self.offer_next(_proof())
@@ -436,11 +435,11 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
 
     async def test_update_runs_closed_and_keeps_channel_and_minimum(self):
         self.own_settings(autoUpdatesChannel="stable", minimumVersion="1.0.0")
-        with self.on_path(self.cli.directory):
+        with self.on_path(self.cli.directory), patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:9"}):
             result = await self.closed.update_cli("claude")
         self.assertEqual((result.outcome, result.error), ("updated", None), result)
         self.assertEqual(result.check, VersionCheck("ok"), result)
-        calls = self.cli.calls()
+        calls = self.starts()
         update, = [call for call in calls if call["argv"][-1] == "update"]
         self.assertEqual(update["argv"][:3], ["--restricted", "--setting-sources=", "--settings"])
         settings = json.loads(update["argv"][3])
@@ -453,6 +452,10 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             self.assertEqual(call["env"]["PLANTED_VARIABLE"], None, call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_CRON"], "1", call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.account), call["argv"])
+
+    def starts(self):
+        """The starts of the CLI, without what its sessions read."""
+        return [call for call in self.cli.calls() if "argv" in call]
 
     async def checked(self, session):
         self.offer_next(session)
@@ -505,7 +508,7 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
                 check = await self.closed.check_cli_update("claude")
                 self.assertEqual((check.outcome, check.reason), ("checked", "updates_disabled"), check)
                 await self.closed.update_cli("claude")
-                update = [call for call in self.cli.calls() if call["argv"][-1] == "update"][-1]
+                update = [call for call in self.starts() if call["argv"][-1] == "update"][-1]
                 # The updater reads a managed source itself.
                 self.assertEqual(update["env"]["DISABLE_UPDATES"], None if policy else "1", update)
 
@@ -525,7 +528,7 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
                               await self.closed.update_cli("claude")):
                     self.assertEqual(reply.error.code, "local_only_refused", reply)
                     self.assertIn("in your settings", reply.error.message)
-        self.assertNotIn("update", [call["argv"][-1] for call in self.cli.calls()])
+        self.assertNotIn("update", [call["argv"][-1] for call in self.starts()])
         self.assertEqual(self.requests, [])
 
     async def test_a_managed_source_that_sets_more_refuses_before_any_start(self):
