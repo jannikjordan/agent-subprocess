@@ -339,12 +339,21 @@ class Runs(_Runs):
     @unittest.skipUnless(sys.platform == "darwin", "Claude reports are verified on macOS only.")
     async def test_reports_of_a_run(self):
         line = "@@report " + json.dumps({"name": "step", "fields": {"note": KEY}}) + "\n"
+        def stream(**event):
+            return {"send": {"type": "stream_event", "session_id": SESSION, "parent_tool_use_id": None, "event": event}}
+
+        answer = {"send": {"type": "assistant", "session_id": SESSION, "parent_tool_use_id": None,
+                           "uuid": "00000000-0000-4000-8000-0000000000bb",
+                           "message": {"id": "primary", "content": [{"type": "text", "text": line}]}}}
         steps = script()
-        steps.insert(-2, {"send": {
-            "type": "assistant", "session_id": SESSION, "parent_tool_use_id": None,
-            "uuid": "00000000-0000-4000-8000-0000000000bb", "message": {
-                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-synthetic",
-                "content": [{"type": "text", "text": line}]}}})
+        steps[-2:-2] = [
+            stream(type="message_start", message={"id": "primary"}),
+            stream(type="content_block_start", index=0, content_block={"type": "text"}),
+            stream(type="content_block_delta", index=0, delta={"type": "text_delta", "text": line}),
+            answer,
+            stream(type="content_block_stop", index=0),
+            stream(type="message_stop"),
+        ]
         request = self.request(reports=ReportSpec([ReportType("step", {"note": "string"})]))
         result = await self.run_once(self.install(steps), request)
         self.assertEqual((result.status, result.auth_source), ("succeeded", "api_key"), result.error)
