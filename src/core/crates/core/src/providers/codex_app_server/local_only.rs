@@ -379,15 +379,17 @@ impl Route for LocalText {
         }
     }
 
-    /// Codex shortens a long chat itself, and a hook's prompt shows a hook.
+    /// Everything but the messages and the reasoning of the turn is looked at here.
     fn takes(&self, kind: Option<&str>) -> bool {
-        matches!(kind, Some("contextCompaction" | "hookPrompt"))
+        !matches!(kind, Some("userMessage" | "reasoning" | "agentMessage"))
     }
 
+    /// Codex shortens a long chat itself. A hook or a tool call was not proven.
     fn item(&mut self, _: &str, params: &Value, _: bool) -> Result<(), Failure> {
-        if params["item"]["type"] == "hookPrompt" {
-            return Err(contradicted("Codex ran a hook"));
+        match params["item"]["type"].as_str() {
+            Some("contextCompaction") => Ok(()),
+            Some("hookPrompt") => Err(contradicted("Codex ran a hook")),
+            _ => Err(contradicted("Codex used a tool")),
         }
-        Ok(())
     }
 }

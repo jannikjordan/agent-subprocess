@@ -350,16 +350,19 @@ fn loosened() -> Value {
         "sandboxPolicy":{"type":"dangerFullAccess"}}}))
 }
 
+fn tool_call() -> Value {
+    notify("item/started", json!({"threadId":THREAD, "turnId":TURN,
+        "item":{"type":"mcpToolCall", "id":"t", "server":"codex", "tool":"list_mcp_resources"}}))
+}
+
 #[tokio::test]
 async fn a_later_report_that_contradicts_the_proof_ends_the_codex_run() {
-    let tool = notify("item/started", json!({"threadId":THREAD, "turnId":TURN,
-        "item":{"type":"mcpToolCall", "id":"t", "server":"codex", "tool":"list_mcp_resources"}}));
-    for (name, record) in [("settings", loosened()), ("tool call", tool)] {
+    for (name, record) in [("settings", loosened()), ("tool call", tool_call())] {
         let fake = host();
         let mut server = Server::new();
         server.turn.insert(1, record);
         let result = run(&fake, &server, json!({})).await;
-        assert_eq!(result["status"], "failed", "{name}: {result}");
+        assert_eq!(result["error"]["code"], "local_only_refused", "{name}: {result}");
         assert!(result["text"].as_str().is_none_or(str::is_empty), "{name}: {result}");
     }
 }
@@ -372,6 +375,14 @@ async fn a_contradicted_resume_removes_the_entry() {
     let mut server = Server::resumed();
     server.turn.insert(1, loosened());
     let extra = json!({"session":"persistent", "resume_session_id":THREAD});
+    let result = run(&fake, &server, extra.clone()).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(entries(&fake).is_empty());
+
+    let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let mut server = Server::resumed();
+    server.turn.insert(1, tool_call());
     let result = run(&fake, &server, extra).await;
     assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
     assert!(entries(&fake).is_empty());
