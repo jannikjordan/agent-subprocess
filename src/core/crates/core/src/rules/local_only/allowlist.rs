@@ -82,7 +82,7 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
         Operation::Chat => Some(("An interactive chat", "it loads the user's setup")),
         Operation::Trust => Some(("A workspace trust change", "the mode does not change the CLI setup")),
         Operation::Install => Some(("Installing a CLI", "the administrator installs the programs")),
-        Operation::Update => Some(("Updating a CLI", "the administrator updates the programs")),
+        Operation::Update => named("Updating a CLI", update_rule(provider)),
         Operation::Run(route) => named(
             "This run",
             route_rule(route).or_else(|| provider_rule(provider, route)),
@@ -121,6 +121,15 @@ fn provider_rule(provider: Provider, route: Route) -> Option<&'static str> {
         _ if route.answer_deltas => Some("answer deltas are not qualified for Codex"),
         _ if route.turn_limit => Some("a turn limit is not qualified for Codex"),
         _ => None,
+    }
+}
+
+/// An update has its own entry: a provider whose runs the mode offers is not
+/// by that shown to update closed.
+fn update_rule(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Codex => Some("the Codex update is not qualified for the mode yet"),
+        Provider::Claude => None,
     }
 }
 

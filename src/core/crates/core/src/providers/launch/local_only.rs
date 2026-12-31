@@ -164,6 +164,22 @@ pub(crate) fn close_sources(launch: &mut Launch, local_only: LocalOnly) {
     }
 }
 
+/// The options of the CLI's own update in "local calls only". It reads no
+/// settings source, so `kept` carries what it still has to follow.
+pub(crate) fn local_only_update_arguments(
+    local_only: LocalOnly,
+    kept: Map<String, Value>,
+) -> Vec<String> {
+    if local_only == LocalOnly::Off {
+        return Vec::new();
+    }
+    let mut launch = Launch::new(&[], vec![FLAG.to_owned(), Value::Object(kept).to_string()]);
+    restrict_launch(&mut launch, local_only);
+    close_sources(&mut launch, local_only);
+    launch.globals.append(&mut launch.args);
+    launch.globals
+}
+
 /// The options of an account command that is not built as a `Launch`.
 pub(crate) fn local_only_account_arguments(local_only: LocalOnly) -> Vec<String> {
     let mut launch = Launch::new(&[], Vec::new());

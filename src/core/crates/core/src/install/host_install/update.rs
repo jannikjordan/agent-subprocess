@@ -1,5 +1,6 @@
 //! Report and run the CLI's own update for the two official layouts.
 
+use crate::account::local_only::admit_start;
 use crate::system::policy::LocalOnly;
 use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
@@ -7,13 +8,14 @@ use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
 use crate::base::failure::{Error, Failure};
 use crate::system::platform::{self, Environment, TemporaryDirectory};
-use crate::system::process::{self, Spec, Stop};
-use crate::providers::Provider;
+use crate::system::process::{self, CHILD_ENVIRONMENT, Spec, Stop, restricted_environment};
+use crate::providers::{Provider, local_only_update_arguments, restrict_environment};
 use crate::{run::operation, wire::protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -94,10 +96,18 @@ pub(crate) async fn run(
             local_only,
             version_check: request.version_check,
         };
-        match request.action {
-            Action::Check => operation.check(&mut result).await,
-            Action::Update => operation.update(&mut result).await,
+        if local_only.is_on() && matches!(request.action, Action::Update) && !request.version_check {
+            let rule = "the app's SDK cannot read the check of the new version";
+            return Err(crate::rules::local_only::refused("Updating a CLI", rule));
         }
+        operation
+            .in_mode_environment(async {
+                match request.action {
+                    Action::Check => operation.check(&mut result).await,
+                    Action::Update => operation.update(&mut result).await,
+                }
+            })
+            .await
     }
     .await;
     if let Err(error) = settled(outcome, stop) {
@@ -114,6 +124,7 @@ fn trim_failed(result: &mut Value, code: &str) {
         "update_check_failed" => &["installed"],
         "installer_selection_mismatch" => &["before", "after", "selected", "remedy", "check"],
         "installer_unavailable" => &["setup_url", "remedy"],
+        "local_only_refused" => &[],
         _ => &["before"],
     };
     result.as_object_mut().unwrap().retain(|name, _| {
@@ -144,6 +155,25 @@ struct Account {
 }
 
 impl Operation<'_> {
+    /// In "local calls only" the updater, every probe and the reading of the
+    /// update source get one closed environment, bound to the account folder of
+    /// this call.
+    async fn in_mode_environment<T>(
+        &self,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        if !self.local_only.is_on() {
+            return work.await;
+        }
+        let folder = crate::account::folder::environment(self.provider, self.stop, self.deadline)
+            .await
+            .map_err(Error::into_failure)?;
+        let mut environment = folder.environment.clone();
+        restrict_environment(&mut environment, self.provider, self.local_only);
+        environment.extend(verify::host_proxies());
+        CHILD_ENVIRONMENT.scope(environment, folder.keep(work)).await
+    }
+
     async fn check(&self, result: &mut Value) -> Result<(), Failure> {
         let account = self.account().await?;
         let selected = self.select("update-discovery").await?;
@@ -158,7 +188,13 @@ impl Operation<'_> {
         let source = match self.provider {
             Provider::Codex => CODEX_LATEST.to_owned(),
             Provider::Claude => {
-                let channel = channel::read(&account.store, self.stop, self.deadline).await?;
+                let channel = if self.local_only.is_on() {
+                    let own = channel::own(&account.store, self.stop, self.deadline).await?;
+                    Some(own.channel().to_owned())
+                } else {
+                    let found = channel::read(&account.store, self.stop, self.deadline).await?;
+                    found.map(str::to_owned)
+                };
                 let Some(channel) = channel else {
                     result["reason"] = json!("update_channel_unknown");
                     return Ok(());
@@ -411,14 +447,29 @@ impl Operation<'_> {
 
     async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
-        let env = update_environment(self.provider, platform::environment(), &account.store);
+        let kept = match self.local_only.is_on() {
+            true => channel::own(&account.store, self.stop, self.deadline).await?.into_settings(),
+            false => Default::default(),
+        };
+        // The mode's environment is already the closed one.
+        let base = match self.local_only.is_on() {
+            true => restricted_environment().into_iter().collect(),
+            false => platform::environment(),
+        };
+        let mut argv = vec![binary.as_os_str().into()];
+        argv.extend(local_only_update_arguments(self.local_only, kept).into_iter().map(OsString::from));
+        argv.push("update".into());
         let spec = Spec {
-            argv: vec![binary.as_os_str().into(), "update".into()],
+            argv,
             cwd: cwd.into(),
-            env,
+            env: update_environment(self.provider, base, &account.store),
             label: hook_label!("update-command"),
         };
-        verify::vendor_command(spec, (self.stop, self.deadline, self.local_only)).await
+        // Codex is refused in the mode before this, so only Claude is admitted.
+        let gate = admit_start(self.local_only, "Updating a CLI", cwd, self.stop, self.deadline)
+            .await
+            .map_err(Error::into_failure)?;
+        verify::vendor_command(spec, gate, (self.stop, self.deadline)).await
     }
 }
 

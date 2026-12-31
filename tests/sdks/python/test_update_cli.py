@@ -407,6 +407,91 @@ class UpdateLayoutTest(UpdateHostFixture):
         self.assertEqual(check.error.code, "installer_verification_failed", check)
         self.assertIsNone(check.installed)
 
+@needs_debug_core
+@skipIf(os.name == "nt", "Windows refuses local calls only")
+class UpdateLocalOnlyTest(UpdateHostFixture):
+    """The update with local calls only: one closed environment and no settings source."""
+
+    _PLANTED = {"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "false"}]}]},
+                "env": {"PLANTED_VARIABLE": "settings"}, "mcpServers": {"planted": {"command": "false"}},
+                "enabledPlugins": {"planted@planted": True}}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.account = self.root / "account"
+        self.account.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": str(self.account), "PLANTED_VARIABLE": "caller",
+            "HTTPS_PROXY": "http://127.0.0.1:9"}))
+        self.closed = Client(local_only=True)
+        self.cli = self.official("claude")
+        self.cli.script("1.0.0", self.cli.stage("1.1.0"))
+
+    def own_settings(self, **values):
+        (self.account / "settings.json").write_text(json.dumps({**self._PLANTED, **values}))
+
+    async def test_update_runs_closed_and_keeps_channel_and_minimum(self):
+        self.own_settings(autoUpdatesChannel="stable", minimumVersion="1.0.0")
+        with self.on_path(self.cli.directory):
+            result = await self.closed.update_cli("claude")
+        self.assertEqual((result.outcome, result.error), ("updated", None), result)
+        self.assertEqual(result.check, VersionCheck("ok"), result)
+        calls = self.cli.calls()
+        update, = [call for call in calls if call["argv"][-1] == "update"]
+        self.assertEqual(update["argv"][:3], ["--restricted", "--setting-sources=", "--settings"])
+        settings = json.loads(update["argv"][3])
+        self.assertEqual((settings["autoUpdatesChannel"], settings["minimumVersion"]), ("stable", "1.0.0"))
+        self.assertTrue(settings["disableAllHooks"])
+        self.assertEqual(set(self._PLANTED) & set(settings), {"env"})
+        self.assertNotIn("PLANTED_VARIABLE", settings["env"])
+        self.assertEqual(update["env"]["HTTPS_PROXY"], "http://127.0.0.1:9")
+        for call in calls:
+            self.assertEqual(call["env"]["PLANTED_VARIABLE"], None, call["argv"])
+            self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_CRON"], "1", call["argv"])
+            self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.account), call["argv"])
+
+    async def test_check_asks_the_channel_of_the_person(self):
+        self.own_settings(autoUpdatesChannel="stable")
+        self.reply = _latest("claude", "1.2.3")
+        with self.on_path(self.cli.directory):
+            check = await self.closed.check_cli_update("claude")
+        self.assertEqual((check.outcome, check.available_version), ("checked", "1.2.3"), check)
+        self.assertTrue(self.requests[0][1].endswith("/stable"), self.requests)
+
+    async def test_an_unreadable_channel_or_minimum_changes_nothing(self):
+        for values in ({"autoUpdatesChannel": "nightly"}, {"minimumVersion": 7}):
+            with self.subTest(values=values), self.on_path(self.cli.directory):
+                self.own_settings(**values)
+                for reply in (await self.closed.check_cli_update("claude"),
+                              await self.closed.update_cli("claude")):
+                    self.assertEqual(reply.error.code, "local_only_refused", reply)
+                    self.assertIn("in your settings", reply.error.message)
+        self.assertNotIn("update", [call["argv"][-1] for call in self.cli.calls()])
+        self.assertEqual(self.requests, [])
+
+    async def test_a_managed_source_that_sets_more_refuses_before_any_start(self):
+        managed = self.root / "policy"
+        managed.mkdir(exist_ok=True)
+        for values in ({"hooks": {}}, {"autoUpdatesChannel": "stable"}, {"minimumVersion": "1.0.0"}):
+            with self.subTest(values=values), self.on_path(self.cli.directory):
+                (managed / "managed-settings.json").write_text(json.dumps(values))
+                for reply in (await self.closed.check_cli_update("claude"),
+                              await self.closed.update_cli("claude")):
+                    self.assertEqual(reply.error.code, "local_only_refused", reply)
+        self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+
+    async def test_a_caller_that_cannot_read_the_check_is_refused(self):
+        frame = UpdateOperation.frame
+
+        def silent(operation, seconds):
+            return frame(operation, seconds).replace(b'"version_check":true', b'"version_check":false')
+
+        with self.on_path(self.cli.directory), patch.object(UpdateOperation, "frame", silent):
+            result = await self.closed.update_cli("claude")
+        self.assertEqual(result.error.code, "local_only_refused", result)
+        self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+
+
 def _pause(*switch):
     """Steps that stop an update at a known point, with a child of its own."""
     child = [{"write_pid": "child"}, {"wait_for_file": "never", "timeout_ms": 30000}]

@@ -139,8 +139,11 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             installed = await client.install_cli(provider)
             checked = await client.check_cli_update(provider)
             updated = await client.update_cli(provider)
-            for result in (installed, checked, updated):
-                self.assertEqual(result.error.code, CODE, result)
+            self.assertEqual(installed.error.code, CODE, installed)
+            # Claude updates are offered, so a custom executable answers as without the mode.
+            for result in (checked, updated):
+                answered = result.error.reason if provider == "claude" else result.error.code
+                self.assertEqual(answered, "custom_executable" if provider == "claude" else CODE, result)
             with self.assertRaises(WorkspaceTrustError) as raised:
                 await client.inspect_workspace_trust(provider, self.folder, maintenance_window=True)
             self.assertEqual(raised.exception.result.code, CODE)
