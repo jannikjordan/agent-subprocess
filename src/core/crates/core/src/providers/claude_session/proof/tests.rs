@@ -370,3 +370,66 @@ fn a_personal_plan_name_does_not_replace_the_served_settings_state() {
         assert!(!exchange.turn.released());
     }
 }
+
+fn compact_reply() -> Value {
+    let mut reply = initialize_reply();
+    reply["commands"] = json!([{"name":"compact","builtin":true},
+        {"name":"clear","aliases":["reset"],"builtin":true}]);
+    reply
+}
+
+#[test]
+fn a_compaction_takes_only_the_commands_of_the_cli() {
+    for mode in [false, true] {
+        let proof = || Proof::compact(&argv(), mode);
+        proof().initialized(&compact_reply()).unwrap();
+        let foreign = [json!({"name":"own"}), json!({"name":"own","builtin":false}),
+            json!({"name":"own","builtin":"yes"}), json!({"name":"other","aliases":["compact"],"builtin":true})];
+        for command in foreign {
+            let mut reply = compact_reply();
+            reply["commands"].as_array_mut().unwrap().push(command.clone());
+            assert!(proof().initialized(&reply).is_err(), "{mode} {command}");
+        }
+        for commands in [json!([]), json!([{"name":"clear","builtin":true}]), json!([{"name":"compact"}]),
+            Value::Null] {
+            let mut reply = compact_reply();
+            reply["commands"] = commands.clone();
+            assert!(proof().initialized(&reply).is_err(), "{mode} {commands}");
+        }
+        // An ordinary run takes no command at all.
+        assert!(Proof::local_only(&argv()).initialized(&compact_reply()).is_err());
+    }
+}
+
+#[test]
+fn the_report_after_the_command_names_only_what_was_listed() {
+    let proof = Proof::compact(&argv(), false);
+    let mut report = json!({"slash_commands":["compact","reset"],"skills":[],"agents":["general-purpose"],
+        "plugins":[],"tools":[],"mcp_servers":[],"permissionMode":"dontAsk","apiKeySource":"none"});
+    assert!(proof.report(&report).is_err(), "nothing was listed yet");
+    proof.initialized(&compact_reply()).unwrap();
+    proof.report(&report).unwrap();
+    for name in ["slash_commands", "skills"] {
+        let listed = report[name].clone();
+        report[name] = json!(["own"]);
+        assert!(proof.report(&report).is_err(), "{name}");
+        report[name] = listed;
+    }
+}
+
+#[test]
+fn a_compaction_without_the_mode_takes_the_flag_settings_alone() {
+    let flags: Value = serde_json::from_str(r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false}"#).unwrap();
+    let flag = json!({"source":"flagSettings","settings":flags});
+    let proof = Proof::compact(&argv(), false);
+    proof.settings(&json!({"effective":flags,"sources":[flag]})).unwrap();
+    for sources in [json!([]), json!([flag, {"source":"policySettings","settings":{}}]),
+        json!([{"source":"userSettings","settings":flags}])] {
+        let reply = json!({"effective":flags,"sources":sources.clone()});
+        assert_eq!(refusal(proof.settings(&reply)), "unsupported_setting", "{sources}");
+    }
+    // With the mode, every switch of it is asked for.
+    let in_mode = Proof::compact(&argv(), true);
+    assert!(in_mode.settings(&json!({"effective":flags,"sources":[flag]})).is_err());
+    in_mode.settings(&settings_reply()).unwrap();
+}
