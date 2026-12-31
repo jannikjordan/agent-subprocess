@@ -88,7 +88,9 @@ or update gets `installer_busy`, so run Claude Code and Codex updates one after 
 ### Check of the new version
 
 After every update that the vendor's updater finished, `result.check` says whether the new
-version starts and declares every option the library needs. No prompt is sent, so it is a check
+version starts and declares every option the library needs. No prompt is sent.
+
+It is a check
 before the first prompt and no proof that a run succeeds. The sign-in is not part of it.
 
 | `check.status` | Meaning | What to do |
@@ -100,9 +102,9 @@ before the first prompt and no proof that a run succeeds. The sign-in is not par
 - `check.code` and `check.message` say why the status is not `ok`.
 - With [local calls only](local-only.md#updates), Claude also shows without a prompt that it is
   closed. A contradiction is `unfit`, an account that cannot show it is `unproven`.
-- `unfit` means a missing option, a contradiction of that proof, a launcher that is gone, or two starts that named no version
-  while the version before had started. Where the old file is still there, it is asked again.
-  If it is silent too, the status is `unproven`.
+- `unfit` means a missing option, a contradiction of that proof, a launcher that is gone, or two
+  starts that named no version while the version before had started.
+- Where the old file is still there, it is asked again. If it is silent too, the status is `unproven`.
 - The account, the network, a full disk, a missing permission or a stop never give `unfit`.
 - A new version that the system refuses to start, or that the deadline cut off, has no
   version to report. The call then fails as it did before, without `check`.

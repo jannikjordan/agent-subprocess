@@ -26,7 +26,7 @@ const REQUESTS: [&str; 7] = [
     r#"{"type":"auth","auth_id":"a","provider":"claude","action":"sign_in","method":"browser","deadline_seconds":30.0}"#,
     r#"{"type":"workspace_trust","operation_id":"o","provider":"claude","folder":"/","action":"inspect","deadline_seconds":30.0,"maintenance_window":false}"#,
     r#"{"type":"install_cli","operation_id":"o","provider":"claude","deadline_seconds":30.0}"#,
-    r#"{"type":"cli_update","operation_id":"o","provider":"claude","action":"check","deadline_seconds":30.0}"#,
+    r#"{"type":"cli_update","operation_id":"o","provider":"codex","action":"check","deadline_seconds":30.0}"#,
 ];
 
 /// A listing with every launch an SDK can ask for. Both programs are named with

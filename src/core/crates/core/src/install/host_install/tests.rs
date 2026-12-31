@@ -206,11 +206,12 @@ fn the_setup_page_is_always_the_providers_own() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn installer_processes_start_nothing_in_the_mode() {
+async fn only_the_installer_script_starts_nothing_in_the_mode() {
     use crate::system::policy::{LocalOnly, Source};
     use crate::system::process::{marker_program, start_test_spawner};
     start_test_spawner();
-    for (local_only, ran) in [(LocalOnly::On(Source::Client), false), (LocalOnly::Off, true)] {
+    // The probes are fixed system tools; the vendor's installer is a provider.
+    for (local_only, installs) in [(LocalOnly::On(Source::Client), false), (LocalOnly::Off, true)] {
         let root = crate::system::platform::TemporaryDirectory::new().unwrap();
         let (argv, mark) = marker_program(root.path());
         let (_handle, stop) = process::stop_channel();
@@ -224,9 +225,9 @@ async fn installer_processes_start_nothing_in_the_mode() {
         };
         let fallback = verify::destination_failure();
         let _ = ctx.capture(&argv, fallback).await;
-        assert_eq!(mark.exists(), ran, "probe {local_only:?}");
+        assert!(mark.exists(), "probe {local_only:?}");
         let _ = std::fs::remove_file(&mark);
         let _ = ctx.run_installer(argv.clone()).await;
-        assert_eq!(mark.exists(), ran, "installer {local_only:?}");
+        assert_eq!(mark.exists(), installs, "installer {local_only:?}");
     }
 }

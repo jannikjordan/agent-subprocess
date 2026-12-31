@@ -26,11 +26,13 @@ fn parsed(line: &str) -> Inbound {
 
 #[test]
 fn a_wish_refuses_what_the_table_does_not_offer_in_its_own_shape() {
-    // The run and status of both providers; all of it is refused on Windows.
+    // The run and status of both providers and the Claude update check; all of
+    // it is refused on Windows.
     for (index, line) in REQUESTS.iter().enumerate() {
         for provider in ["claude", "codex"] {
             let line = line.replace("claude", provider);
-            let offered = cfg!(unix) && [0, 2].contains(&index);
+            let claude_update = provider == "claude" && index == 6;
+            let offered = cfg!(unix) && ([0, 2].contains(&index) || claude_update);
             let writer = Writer::new();
             let admitted = admit(&parsed(&line), WISHED, &writer);
             assert_eq!(admitted.is_some(), offered, "{line}");
