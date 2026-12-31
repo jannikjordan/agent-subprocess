@@ -485,6 +485,10 @@ impl GuardedTurn {
         // The prompt is already sent. This stops a run that uses an API key,
         // it does not prevent it.
         if message["type"] == "system" && message["subtype"] == "init" {
+            // One prompt gets one report. A second one vouches for no key.
+            if key.is_some() && self.stage == Stage::Attested {
+                return Err(invalid());
+            }
             match &self.proof {
                 Some(proof) => proof.report(&message)?,
                 None if message["apiKeySource"] != "none" => return Err(unverified()),

@@ -10,7 +10,7 @@ from typing import Any
 from .. import _protocol_tables
 from .._api_key import ApiKeyAuth
 from .._models import Prompt, ReportSpec, ReportType, RunRequest, AppToolsServers
-from .._protocol_tables import MAX_REPORT_SPEC_BYTES, MAX_SCHEMA_BYTES
+from .._protocol_tables import MAX_OUTBOUND_FRAME_BYTES, MAX_REPORT_SPEC_BYTES, MAX_SCHEMA_BYTES
 from .errors import WireError, _bad_request
 from .exact_payload import _snapshot_exact_object
 from .outbound import (_RUN_ID, _argv, _deadline, _encode, _model_fields, _optional_text,
@@ -62,9 +62,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         raise _bad_request(_protocol_tables.RUN_SESSION_ERROR) from None
     if request.resume_session_id is not None:
         fields["resume_session_id"] = _optional_text(request.resume_session_id, "session ID")
-    if isinstance(request.auth, ApiKeyAuth):
-        fields["auth"] = {"type": "api_key", "key": request.auth._key}
-    elif request.auth not in _protocol_tables.PLAN_AUTH:
+    # A key is no field here: `_add_key` reads it once the rest of the frame is encoded.
+    if not isinstance(request.auth, ApiKeyAuth) and request.auth not in _protocol_tables.PLAN_AUTH:
         # The check refused it. A frame without `auth` would run on the plan.
         raise _bad_request(_protocol_tables.INPUT_MESSAGES["auth"])
     return fields
@@ -110,7 +109,19 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
     if request.reports is not None:
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
+    # Last: what the application provides can take any time to read, and a call
+    # that ends meanwhile has to leave no copy of the key behind.
+    if isinstance(request.auth, ApiKeyAuth):
+        line = _add_key(line, request.auth)
     return line
+
+
+def _add_key(line: bytes, auth: ApiKeyAuth) -> bytes:
+    member = _encode({"auth": {"type": "api_key", "key": auth._key}})[1:-2]
+    if len(line) + len(member) <= MAX_OUTBOUND_FRAME_BYTES:
+        return line[:-2] + b"," + member + b"}\n"
+    del member  # the traceback of the refusal keeps this function's names
+    raise _bad_request(_protocol_tables.INPUT_MESSAGES["frame_limit"])
 
 
 def _report_spec(spec: object) -> bytes:

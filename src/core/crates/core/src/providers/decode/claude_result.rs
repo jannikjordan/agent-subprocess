@@ -41,11 +41,13 @@ const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
 impl Decoder {
     pub(super) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        // Asked before the record is read: a plain run takes its session ID over.
+        let own = self.is_own_record(event);
         let decoded = self.check_claude_result(event)?;
         // Where the session's own failed result ends the run, the category says
         // more than its sentence about the key.
         if self.error.is_some()
-            && self.is_own_record(event)
+            && own
             && event.get("is_error") == Some(&Value::Bool(true))
             && let Some(failure) = self.api_key.and_then(KeyRefusal::failure)
         {
