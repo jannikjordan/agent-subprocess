@@ -19,6 +19,10 @@ FLAGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode":
 NOTHING = "Not enough messages to compact."
 
 
+def command_only(step: dict) -> dict:
+    return {**step, "as_command": True}
+
+
 def script(session: str, *, failed: bool = False, commands: list | None = None) -> list:
     """What a resumed Claude reads and sends while it compacts."""
     def asked(subtype: str, reply: dict) -> list:
@@ -40,17 +44,19 @@ def script(session: str, *, failed: bool = False, commands: list | None = None) 
                   plugins=[])
     outcome = {"compact_result": "failed", "compact_error": NOTHING} if failed else {"compact_result": "success"}
     boundary = [] if failed else [record("compact_boundary", "bound", compact_metadata={"trigger": "manual"})]
-    result = {"type": "result", "subtype": "success", "is_error": False, "session_id": session, "num_turns": 0,
+    # The fake CLI runs the command, or answers it with a model turn, as the real one does.
+    result = {"type": "result", "subtype": "success", "is_error": False, "session_id": session,
+              "num_turns": {"$var": "turns"},
               "result": "", "user_message_uuid": {"$var": "prompt"}}
     return [
         *asked("initialize", {"commands": commands or [{"name": "compact", "builtin": True}],
                               "agents": [{"name": "general-purpose"}]}),
         *asked("get_settings", {"effective": FLAGS, "sources": [{"source": "flagSettings", "settings": FLAGS}]}),
         *asked("mcp_status", {"mcpServers": []}),
-        {"expect": {"type": "user", "message": {"role": "user", "content": "/compact"}},
-         "capture": {"prompt": "/uuid"}},
+        {"expect": {"type": "user"}, "command": "/compact", "capture": {"prompt": "/uuid"}},
         reported("queued"), reported("started"),
-        record("status", "start", status="compacting"), record("status", "done", **outcome), init, *boundary,
+        *map(command_only, [record("status", "start", status="compacting"), record("status", "done", **outcome)]),
+        init, *map(command_only, boundary),
         {"send": result}, reported("completed"),
     ]
 

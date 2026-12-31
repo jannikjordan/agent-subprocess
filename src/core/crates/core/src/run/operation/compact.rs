@@ -39,7 +39,7 @@ pub(super) fn settle(
     let proven = decoder.terminal
         && verdict.is_some_and(Verdict::compacted)
         && decoder.native_session_id == run.request.resume_session_id;
-    let answer = if proven { Ok(()) } else { Err(not_compacted()) };
+    let answer = if proven { Ok(()) } else { Err(not_compacted(verdict.is_some_and(Verdict::taken_as_text))) };
     let settled = settle_provider(decoder, &exit, None, answer, FailureOrder::Plain);
     // There is no answer to hand out; a success carries the empty one.
     decoder.text = settled.is_ok().then(String::new);

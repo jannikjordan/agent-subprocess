@@ -12,6 +12,7 @@ pub(crate) struct Verdict {
     requested: Requested,
     /// The CLI's sentence for a failure.
     message: Option<String>,
+    as_text: bool,
 }
 
 impl Verdict {
@@ -21,10 +22,15 @@ impl Verdict {
             records: Records::default(),
             requested: Requested::default(),
             message: None,
+            as_text: false,
         }
     }
 
     pub(super) fn record(&mut self, frame: &Value, prompt: &str) {
+        // Claude's own command takes no model turn.
+        self.as_text |= frame["type"] == "result"
+            && of_prompt(frame, prompt)
+            && frame["num_turns"].as_u64().is_some_and(|turns| turns > 0);
         let own = is_record(frame)
             && frame["session_id"] == self.session.as_str()
             && of_prompt(frame, prompt);
@@ -39,7 +45,12 @@ impl Verdict {
 
     /// Started, succeeded and bounded by the record of a manual compaction.
     pub(crate) fn compacted(&self) -> bool {
-        self.requested.outcome("completed", false) == "completed"
+        !self.as_text && self.requested.outcome("completed", false) == "completed"
+    }
+
+    /// The model answered the command as a prompt.
+    pub(crate) fn taken_as_text(&self) -> bool {
+        self.as_text
     }
 
     pub(crate) fn message(&self) -> Option<&str> {

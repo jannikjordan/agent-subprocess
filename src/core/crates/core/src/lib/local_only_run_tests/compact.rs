@@ -7,6 +7,8 @@ use super::*;
 use crate::run_test_hooks::BEFORE_SPAWN;
 
 const NOT_COMPACTED: &str = "Claude did not compact the chat.";
+const AS_TEXT: &str = "Claude did not compact the chat: it took the command as a prompt, \
+    which cost a model request and now stands in the chat.";
 const NOTHING: &str = "Not enough messages to compact.";
 /// The launch option that blocks the CLI's own commands.
 const NO_COMMANDS: &str = "--disable-slash-commands";
@@ -34,6 +36,11 @@ fn record(id: &str, subtype: &str, extra: Value) -> Value {
     json!({"send":record})
 }
 
+fn command_only(mut step: Value) -> Value {
+    step["as_command"] = json!(true);
+    step
+}
+
 /// What a resumed Claude reads and sends while it compacts.
 fn script(local_only: bool) -> Vec<Value> {
     let ask = |id: &str, subtype: &str| {
@@ -49,6 +56,8 @@ fn script(local_only: bool) -> Vec<Value> {
     };
     let mut init = native::init();
     init["slash_commands"] = json!(["compact", "reset"]);
+    let mut done = native::result(json!({"$var":"prompt"}), 0, "");
+    done["num_turns"] = json!({"$var":"turns"});
     vec![
         ask("initialize", "initialize"),
         reply("initialize", initialized),
@@ -56,13 +65,12 @@ fn script(local_only: bool) -> Vec<Value> {
         reply("settings", settings),
         ask("mcp", "mcp_status"),
         reply("mcp", json!({"mcpServers":[]})),
-        json!({"expect":{"type":"user","message":{"role":"user","content":"/compact"}},
-            "capture":{"prompt":"/uuid"}}),
-        record("start", "status", json!({"status":"compacting"})),
-        record("done", "status", json!({"compact_result":"success"})),
+        json!({"expect":{"type":"user"}, "command":"/compact", "capture":{"prompt":"/uuid"}}),
+        command_only(record("start", "status", json!({"status":"compacting"}))),
+        command_only(record("done", "status", json!({"compact_result":"success"}))),
         json!({"send":init}),
-        record("bound", "compact_boundary", json!({"compact_metadata":{"trigger":"manual"}})),
-        json!({"send":native::result(json!({"$var":"prompt"}), 0, "")}),
+        command_only(record("bound", "compact_boundary", json!({"compact_metadata":{"trigger":"manual"}}))),
+        json!({"send":done}),
     ]
 }
 
@@ -254,6 +262,17 @@ async fn a_boundary_of_another_chat_is_no_success() {
         script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
     };
     assert_failed("another chat", ("provider_error", "protocol_error"), false, other).await;
+}
+
+/// A CLI that answers the command with its model: a turn was spent.
+#[tokio::test]
+async fn a_command_taken_as_a_prompt_is_said_so() {
+    let ran_as_text = |script: &mut Vec<Value>| {
+        script.retain(|step| step["as_command"] != true);
+        script.last_mut().unwrap()["send"]["num_turns"] = json!(1);
+    };
+    let result = assert_failed("as text", ("provider_error", "provider_error"), true, ran_as_text).await;
+    assert_eq!(result["error"]["message"], AS_TEXT, "{result}");
 }
 
 /// Turn data before the CLI's report is a proof that is missing.

@@ -16,6 +16,8 @@ pub(crate) const COMMAND: &str = "/compact";
 const NOT_YET: &str = "compact() is not offered for Codex yet.";
 const OTHER_SETTINGS: &str = "compact() takes a persistent prompt_only Claude chat and no other run option.";
 const NOT_COMPACTED: &str = "Claude did not compact the chat.";
+const TAKEN_AS_TEXT: &str = "Claude did not compact the chat: it took the command as a prompt, \
+    which cost a model request and now stands in the chat.";
 const UNPROVEN: &str = "Claude did not prove that only its own compact command can run";
 
 /// The prompt that the core writes for a frame that asks to compact, so that
@@ -68,7 +70,8 @@ pub(crate) fn unproven() -> Failure {
     refused(UNPROVEN)
 }
 
-/// The command ran and nothing proves a compaction of this chat.
-pub(crate) fn not_compacted() -> Failure {
-    Failure::new("provider_error", NOT_COMPACTED)
+/// Nothing proves a compaction of this chat. `as_text` says that the model
+/// answered the command, which the app has to know about its chat and budget.
+pub(crate) fn not_compacted(as_text: bool) -> Failure {
+    Failure::new("provider_error", if as_text { TAKEN_AS_TEXT } else { NOT_COMPACTED })
 }

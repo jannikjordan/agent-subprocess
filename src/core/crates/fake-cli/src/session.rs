@@ -86,6 +86,8 @@ struct Session<'a> {
     vars: Map<String, Value>,
     /// Frames received or deferred but not consumed yet, in wire order.
     queued: VecDeque<(Value, u64)>,
+    /// Whether the last `command` step's input ran as that command.
+    command_taken: bool,
     inbox: Receiver<Inbound>,
     closed: bool,
     allow_unexpected: bool,
@@ -136,6 +138,7 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         observer,
         vars,
         queued: VecDeque::new(),
+        command_taken: true,
         inbox,
         closed: false,
         allow_unexpected: spec.get("allow_unexpected") == Some(&Value::Bool(true)),
@@ -262,6 +265,10 @@ fn optional(frame: &Value) -> bool {
 impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
+        // A step of only one of the two ways a command's input can go.
+        if step.get("as_command").and_then(Value::as_bool).is_some_and(|taken| taken != self.command_taken) {
+            return Ok(None);
+        }
         if let Some(frame) = step.get("send") {
             let frame = resolve(frame, &self.vars)?;
             self.send(step, &frame.to_string())?;
@@ -284,6 +291,9 @@ impl Session<'_> {
             };
             let frame = self.expect(&pattern, exact, &defer, timeout(step)?)?;
             self.capture(step, &frame)?;
+            if let Some(command) = step.get("command") {
+                self.take_command(command, &frame);
+            }
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
         } else if step.contains_key("close_stdout") {
@@ -307,6 +317,14 @@ impl Session<'_> {
             ));
         }
         Ok(None)
+    }
+
+    /// Claude Code runs a command only where the message's content is its plain
+    /// text; the same words as a content block go to the model, one turn.
+    fn take_command(&mut self, command: &Value, frame: &Value) {
+        self.command_taken = frame.pointer("/message/content") == Some(command);
+        let turns = u64::from(!self.command_taken);
+        self.vars.insert("turns".to_owned(), turns.into());
     }
 
     fn send(&mut self, step: &Map<String, Value>, frame: &str) -> Result<(), String> {
