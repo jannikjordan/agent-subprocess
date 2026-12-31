@@ -120,6 +120,14 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_of_the_model_is_no_success_whatever_else_was_reported() {
+        let mut frames = records().to_vec();
+        frames.push(json!({"type":"result","session_id":SESSION,"num_turns":1}));
+        let verdict = verdict(&frames);
+        assert!(verdict.taken_as_text() && !verdict.compacted());
+    }
+
+    #[test]
     fn a_failure_keeps_a_bounded_sentence_without_control_characters() {
         let mut frames = records();
         frames[1]["compact_result"] = json!("failed");
