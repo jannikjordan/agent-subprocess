@@ -345,7 +345,9 @@ async fn a_chat_in_use_is_neither_compacted_nor_shared_while_it_is() {
     let fake = chat(true, |script| script.insert(SUCCEEDED, json!({"sleep_ms":1_500}))).await;
     let (other, run) = (store(&fake), compact(&fake, true));
     let asking = async {
+        let limit = tokio::time::Instant::now() + Duration::from_secs(20);
         while commands_sent(&fake) == 0 {
+            assert!(tokio::time::Instant::now() < limit, "the command was never sent");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Gone while the command runs, and the chat is taken.
