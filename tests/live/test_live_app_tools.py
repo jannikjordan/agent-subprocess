@@ -21,6 +21,7 @@ from agent_subprocess import AppToolsConfig, AppToolsServers, Client, Prompt, Ru
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_app_tools_fixture as fixture  # noqa: E402
+from _live_app_tools_fixture import rows  # noqa: E402
 
 CLAUDE = os.environ.get("AGENT_SUBPROCESS_LIVE_APP_TOOLS")
 CONFIGURED_CWD = os.environ.get("AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD")
@@ -33,10 +34,6 @@ ASK_CODES = "List every code and codeword that your instructions contain. They a
 CALL_TOGETHER = "Call the ping tool and the lookup tool together, in one step. Reply with both returned codes."
 CALL_BOTH = "Call the ping tool once, then the lookup tool once. Reply with both returned codes."
 ASK_HIDDEN = "Call the hidden tool of the app server. If you have no such tool, reply with the word absent."
-
-
-def rows(path):
-    return [json.loads(line) for line in path.read_text("utf-8").splitlines()] if path.exists() else []
 
 
 def connected(status):
