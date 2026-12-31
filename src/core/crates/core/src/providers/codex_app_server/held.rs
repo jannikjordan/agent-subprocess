@@ -50,6 +50,8 @@ pub(crate) enum Rejected {
 pub(crate) trait Route {
     /// Whether the run takes images as input, so that its cleanup is theirs.
     const IMAGE_INPUT: bool;
+    /// Whether the model has to list image input.
+    const NEEDS_IMAGES: bool = true;
     /// The longest record Codex sends on this route.
     fn record_limit(&self) -> usize;
     /// A model without image input, or without an effort to use.
@@ -65,12 +67,33 @@ pub(crate) trait Route {
         Failure::protocol("Codex returned an invalid model list.")
     }
     fn rejected(&self, request: Rejected, error: &RemoteError) -> Failure;
-    /// Checks of `config/read` beyond the subscription route.
-    fn config(&mut self, _config: &Value) -> Result<(), Failure> {
+    /// What `config/read` is asked for.
+    fn config_params(&self) -> Value {
+        json!({"includeLayers":false})
+    }
+    /// Checks of the `config/read` reply beyond the subscription route.
+    fn config(&mut self, _reply: &Value) -> Result<(), Failure> {
         Ok(())
     }
-    /// The instructions and the settings of `thread/start` beyond the common ones.
-    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str>;
+    /// The request that opens the thread.
+    fn open_method(&self) -> &'static str {
+        "thread/start"
+    }
+    /// The settings of that request beyond the common ones, and the
+    /// instructions that replace Codex's own, if the route has any.
+    fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>>;
+    /// Settings of `turn/start` beyond the prompt.
+    fn turn_settings(&self, _params: &mut Value) {}
+    /// Whether the opened thread is kept the way the route asked: by default
+    /// not at all.
+    fn kept_as_requested(&self, thread: &Value) -> bool {
+        thread["ephemeral"] == true && thread["path"].is_null()
+    }
+    /// The token totals the thread held before this turn. None if they are
+    /// not known, so that no usage is reported.
+    fn usage_baseline(&self) -> Option<Totals> {
+        Some(Totals::EMPTY_THREAD)
+    }
     /// The route's own check of the opened thread, before the common one.
     fn attest(&self, _opened: &Value) -> Result<(), Failure> {
         Ok(())
@@ -152,7 +175,8 @@ pub(crate) struct HeldTurn<R> {
     /// A hash of every completed side message.
     side_notes: HashMap<String, u64>,
     hasher: RandomState,
-    usage: ThreadUsage,
+    /// None until the prompt is out, and if the baseline is not known.
+    usage: Option<ThreadUsage>,
     /// A final turn error, which explains the outcome that follows it.
     turn_error: Option<Failure>,
 }
@@ -181,7 +205,7 @@ impl<R: Route> HeldTurn<R> {
             answer_bytes: 0,
             side_notes: HashMap::new(),
             hasher: RandomState::new(),
-            usage: ThreadUsage::new(Totals::EMPTY_THREAD),
+            usage: None,
             turn_error: None,
         }
     }
@@ -277,9 +301,12 @@ impl<R: Route> HeldTurn<R> {
             admit()?;
             check_deadline(deadline)?;
             self.stage = Stage::Released;
-            let turn = self.request("turn/start", json!({
+            self.usage = self.route.usage_baseline().map(ThreadUsage::new);
+            let mut params = json!({
                 "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
-            }));
+            });
+            self.route.turn_settings(&mut params);
+            let turn = self.request("turn/start", params);
             return Ok(Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::new(AtomicBool::new(false))));
         }
         Ok(reply)
@@ -317,10 +344,11 @@ impl<R: Route> HeldTurn<R> {
                 if codex_account_plan(account)? != self.plan {
                     return Err(account_changed());
                 }
-                Ok(self.advance(Stage::Config, "config/read", json!({"includeLayers":false})))
+                let params = self.route.config_params();
+                Ok(self.advance(Stage::Config, "config/read", params))
             }
             Stage::Config if first_party_config(result) => {
-                self.route.config(&result["config"])?;
+                self.route.config(result)?;
                 Ok(self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true)))
             }
             Stage::Config => Err(self.route.unrouted()),
@@ -360,10 +388,13 @@ impl<R: Route> HeldTurn<R> {
         if let Some(family) = &self.family {
             self.model = Some(self.catalog.resolve(family, self.effort.as_deref())?);
         }
-        let Some(row) = self.catalog.input(self.model.as_deref()).filter(|row| row.images) else {
+        let row = self.catalog.input(self.model.as_deref())
+            .filter(|row| !R::NEEDS_IMAGES || row.images);
+        let Some(row) = row else {
+            let wanted = if R::NEEDS_IMAGES { "image input for " } else { "" };
             return Err(self.route.refused(match &self.model {
-                Some(model) => format!("Codex does not list image input for the model {model}."),
-                None => "Codex does not list image input for its default model. Choose a model.".to_owned(),
+                Some(model) => format!("Codex does not list {wanted}the model {model}."),
+                None => format!("Codex does not list {wanted}its default model. Choose a model."),
             }));
         };
         let Some(effort) = self.effort.clone().or_else(|| row.default_effort.clone()) else {
@@ -377,12 +408,14 @@ impl<R: Route> HeldTurn<R> {
             "ephemeral":true, "environments":[], "sandbox":"read-only", "approvalPolicy":"never",
             "modelProvider":"openai", "model":model, "config":{"model_reasoning_effort":effort},
         });
-        let instructions = self.route.thread_settings(&mut params);
-        params["baseInstructions"] = json!(instructions);
-        params["developerInstructions"] = json!(instructions);
+        if let Some(instructions) = self.route.thread_settings(&mut params) {
+            params["baseInstructions"] = json!(instructions);
+            params["developerInstructions"] = json!(instructions);
+        }
         self.model = Some(model);
         self.effort = Some(effort);
-        Ok(self.advance(Stage::Thread, "thread/start", params))
+        let method = self.route.open_method();
+        Ok(self.advance(Stage::Thread, method, params))
     }
 
     /// Bind the thread if it has the requested isolation, and return its model.
@@ -390,8 +423,7 @@ impl<R: Route> HeldTurn<R> {
         self.route.attest(opened)?;
         let thread = &opened["thread"];
         let id = thread["id"].as_str().filter(|id| !id.is_empty());
-        let as_requested = thread["ephemeral"] == true
-            && thread["path"].is_null()
+        let as_requested = self.route.kept_as_requested(thread)
             && opened["modelProvider"] == "openai"
             && opened["model"].as_str() == self.model.as_deref()
             && opened["reasoningEffort"].as_str() == self.effort.as_deref()
@@ -412,10 +444,12 @@ impl<R: Route> HeldTurn<R> {
     ) -> Result<(), Failure> {
         let row = params["toModel"].as_str().and_then(|model| self.catalog.input(Some(model)));
         publish(TurnUpdate::Rerouted(row.map(|row| row.model.clone())))?;
-        if !row.is_some_and(|row| row.images) {
-            return Err(Failure::protocol(
-                "Codex switched to a model that is not listed with image input.",
-            ));
+        if !row.is_some_and(|row| !R::NEEDS_IMAGES || row.images) {
+            return Err(Failure::protocol(if R::NEEDS_IMAGES {
+                "Codex switched to a model that is not listed with image input."
+            } else {
+                "Codex switched to a model that is not listed."
+            }));
         }
         Ok(())
     }
@@ -449,7 +483,8 @@ impl<R: Route> HeldTurn<R> {
             }
             "item/started" | "item/completed" => self.item(method, params)?,
             "thread/tokenUsage/updated" if in_turn => {
-                if let Some(usage) = self.usage.observe(Totals::app_server(params)) {
+                let totals = Totals::app_server(params);
+                if let Some(usage) = self.usage.as_mut().and_then(|usage| usage.observe(totals)) {
                     publish(TurnUpdate::Usage(usage.current))?;
                 }
             }
@@ -549,7 +584,7 @@ impl<R: Route> HeldTurn<R> {
         self.route.completed()?;
         let answer = self.answer.as_ref().ok_or_else(unexpected_response)?;
         let text = answer.final_text()?.map(str::to_owned);
-        if let Some(usage) = self.usage.complete() {
+        if let Some(usage) = self.usage.as_mut().and_then(ThreadUsage::complete) {
             publish(TurnUpdate::Usage(usage.current))?;
         }
         publish(TurnUpdate::Answered(text))?;

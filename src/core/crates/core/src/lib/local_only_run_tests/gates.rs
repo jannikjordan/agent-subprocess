@@ -28,19 +28,19 @@ fn soon() -> Instant {
     Instant::now() + Duration::from_secs(8)
 }
 
+/// Codex has nothing on disk to look at first: its launch closes it.
 #[tokio::test]
-async fn the_codex_account_and_model_reads_start_nothing_in_the_mode() {
-    let (refused, on, off) = ran(async |argv, cwd, local_only| {
+async fn the_codex_account_and_model_reads_are_offered_in_the_mode() {
+    let (_, on, off) = ran(async |argv, cwd, local_only| {
         let (_handle, stop) = stop_channel();
         crate::account::auth::check_subscription(
             Provider::Codex, argv, cwd, &stop, soon(), false, local_only,
         )
         .await
-        .err()
-        .map(|error| error.code())
+        .is_err()
     })
     .await;
-    assert_eq!((refused.flatten(), on, off), (Some("local_only_refused"), false, true));
+    assert_eq!((on, off), (true, true));
 
     let (refused, on, off) = ran(async |argv, cwd, local_only| {
         let (_handle, stop) = stop_channel();
@@ -50,8 +50,8 @@ async fn the_codex_account_and_model_reads_start_nothing_in_the_mode() {
             .is_err()
     })
     .await;
-    // The catalog read reports its own code for any failed start.
-    assert_eq!((refused, on, off), (true, false, true));
+    // The marker answers nothing, so the read fails, after it has started.
+    assert_eq!((refused, on, off), (true, true, true));
 }
 
 #[tokio::test]

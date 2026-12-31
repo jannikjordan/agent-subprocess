@@ -4,7 +4,7 @@
 use crate::system::process::StartGate;
 use super::*;
 use crate::account::local_only::admit_start;
-use crate::providers::restrict_launch;
+use crate::providers::{restrict_codex_launch, restrict_launch};
 use crate::system::policy::LocalOnly;
 
 fn control(request_id: &str, request: Value) -> Vec<u8> {
@@ -341,7 +341,7 @@ async fn read_catalog(
     deadline: Instant,
 ) -> Result<CatalogProbe> {
     let (launch, start) = match provider {
-        Provider::Codex => (account_launch(provider, cwd)?, StartGate::never_in_local_only(local_only, "Codex models")),
+        Provider::Codex => (account_launch(provider, cwd, local_only)?, StartGate::closed_by_launch()),
         Provider::Claude => {
             let mut launch = claude_usage_launch();
             restrict_launch(&mut launch, local_only);
@@ -377,9 +377,17 @@ pub(super) fn claude_usage_launch() -> Launch {
 }
 
 /// What reading the account status launches.
-pub fn account_launch(provider: Provider, cwd: &Path) -> std::result::Result<Launch, Failure> {
+pub fn account_launch(
+    provider: Provider,
+    cwd: &Path,
+    local_only: LocalOnly,
+) -> std::result::Result<Launch, Failure> {
     Ok(match provider {
-        Provider::Codex => codex_account_launch(config_path(cwd)?),
+        Provider::Codex => {
+            let mut launch = codex_account_launch(config_path(cwd)?);
+            restrict_codex_launch(&mut launch, local_only);
+            launch
+        }
         Provider::Claude => claude_status_launch(),
     })
 }

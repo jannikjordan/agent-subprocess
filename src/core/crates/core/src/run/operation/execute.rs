@@ -23,7 +23,10 @@ use crate::wire::protocol::RunEvent;
 use std::path::Path;
 
 use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage, usage_guard};
-use super::held::{admit_prompt, send_generation, send_held, send_images};
+use super::held::{admit_prompt, send_generation, send_held, send_images, send_local_text};
+use crate::account::auth::guard::probe_failed;
+use crate::rules::local_only::refused;
+use crate::system::process::restricted_environment;
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
 use super::outcome::{FailureOrder, settle_provider, usable_run_answer};
@@ -104,7 +107,9 @@ async fn prepare<'a>(
     let templates = (generation && media.is_some()).then(|| validator::without_ancillary(&request.images));
     let probe = probe_directory(request.provider)?;
     let settings = checked.settings();
-    let mut launch = if generation {
+    let mut launch = if local_codex(run) {
+        codex_app_server::local_only::launch(config_path(probe.path())?)
+    } else if generation {
         codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
     } else if image_route.is_some() {
         image_launch(request.provider, settings.model, settings.effort, probe.path())?
@@ -144,8 +149,9 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    // Image turns resolve the name from the catalog they read themselves.
-    let model_operand = (request.model_family.is_some() && !generation && image_route.is_none())
+    // Held Codex turns resolve the name from the catalog they read themselves.
+    let holds_catalog = generation || image_route.is_some() || local_codex(run);
+    let model_operand = (request.model_family.is_some() && !holds_catalog)
         .then(|| launch.add_model_operand());
     Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand, model_operand })
 }
@@ -154,6 +160,38 @@ async fn prepare<'a>(
 fn holds_for_proof(run: Run<'_>) -> bool {
     run.request.provider == Provider::Claude
         && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some())
+}
+
+/// Whether a Codex run takes the isolated thread of "local calls only".
+fn local_codex(run: Run<'_>) -> bool {
+    run.request.provider == Provider::Codex && run.local_only != LocalOnly::Off
+}
+
+/// The held turn of one Codex run of the mode.
+fn local_text_turn(
+    run: Run<'_>,
+    checked: &Checked<'_>,
+    probe: &Path,
+    plan: Option<String>,
+    session: Session<'_>,
+) -> Result<codex_app_server::held::HeldTurn<codex_app_server::local_only::LocalText>> {
+    let chat = match session {
+        Session::Ephemeral => codex_app_server::local_only::Chat::Ephemeral,
+        Session::Persistent => codex_app_server::local_only::Chat::Persistent,
+        Session::Resume(id) => codex_app_server::local_only::Chat::Resume(id.to_owned()),
+    };
+    let account_folder = Provider::Codex
+        .store(&restricted_environment(), checked.cwd())
+        .ok_or_else(|| refused("This run", "the account folder cannot be determined"))?;
+    let settings = checked.settings();
+    let thread = codex_app_server::local_only::Run { chat, private: config_path(probe)?, account_folder };
+    Ok(codex_app_server::local_only::held_turn(
+        plan.ok_or_else(probe_failed)?,
+        (settings.model, settings.effort),
+        &run.request.prompt,
+        thread,
+    )
+    .naming(run.request.model_family.as_deref()))
 }
 
 /// Send the prompt the way the run holds it, and judge how the CLI ended.
@@ -182,6 +220,10 @@ async fn exchange(
         return Box::pin(send_held(run, held, checked.cwd(), state)).await;
     }
     let probe = prepared.probe.path();
+    if local_codex(run) {
+        let held = local_text_turn(run, checked, probe, plan, prepared.session)?;
+        return Box::pin(send_local_text(run, held, probe, settled, state)).await;
+    }
     match (checked.generation(), prepared.media.as_deref()) {
         (Some(destination), media) => {
             let held = codex_app_server::image_generation::held_turn(

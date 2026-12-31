@@ -89,9 +89,9 @@ async fn check_codex(
         limits: Vec::new(),
         home: None,
     };
-    let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
+    let probe = command(argv, account_launch(Provider::Codex, cwd, local_only)?.argv());
     let code = run_control_probe(
-        (&probe, StartGate::never_in_local_only(local_only, "Codex account status")),
+        (&probe, StartGate::closed_by_launch()),
         cwd,
         &mut account,
         hook_label!("account"),

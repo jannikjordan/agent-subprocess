@@ -6,6 +6,7 @@ use super::{Query, Status};
 use crate::account::auth::{claude_plan_account, claude_subscription_plan};
 use crate::base::failure::{Error, Failure};
 use crate::rules::api_key;
+use crate::providers::Provider;
 use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::rules::run_rules::table;
 use crate::system::policy::LocalOnly;
@@ -50,7 +51,9 @@ fn verdict(
     check(local, facts.provider, asked)?;
     // The plan is read before a run only, and only where the row is open yet.
     match &facts.plan {
-        Some(plan) if local.is_on() && run && row.available => {
+        Some(plan)
+            if local.is_on() && run && row.available && facts.provider == Provider::Claude =>
+        {
             claude_subscription_plan(claude_plan_account(plan), local)
                 .map(drop)
                 .map_err(Error::into_failure)
@@ -110,6 +113,10 @@ fn route(
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
         extra_arguments: false,
         api_key: has(api_key::FEATURE),
+        output_schema: has("output_schema"),
+        reports: has("reports"),
+        answer_deltas: has("answer_deltas"),
+        turn_limit: has("max_turns"),
     }
 }
 

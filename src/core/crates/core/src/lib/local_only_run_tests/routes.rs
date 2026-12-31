@@ -87,13 +87,16 @@ pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Val
 }
 
 fn routes() -> Vec<RunRoute> {
-    [Permission::PromptOnly, Permission::WorkspaceRead]
-        .into_iter()
-        .flat_map(|permission| {
-            [Retention::Ephemeral, Retention::Persistent, Retention::Resume]
-                .map(|retention| route(Provider::Claude, permission, retention))
-        })
-        .collect()
+    let each = |provider, permission| {
+        [Retention::Ephemeral, Retention::Persistent, Retention::Resume]
+            .map(|retention| route(provider, permission, retention))
+    };
+    [
+        each(Provider::Claude, Permission::PromptOnly),
+        each(Provider::Claude, Permission::WorkspaceRead),
+        each(Provider::Codex, Permission::PromptOnly),
+    ]
+    .concat()
 }
 
 /// A run frame of `fake`; `extra` adds and replaces members.
@@ -415,13 +418,20 @@ async fn route_status_of_the_inventory() {
         entries.iter().find(|entry| entry["provider"] == name).unwrap().clone()
     };
     assert_eq!(entry("claude")["error"], Value::Null, "{result}");
-    assert_eq!(entry("codex")["error"]["code"], "local_only_refused");
+    assert_ne!(entry("codex")["error"]["code"], "local_only_refused", "{result}");
     assert_switched(&argv_of(&fake, "account"));
 
     let fake = account_host();
     cache_organization_settings(&fake);
     dispatch(&fake, inventory_frame(&fake), true).await;
-    assert!(fake.observations().is_empty(), "no process may start");
+    // Claude's organization settings stop Claude only.
+    let claude = ["auth".to_owned(), "status".to_owned()];
+    for row in fake.observations().iter().filter(|row| row["argv"].is_array()) {
+        let argv: Vec<String> = serde_json::from_value(row["argv"].clone()).unwrap();
+        let codex = argv.first().is_some_and(|word| word == "app-server")
+            || argv.last().is_some_and(|word| word == "--version" || word == "--help");
+        assert!(codex && !argv.windows(2).any(|words| words == claude), "{argv:?}");
+    }
 }
 
 /// How the CLI misbehaves, as steps of its scenario.
@@ -472,7 +482,7 @@ async fn a_run_that_fails_or_is_stopped_leaves_nothing() {
 async fn an_unlisted_route_is_refused_before_anything_starts() {
     let cases = [
         json!({"native_tools":["web_search"]}),
-        json!({"provider":"codex"}),
+        json!({"provider":"codex", "permissions":"workspace_read"}),
     ];
     for extra in cases {
         let (fake, _) = proven("max", |_| ());

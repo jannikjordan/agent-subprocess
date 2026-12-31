@@ -513,13 +513,12 @@ impl<'a> Installation<'a> {
         limit: usize,
         deadline: Instant,
     ) -> Result<(Exit, Vec<u8>)> {
-        // Only Claude runs and probes reach a start in "local calls only".
         let (gate, switches) = match self.provider {
             Provider::Claude => (
                 admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
                 local_only_arguments(self.local_only),
             ),
-            Provider::Codex => (StartGate::never_in_local_only(self.local_only, "Codex"), Vec::new()),
+            Provider::Codex => (StartGate::closed_by_launch(), Vec::new()),
         };
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {

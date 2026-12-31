@@ -134,7 +134,7 @@ pub(super) async fn admit<'a>(
     bind_chat(run, checked, prepared, state).await?;
     let platform = checked.platform();
     let probe = prepared.probe.path();
-    let account = account_launch(request.provider, probe)?;
+    let account = account_launch(request.provider, probe, local_only)?;
     let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
     let launches: Vec<_> = [&account, &prepared.launch].into_iter().chain(&usage).collect();
     let installation = select_installation(

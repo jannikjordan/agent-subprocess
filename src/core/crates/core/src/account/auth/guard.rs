@@ -40,7 +40,6 @@ async fn settle_probe(
     argv: &[OsString],
     cwd: &Path,
     probe: &mut dyn ControlProbe,
-    local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::run::operation::RunCleanup<'_>,
@@ -55,7 +54,7 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let exit = run_probe((invocation, StartGate::never_in_local_only(local_only, "Codex usage")), &mut reply, stop, deadline, cleanup, |_| None).await?;
+    let exit = run_probe((invocation, StartGate::closed_by_launch()), &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -300,8 +299,8 @@ pub(crate) async fn preflight(
         task_cwd: config_path(task_cwd)?.to_owned(),
         ..Default::default()
     };
-    let argv = command(argv, account_launch(provider, probe_cwd)?.argv());
-    settle_probe(&argv, probe_cwd, &mut probe, local_only, stop, deadline, cleanup).await?;
+    let argv = command(argv, account_launch(provider, probe_cwd, local_only)?.argv());
+    settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
     if !matches!(probe.step, CodexStep::Finished) {
         return Err(probe_failed().into());
     }

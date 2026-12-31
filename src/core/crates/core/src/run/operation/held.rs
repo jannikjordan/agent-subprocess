@@ -296,6 +296,44 @@ pub(super) async fn send_generation(
     checked
 }
 
+/// Run a Codex text turn of "local calls only", in the private folder `probe`.
+/// Its prompt waits until Codex has reported that everything is closed.
+pub(super) async fn send_local_text(
+    run: Run<'_>,
+    held: codex_app_server::held::HeldTurn<codex_app_server::local_only::LocalText>,
+    probe: &Path,
+    settled: Settled,
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let Run { stop, deadline, .. } = run;
+    let (command, admit, readings) = admit_prompt(run, settled);
+    let gate = local_start(state);
+    let mut held = held;
+    let writer = state.writer;
+    let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
+    let turn = run_held(run, &mut held, (&command, probe, gate), state, Some(&mut started), &readings,
+        |held, line, state| {
+            held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
+        });
+    let exit = turn.await;
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    state.resolved_model = held.resolved_model().map(str::to_owned);
+    let exit = exit.map_err(|error| {
+        error.code().and_then(|code| held.limited(code, &state.decoder, stop)).map_or(error, Into::into)
+    })?;
+    image_run_result(&state.decoder, held.released(), &exit).map_err(Into::into)
+}
+
+/// The start of a process of the mode, whose resumed chat is confirmed right
+/// before it: on the spawner thread, so that nothing comes between.
+fn local_start(state: &RunState<'_>) -> StartGate {
+    let start = StartGate::closed_by_launch();
+    match state.chat.clone() {
+        Some(chat) => start.and(Box::new(move || chat.confirm())),
+        None => start,
+    }
+}
+
 /// Run a Claude prompt that its own process holds until the usage guard
 /// passes, until it proved "local calls only", or both. The started event
 /// follows the delivery of the prompt, not the process start.

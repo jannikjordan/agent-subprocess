@@ -49,9 +49,8 @@ impl Profile {
     }
 }
 
-/// What a run asks for beyond text. Resume, answer deltas, output schema,
-/// reports, the usage guard, turn limits, run usage and app tools are offered
-/// and so are not listed.
+/// What a run asks for beyond text. Resume, the usage guard, run usage and app
+/// tools need no entry of their own: the profile and the provider decide them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Route {
     pub(crate) profile: Profile,
@@ -61,6 +60,11 @@ pub(crate) struct Route {
     pub(crate) extra_arguments: bool,
     /// The run signs in with an API key; the mode proves a personal plan.
     pub(crate) api_key: bool,
+    /// Additions to a text answer, offered where the held route serves them.
+    pub(crate) output_schema: bool,
+    pub(crate) reports: bool,
+    pub(crate) answer_deltas: bool,
+    pub(crate) turn_limit: bool,
 }
 
 /// Refuse what the mode does not offer. Without the mode nothing is asked.
@@ -81,37 +85,43 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
         Operation::Update => Some(("Updating a CLI", "the administrator updates the programs")),
         Operation::Run(route) => named(
             "This run",
-            provider_rule(provider).or_else(|| route_rule(route)),
+            route_rule(route).or_else(|| provider_rule(provider, route)),
         ),
-        Operation::Probe { extra_arguments } => named(
-            "Reading the CLI status",
-            provider_rule(provider).or_else(|| executable_rule(extra_arguments)),
-        ),
-        Operation::Usage { extra_arguments } => named(
-            "Reading the usage",
-            provider_rule(provider).or_else(|| executable_rule(extra_arguments)),
-        ),
-        Operation::Models { extra_arguments } => named(
-            "Reading the models",
-            provider_rule(provider).or_else(|| executable_rule(extra_arguments)),
-        ),
+        Operation::Probe { extra_arguments } => {
+            named("Reading the CLI status", executable_rule(extra_arguments))
+        }
+        Operation::Usage { extra_arguments } => {
+            named("Reading the usage", executable_rule(extra_arguments))
+        }
+        Operation::Models { extra_arguments } => {
+            named("Reading the models", executable_rule(extra_arguments))
+        }
         Operation::SignIn { by_code, extra_arguments } => named(
             "This sign-in",
-            provider_rule(provider)
-                .or_else(|| (!by_code).then_some("only sign-in by code is offered"))
+            (!by_code)
+                .then_some("only sign-in by code is offered")
                 .or_else(|| executable_rule(extra_arguments)),
         ),
-        Operation::SignOut { extra_arguments } => named(
-            "Sign-out",
-            provider_rule(provider).or_else(|| executable_rule(extra_arguments)),
-        ),
+        Operation::SignOut { extra_arguments } => {
+            named("Sign-out", executable_rule(extra_arguments))
+        }
     }
 }
 
-fn provider_rule(provider: Provider) -> Option<&'static str> {
-    match provider {
-        Provider::Codex => Some("Codex is not qualified for the mode yet"),
-        Provider::Claude => None,
+/// What a run of one provider cannot do beyond the common rules. Codex runs on
+/// an isolated App Server thread, which serves text only.
+fn provider_rule(provider: Provider, route: Route) -> Option<&'static str> {
+    if provider == Provider::Claude {
+        return None;
+    }
+    match route.profile {
+        Profile::WorkspaceRead => Some("Codex needs its shell tool to read the workspace"),
+        Profile::AppTools => Some("app tools are not qualified for Codex"),
+        _ if route.output_schema => Some("output_schema is not qualified for Codex"),
+        _ if route.reports => Some("reports are not qualified for Codex"),
+        _ if route.answer_deltas => Some("answer deltas are not qualified for Codex"),
+        _ if route.turn_limit => Some("a turn limit is not qualified for Codex"),
+        _ => None,
     }
 }
 

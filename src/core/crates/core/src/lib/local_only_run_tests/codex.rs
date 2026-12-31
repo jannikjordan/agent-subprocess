@@ -1,0 +1,387 @@
+//! Codex runs in "local calls only" against a scripted App Server, through the
+//! dispatcher: the thread is proven before the prompt, a kept chat is resumed,
+//! and a report that contradicts the proof ends the run.
+
+use super::super::codex_image_tests::{THREAD, TURN, answer, notify, respond, turn_ended};
+use super::routes::{claims, dispatch, run_frame};
+use super::*;
+use crate::providers::codex_local_only_settings;
+use std::path::PathBuf;
+
+/// An argument only the run's own App Server takes; the account one does not.
+const RUN_PIN: &str = "agents.enabled=false";
+const ANSWERED: &str = "Synthetic Codex answer.";
+
+/// One scripted App Server of a run, part by part.
+struct Server {
+    requirements: Value,
+    layers: Value,
+    config: Value,
+    features: Value,
+    servers: Value,
+    opened: Value,
+    resumed: bool,
+    /// What Codex reports while the thread is being checked.
+    held: Vec<Value>,
+    /// What follows the prompt.
+    turn: Vec<Value>,
+}
+
+fn settings() -> Vec<String> {
+    codex_local_only_settings("/private")
+}
+
+/// `config/read` of a launch that took every setting.
+fn echoed() -> Value {
+    let mut config = json!({});
+    for (key, value) in settings().iter().filter_map(|setting| setting.split_once('=')) {
+        if key.starts_with("features.") || matches!(key, "log_dir" | "projects") {
+            continue;
+        }
+        let mut entry = &mut config;
+        for part in key.split('.') {
+            entry = &mut entry[part];
+        }
+        *entry = match value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+            Some(text) => json!(text),
+            None => serde_json::from_str(value).unwrap_or_else(|_| json!(value)),
+        };
+    }
+    config
+}
+
+fn features() -> Vec<Value> {
+    settings().iter()
+        .filter_map(|setting| setting.strip_prefix("features.")?.split_once('='))
+        .map(|(name, value)| {
+            json!({"name":name, "enabled":value == "true", "defaultEnabled":true})
+        })
+        .collect()
+}
+
+impl Server {
+    fn new() -> Self {
+        let mut turn = vec![
+            notify("turn/started", json!({"threadId":THREAD,
+                "turn":{"id":TURN, "status":"inProgress"}})),
+        ];
+        turn.extend(answer("answer", ANSWERED));
+        turn.push(turn_ended("completed", Value::Null));
+        Self {
+            requirements: json!({"requirements":null}),
+            layers: json!([{"name":{"type":"sessionFlags"}}, {"name":{"type":"user"}},
+                {"name":{"type":"system"}},
+                {"name":{"type":"project"}, "disabledReason":"untrusted"}]),
+            config: echoed(),
+            features: json!({"data":features(), "nextCursor":null}),
+            servers: json!({"data":[], "nextCursor":null}),
+            opened: json!({"thread":{"id":THREAD, "ephemeral":true, "path":null,
+                    "environments":[], "modelProvider":"openai"},
+                "model":"gpt-small", "modelProvider":"openai", "reasoningEffort":"low",
+                "approvalPolicy":"never", "sandbox":{"type":"readOnly", "networkAccess":false},
+                "serviceTier":null, "instructionSources":[]}),
+            resumed: false,
+            held: Vec::new(),
+            turn,
+        }
+    }
+
+    fn kept(mut self) -> Self {
+        self.opened["thread"]["ephemeral"] = json!(false);
+        self.opened["thread"]["path"] = json!("/sessions/rollout.jsonl");
+        self
+    }
+
+    fn resumed() -> Self {
+        Self { resumed: true, ..Self::new().kept() }
+    }
+
+    fn script(&self) -> Vec<Value> {
+        let asked = |id: u64, method: &str| json!({"expect":{"id":id, "method":method}});
+        let open = if self.resumed { "thread/resume" } else { "thread/start" };
+        let model = json!({"id":"gpt-small", "model":"gpt-small", "displayName":"Fixture",
+            "hidden":false, "isDefault":true, "defaultReasoningEffort":"low",
+            "inputModalities":["text"],
+            "supportedReasoningEfforts":[{"reasoningEffort":"low"}]});
+        let mut script = vec![
+            asked(1, "initialize"),
+            respond(1, json!({})),
+            json!({"expect":{"method":"initialized"}}),
+            asked(2, "account/read"),
+            respond(2, json!({"account":{"type":"chatgpt", "planType":"plus"},
+                "requiresOpenaiAuth":true})),
+            asked(3, "config/read"),
+            respond(3, json!({"config":self.config, "layers":self.layers, "origins":{}})),
+            asked(4, "model/list"),
+            respond(4, json!({"data":[model], "nextCursor":null})),
+            asked(5, open),
+            respond(5, self.opened.clone()),
+            asked(6, "configRequirements/read"),
+            respond(6, self.requirements.clone()),
+            asked(7, "experimentalFeature/list"),
+            respond(7, self.features.clone()),
+            asked(8, "mcpServerStatus/list"),
+        ];
+        script.extend(self.held.clone());
+        script.push(respond(8, self.servers.clone()));
+        script.push(asked(9, "turn/start"));
+        script.push(respond(9, json!({"turn":{"id":TURN, "status":"inProgress"}})));
+        script.extend(self.turn.clone());
+        script
+    }
+
+    fn install(&self, fake: &Fake) {
+        install_script(fake, self.script());
+    }
+}
+
+fn install_script(fake: &Fake, script: Vec<Value>) {
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["session"] = json!({"select_argv":{"contains":[RUN_PIN]}, "script":script});
+    scenario["record_env"] = json!(["CODEX_EXEC_SERVER_URL"]);
+    fs::write(path, scenario.to_string()).unwrap();
+}
+
+fn host() -> Fake {
+    let fake = Fake::new(Provider::Codex, true, Vec::new(), Vec::new());
+    fs::create_dir(fake.root.path().join(".codex")).unwrap();
+    fake
+}
+
+async fn run(fake: &Fake, server: &Server, extra: Value) -> Value {
+    server.install(fake);
+    let mut frame = json!({"provider":"codex"});
+    frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    dispatch(fake, run_frame(fake, &frame), true).await
+}
+
+fn sent(fake: &Fake, method: &str) -> Vec<Value> {
+    fake.observations().into_iter()
+        .filter(|row| row["received"]["method"] == method)
+        .map(|row| row["received"]["params"].clone())
+        .collect()
+}
+
+fn entries(fake: &Fake) -> Vec<PathBuf> {
+    let directory = crate::system::claims::CLAIM_DIRECTORY_COMPONENTS.iter()
+        .take(2)
+        .fold(claims(fake), |path, part| path.join(part));
+    fs::read_dir(directory).map_or_else(|_| Vec::new(), |listed| {
+        listed.map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "entry"))
+            .collect()
+    })
+}
+
+#[tokio::test]
+async fn route_codex_prompt_only() {
+    let fake = host();
+    let result = run(&fake, &Server::new(), json!({})).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["text"], ANSWERED);
+    let opened = &sent(&fake, "thread/start")[0];
+    assert_eq!(opened["environments"], json!([]), "{opened}");
+    assert_eq!(opened["ephemeral"], true);
+    assert!(opened.get("baseInstructions").is_none(), "{opened}");
+    assert_eq!(sent(&fake, "turn/start")[0]["environments"], json!([]));
+    let session = fake.observations().into_iter()
+        .find(|row| row["kind"] == "session" && row["argv"].is_array())
+        .unwrap();
+    assert_eq!(session["env"]["CODEX_EXEC_SERVER_URL"], "none");
+    let argv: Vec<String> = serde_json::from_value(session["argv"].clone()).unwrap();
+    for pin in ["features.code_mode_host=false", "features.shell_tool=false"] {
+        assert!(argv.iter().any(|word| word == pin), "{pin}: {argv:?}");
+    }
+    assert!(entries(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_codex_chat_is_resumed_from_its_entry() {
+    let fake = host();
+    let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    assert_eq!(entries(&fake).len(), 1);
+    let mut server = Server::resumed();
+    server.held = vec![notify("thread/tokenUsage/updated", json!({"threadId":THREAD,
+        "turnId":"before", "tokenUsage":{"total":{"inputTokens":100, "cachedInputTokens":0,
+        "outputTokens":10, "reasoningOutputTokens":0}}}))];
+    // Codex confirms the totals of a turn after it, as the final reading.
+    server.turn.push(notify("thread/tokenUsage/updated", json!({"threadId":THREAD,
+        "turnId":TURN, "tokenUsage":{"total":{"inputTokens":130, "cachedInputTokens":0,
+        "outputTokens":15, "reasoningOutputTokens":0}}})));
+    let extra = json!({"session":"persistent", "resume_session_id":THREAD, "run_usage":true});
+    let result = run(&fake, &server, extra).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    let resumed = &sent(&fake, "thread/resume")[0];
+    assert_eq!(resumed["threadId"], THREAD, "{resumed}");
+    assert_eq!(resumed["excludeTurns"], true);
+    assert!(resumed.get("environments").is_none(), "{resumed}");
+    assert_eq!(result["usage_summary"]["input_tokens"], 30, "{result}");
+    assert_eq!(entries(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn a_thread_that_is_not_kept_as_asked_keeps_the_prompt_back() {
+    let fake = host();
+    let result = run(&fake, &Server::new(), json!({"session":"persistent"})).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(sent(&fake, "turn/start").is_empty());
+    assert!(entries(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn an_earlier_chat_without_an_entry_is_not_resumed() {
+    let fake = host();
+    let extra = json!({"session":"persistent", "resume_session_id":THREAD});
+    let result = run(&fake, &Server::resumed(), extra).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(fake.observations().is_empty(), "no process may start");
+}
+
+/// The run ends without its prompt and names the mode's refusal.
+async fn assert_held_back(name: &str, change: impl FnOnce(&Fake, &mut Server)) {
+    let fake = host();
+    let mut server = Server::new();
+    change(&fake, &mut server);
+    let result = run(&fake, &server, json!({"deadline_seconds":5.0})).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{name}: {result}");
+    assert!(sent(&fake, "turn/start").is_empty(), "{name}");
+}
+
+type Change = fn(&Fake, &mut Server);
+
+#[tokio::test]
+async fn a_looser_codex_report_keeps_the_prompt_back() {
+    let cases: [(&str, Change); 18] = [
+        ("requirement", |_, server| {
+            server.requirements = json!({"requirements":{"allowedSandboxModes":["read-only"]}});
+        }),
+        ("unknown layer", |_, server| server.layers = json!([{"name":{"type":"mdm"}}])),
+        ("project layer in force", |_, server| {
+            server.layers = json!([{"name":{"type":"project"}}]);
+        }),
+        ("no layers", |_, server| server.layers = Value::Null),
+        ("setting", |_, server| server.config["web_search"] = json!("live")),
+        ("own instructions", |_, server| server.config["instructions"] = json!("do it")),
+        ("own catalog", |_, server| server.config["model_catalog_json"] = json!("/m.json")),
+        ("feature on", |_, server| {
+            server.features["data"].as_array_mut().unwrap()
+                .push(json!({"name":"new_runner", "enabled":true, "defaultEnabled":false}));
+        }),
+        ("pinned feature on", |_, server| server.features["data"][0]["enabled"] = json!(true)),
+        ("code mode host not listed", |_, server| {
+            server.features["data"].as_array_mut().unwrap()
+                .retain(|row| row["name"] != "code_mode_host");
+        }),
+        ("another feature page", |_, server| server.features["nextCursor"] = json!("2")),
+        ("MCP server", |_, server| {
+            server.servers = json!({"data":[{"name":"own", "runtimeStatus":"connected"}],
+                "nextCursor":null});
+        }),
+        ("environment", |_, server| {
+            server.opened["thread"]["environments"] = json!([{"environmentId":"local"}]);
+        }),
+        ("environment not reported", |_, server| {
+            server.opened["thread"].as_object_mut().unwrap().remove("environments");
+        }),
+        ("foreign instructions", |fake, server| {
+            let file = fake.workspace.join("AGENTS.md");
+            fs::write(&file, "Project.").unwrap();
+            server.opened["instructionSources"] = json!([file]);
+        }),
+        ("network", |_, server| server.opened["sandbox"]["networkAccess"] = json!(true)),
+        ("service tier", |_, server| server.opened["serviceTier"] = json!("fast")),
+        ("remote control", |_, server| {
+            server.held = vec![notify("remoteControl/status/changed",
+                json!({"status":"connected"}))];
+        }),
+    ];
+    for (name, change) in cases {
+        assert_held_back(name, change).await;
+    }
+}
+
+#[tokio::test]
+async fn the_personal_instruction_files_of_the_account_folder_are_kept() {
+    for name in ["AGENTS.md", "AGENTS.override.md"] {
+        let fake = host();
+        let file = fake.root.path().join(".codex").join(name);
+        fs::write(&file, "Personal.").unwrap();
+        let mut server = Server::new();
+        server.opened["instructionSources"] = json!([file]);
+        let result = run(&fake, &server, json!({})).await;
+        assert_eq!(result["status"], "succeeded", "{name}: {result}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_or_doubled_answer_keeps_the_prompt_back() {
+    // The script stops after `count` steps, or gives the reply at `again` twice.
+    for (name, count, again, code) in [
+        ("requirements missing", Some(12), None, "local_only_refused"),
+        ("features missing", Some(14), None, "local_only_refused"),
+        ("servers missing", Some(16), None, "local_only_refused"),
+        ("requirements doubled", None, Some(12), "protocol_error"),
+        ("features doubled", None, Some(14), "protocol_error"),
+    ] {
+        let fake = host();
+        let mut script = Server::new().script();
+        if let Some(count) = count {
+            script.truncate(count);
+            script.push(json!({"sleep_ms":60000}));
+        }
+        if let Some(again) = again {
+            let reply = script[again].clone();
+            script.insert(again + 1, reply);
+        }
+        install_script(&fake, script);
+        let frame = run_frame(&fake, &json!({"provider":"codex", "deadline_seconds":8.0}));
+        let limit = Duration::from_secs(3);
+        let result = TEST_ACCEPTANCE_LIMIT.scope(limit, dispatch(&fake, frame, true)).await;
+        assert_eq!(result["error"]["code"], code, "{name}: {result}");
+        assert!(sent(&fake, "turn/start").is_empty(), "{name}");
+    }
+}
+
+fn loosened() -> Value {
+    notify("thread/settings/updated", json!({"threadId":THREAD, "threadSettings":{
+        "approvalPolicy":"never", "model":"gpt-small", "modelProvider":"openai",
+        "sandboxPolicy":{"type":"dangerFullAccess"}}}))
+}
+
+#[tokio::test]
+async fn a_later_report_that_contradicts_the_proof_ends_the_codex_run() {
+    let tool = notify("item/started", json!({"threadId":THREAD, "turnId":TURN,
+        "item":{"type":"mcpToolCall", "id":"t", "server":"codex", "tool":"list_mcp_resources"}}));
+    for (name, record) in [("settings", loosened()), ("tool call", tool)] {
+        let fake = host();
+        let mut server = Server::new();
+        server.turn.insert(1, record);
+        let result = run(&fake, &server, json!({})).await;
+        assert_eq!(result["status"], "failed", "{name}: {result}");
+        assert!(result["text"].as_str().is_none_or(str::is_empty), "{name}: {result}");
+    }
+}
+
+#[tokio::test]
+async fn a_contradicted_resume_removes_the_entry() {
+    let fake = host();
+    let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let mut server = Server::resumed();
+    server.turn.insert(1, loosened());
+    let extra = json!({"session":"persistent", "resume_session_id":THREAD});
+    let result = run(&fake, &server, extra).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(entries(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn a_codex_turn_that_hangs_ends_at_its_deadline() {
+    let fake = host();
+    let mut server = Server::new();
+    server.turn = vec![json!({"sleep_ms":60000})];
+    let result = run(&fake, &server, json!({"deadline_seconds":4.0})).await;
+    assert_eq!(result["error"]["code"], "timeout", "{result}");
+}

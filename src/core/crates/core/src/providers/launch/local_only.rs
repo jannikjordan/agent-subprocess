@@ -1,8 +1,10 @@
-//! The switches of "local calls only" for Claude Code, in one place: the flag
-//! settings, the `env` they carry and the process environment. The proof before
-//! the prompt asks for the same values.
+//! The switches of "local calls only", in one place: Claude Code's flag
+//! settings and their `env`, Codex's pins, and the process environment. The
+//! proof before the prompt asks for the same values.
 
 use super::Launch;
+use super::codex::{CODEX_SUBAGENTS_DISABLED, codex_config_settings, codex_private_settings, config_args};
+use crate::providers::Provider;
 use crate::system::policy::LocalOnly;
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -13,6 +15,72 @@ const FLAG: &str = "--settings";
 /// a settings `env`.
 const LOCAL_ONLY_ENV: [(&str, &str); 2] =
     [("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1"), ("CLAUDE_CODE_DISABLE_CRON", "1")];
+
+/// Codex without a local environment: no thread, resumed ones included, gets a
+/// place to run a command or touch a file.
+const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
+
+/// What the mode adds to every Codex App Server: each feature that starts a
+/// process, loads code or connects elsewhere is off, whether or not it is on
+/// by default.
+const CODEX_LOCAL_ONLY_PINS: [&str; 26] = [
+    "features.apps=false",
+    "features.auth_elicitation=false",
+    "features.bedrock_setup_wizard=false",
+    "features.browser_use_external=false",
+    "features.browser_use_full_cdp_access=false",
+    "features.code_mode_host=false",
+    "features.daemon_auto_start=false",
+    "features.executor_capability_discovery_v2=false",
+    "features.external_agent_memory_import=false",
+    "features.gateway_setup_wizard=false",
+    "features.gcp_setup_wizard=false",
+    "features.guardian_approval=false",
+    "features.hooks=false",
+    "features.in_app_browser=false",
+    "features.in_app_local_automation=false",
+    "features.in_app_updates=false",
+    "features.plugin_sharing=false",
+    "features.plugins=false",
+    "features.remote_plugin=false",
+    "features.shell_tool=false",
+    "features.skill_mcp_dependency_install=false",
+    "features.sleep_tool=false",
+    "features.statsig_gates=false",
+    "features.system_proxy_fallback=false",
+    "features.tool_suggest=false",
+    "features.workspace_dependencies=false",
+];
+/// Settings beside the features that the thread has to echo.
+const CODEX_LOCAL_ONLY_CONFIG: [&str; 3] =
+    ["skills.include_instructions=false", "cloud.skills.enabled=false", "notify=[]"];
+
+/// The settings of a Codex text thread of the mode, in the private folder `cwd`.
+pub(crate) fn codex_local_only_settings(cwd: &str) -> Vec<String> {
+    let extra = codex_private_settings(cwd)
+        .into_iter()
+        .chain(CODEX_SUBAGENTS_DISABLED.map(str::to_owned))
+        .collect::<Vec<_>>();
+    let mut settings: Vec<String> = codex_config_settings(cwd, &extra).collect();
+    for pin in CODEX_LOCAL_ONLY_PINS.into_iter().chain(CODEX_LOCAL_ONLY_CONFIG) {
+        if !settings.iter().any(|setting| setting == pin) {
+            settings.push(pin.to_owned());
+        }
+    }
+    settings
+}
+
+/// An account or sign-in launch of Codex with the pins of the mode.
+pub(crate) fn restrict_codex_launch(launch: &mut Launch, local_only: LocalOnly) {
+    if local_only == LocalOnly::Off {
+        return;
+    }
+    let pins = CODEX_LOCAL_ONLY_PINS
+        .into_iter()
+        .chain(CODEX_LOCAL_ONLY_CONFIG)
+        .map(str::to_owned);
+    launch.args.extend(config_args(pins));
+}
 
 /// Every setting the mode adds, with the value Claude must report back.
 pub(crate) fn local_only_switches() -> Map<String, Value> {
@@ -78,21 +146,30 @@ pub(crate) fn local_only_arguments(local_only: LocalOnly) -> Vec<String> {
     launch.globals
 }
 
-/// The environment of a Claude process: unchanged without the mode.
-pub(crate) fn restrict_environment(env: &mut Vec<(OsString, OsString)>, local_only: LocalOnly) {
+/// The environment of a provider process: unchanged without the mode.
+pub(crate) fn restrict_environment(
+    env: &mut Vec<(OsString, OsString)>,
+    provider: Provider,
+    local_only: LocalOnly,
+) {
     if local_only == LocalOnly::Off {
         return;
     }
-    env.retain(|(name, _)| {
-        !LOCAL_ONLY_ENV.iter().any(|(ours, _)| name.eq_ignore_ascii_case(ours))
-    });
-    env.extend(LOCAL_ONLY_ENV.map(|(name, value)| (name.into(), value.into())));
+    let ours: &[(&str, &str)] = match provider {
+        Provider::Claude => &LOCAL_ONLY_ENV,
+        Provider::Codex => &[CODEX_NO_ENVIRONMENT],
+    };
+    env.retain(|(name, _)| !ours.iter().any(|(ours, _)| name.eq_ignore_ascii_case(ours)));
+    env.extend(ours.iter().map(|(name, value)| ((*name).into(), (*value).into())));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{Permission, Session, claude_launch, claude_status_launch};
+    use crate::providers::{
+        Permission, Session, claude_launch, claude_status_launch, codex_account_launch,
+        codex_app_server_launch, codex_auth_launch,
+    };
     use crate::system::policy::Source;
 
     const ON: LocalOnly = LocalOnly::On(Source::Client);
@@ -129,15 +206,37 @@ mod tests {
         assert_eq!(launch.globals, claude_status_launch().globals);
         assert!(local_only_arguments(LocalOnly::Off).is_empty());
         let mut env = vec![("CLAUDE_CODE_DISABLE_CRON".into(), "0".into())];
-        restrict_environment(&mut env, LocalOnly::Off);
+        restrict_environment(&mut env, Provider::Claude, LocalOnly::Off);
         assert_eq!(env.len(), 1);
     }
 
     #[test]
     fn the_environment_replaces_a_looser_value() {
         let mut env = vec![("claude_code_disable_cron".into(), "0".into())];
-        restrict_environment(&mut env, ON);
+        restrict_environment(&mut env, Provider::Claude, ON);
         let env: Vec<_> = env.iter().map(|(name, value)| (name.to_str(), value.to_str())).collect();
         assert_eq!(env, LOCAL_ONLY_ENV.map(|(name, value)| (Some(name), Some(value))));
+    }
+
+    /// Every argument list the mode can build for Codex: an App Server over
+    /// stdio with settings, the pins among them. No other program is reached.
+    #[test]
+    fn every_codex_launch_of_the_mode_is_a_pinned_app_server() {
+        let mut account = codex_account_launch("/private");
+        restrict_codex_launch(&mut account, ON);
+        let mut sign_in = codex_auth_launch("/private");
+        restrict_codex_launch(&mut sign_in, ON);
+        let run = codex_app_server_launch(&codex_local_only_settings("/private"));
+        for launch in [account, sign_in, run] {
+            let argv: Vec<&str> = launch.argv().map(String::as_str).collect();
+            assert_eq!(argv[..3], ["app-server", "--listen", "stdio://"], "{argv:?}");
+            let pairs = argv[3..].chunks(2);
+            for pair in pairs.clone() {
+                assert!(pair.len() == 2 && pair[0] == "--config" && pair[1].contains('='), "{argv:?}");
+            }
+            for pin in CODEX_LOCAL_ONLY_PINS.into_iter().chain(CODEX_LOCAL_ONLY_CONFIG) {
+                assert!(pairs.clone().any(|pair| pair[1] == pin), "{pin}: {argv:?}");
+            }
+        }
     }
 }
