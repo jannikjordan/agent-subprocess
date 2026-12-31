@@ -83,6 +83,9 @@ PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_local
 
 - The account folder is used as it is. Every row compares hashes of its settings.
 - No row signs in or signs a real login out.
+- A test removes the transcripts, chat folders and claim files that it added, and fails if one stays.
+  It names a claim file after its own chats, so a claim that another program added also fails it.
+- Each row counts the empty-profile folders in `/tmp` that are new after it, and leaves them.
 - `AGENT_SUBPROCESS_LIVE_LOCAL_ONLY_ROOT=1` adds the policy file row and the managed settings row.
 - The policy file row writes a root file with `sudo -n` and removes it again. So does the managed
   settings row on Linux. On macOS that row uses the core's test hook instead.

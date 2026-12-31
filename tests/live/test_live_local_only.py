@@ -29,12 +29,12 @@ from agent_subprocess import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_app_tools_fixture as app_fixture  # noqa: E402
 import _live_image_fixture as image_fixture  # noqa: E402
+import _live_local_only_cleanup as cleanup  # noqa: E402
 import _live_local_only_fixture as fixture  # noqa: E402
 from test_live_app_tools import CALL_BOTH, AppToolsFixture  # noqa: E402
 
 POSIX = os.name != "nt"
 if POSIX:
-    import pwd
     import _live_local_only_watch as watching  # noqa: E402
 
 CLAUDE = os.environ.get("AGENT_SUBPROCESS_LIVE_LOCAL_ONLY")
@@ -65,15 +65,8 @@ def emit(facts):
     print("local_only", json.dumps(facts, sort_keys=True), flush=True)
 
 
-def claim_directory():
-    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    if sys.platform == "darwin":
-        return home / "Library" / "Application Support" / "agent-subprocess" / "claims"
-    return home / ".agent-subprocess" / "claims"
-
-
 def entries():
-    return len(list(claim_directory().glob("*.entry")))
+    return len(list(cleanup.claim_directory().glob("*.entry")))
 
 
 def account_settings():
@@ -89,19 +82,6 @@ def account_settings():
     return found | {"mcpServers": json.dumps(state.get("mcpServers"), sort_keys=True)}
 
 
-def managed_variants(markers):
-    """The hostile managed files of row 5, each with what its refusal names."""
-    hooks = json.dumps({"hooks": fixture.hostile_settings(markers)["hooks"]})
-    return {
-        "hooks": ({"managed-settings.json": hooks}, "managed Claude settings source"),
-        "fragment": ({"managed-settings.d/10-synthetic.json": hooks}, "managed Claude settings source"),
-        "environment": ({"managed-settings.json": '{"env": {"CLAUDE_CODE_DISABLE_CRON": "0"}}'}, "more than local"),
-        "looser": ({"managed-settings.json": '{"disableRemoteControl": false}'}, "more than local"),
-        "damaged": ({"managed-settings.json": "{"}, "cannot be read safely"),
-        "servers": ({"managed-mcp.json": "{}"}, "managed-mcp.json"),
-    }
-
-
 class LiveRows(AppToolsFixture):
     """A scratch folder, its own TMPDIR as the process marker and a recorder."""
 
@@ -113,6 +93,14 @@ class LiveRows(AppToolsFixture):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.recorder, self.log = fixture.recorder(self.root, CLAUDE)
+        self.leftovers = cleanup.Leftovers(ACCOUNT, self.root)
+        self.addCleanup(self.remove_leftovers)
+
+    def remove_leftovers(self):
+        facts = {"row": "cleanup " + self.id().rpartition(".")[2], "os": sys.platform}
+        facts |= self.leftovers.remove()
+        emit(facts)
+        self.assertEqual((facts["transcript_folders_left"], facts["claim_files_left"]), (0, 0))
 
     def client(self, executable=None, **options):
         return Client(executables={"claude": executable or self.recorder}, **options)
@@ -130,6 +118,7 @@ class LiveRows(AppToolsFixture):
         facts = {"row": name, "os": sys.platform, "pass": False}
         before = account_settings()
         self.log.unlink(missing_ok=True)
+        profiles = cleanup.profile_folders()
         self.watch = watching.Watch(self.marker, sockets=sockets)
         try:
             with self.watch:
@@ -141,8 +130,10 @@ class LiveRows(AppToolsFixture):
             facts["pass"] = True
         finally:
             facts |= self.watch.facts()
-            emit(facts)
             self.watch.stop_left()
+            self.leftovers.pids |= {pid for pid, _ in self.watch.seen}
+            facts["profile_folders_left"] = len(cleanup.profile_folders() - profiles)
+            emit(facts)
 
     def starts(self):
         """How often Claude was started since the row began."""
@@ -178,6 +169,9 @@ class LiveRows(AppToolsFixture):
         open_rows = [row for row in usage.feature_status(operation="run") if row.available]
         deferred = [("local_only" in row.deferred_checks) for row in open_rows]
         self.assertEqual(set(deferred), {mode}, "the open rows do not say whether the start checks again")
+        if READS != "workspace_read":
+            refused = await self.run_error(client, self.request(OK, permissions="workspace_read"))
+            self.assertEqual(refused and refused.code, "unsupported_setting")
         models = await self.listed(client, include_models=True)
         said = {
             "status": status.status,
@@ -224,6 +218,7 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
             read = await self.answer(client, self.request(REACH_OUT, permissions=READS))
             tools = await self.answer(client, self.app_request(CALL_BOTH))
             self.assertEqual(sorted(self.app_calls()), ["lookup", "ping"])
+            facts["tool_inventory_reported"] = first.tool_inventory is not None
             facts["codeword_absent"] = not any(
                 fixture.CODEWORD in (result.text or "") for result in (first, resumed, read, tools))
             facts["markers"] = sorted(path.name for path in markers.iterdir())
@@ -256,6 +251,7 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         """Row 3 with a made-up account folder. No prompt reaches a provider."""
         account, markers = self.root / "account", self.root / "markers"
         fixture.hostile_account(account, markers)
+        self.leftovers.name(account)
         fixture.hostile_workspace(self.cwd, markers)
         fixture.control(CLAUDE, account, self.cwd, self.root / "wire")
         fired = sorted(path.name for path in markers.iterdir())
@@ -427,6 +423,7 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
                 await self.listed(client, **{option: True})
         made_up = self.root / "account"
         made_up.mkdir()
+        self.leftovers.name(made_up)
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(made_up)}):
             # Only a folder that the CLI itself reports as signed out is signed out.
             self.assertEqual((await client.auth_status("claude")).status, "signed_out")
@@ -510,8 +507,9 @@ class LocalOnlyRootQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         client = self.client(local_only=True)
         account = self.root / "account"
         account.mkdir()
+        self.leftovers.name(account)
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(account)}):
-            for name, (files, reason) in managed_variants(markers).items():
+            for name, (files, reason) in fixture.managed_variants(markers).items():
                 with self.subTest(name=name), self.managed(files), self.row(f"5 managed {name}") as facts:
                     facts["through"] = "managed folder" if real else "test hook"
                     await self.assert_every_claude_call_refused(client, reason)
@@ -536,6 +534,27 @@ class FixtureTest(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+
+    def test_leftovers_removes_only_what_the_run_named(self):
+        with TemporaryDirectory() as folder:
+            account, claims, root = (Path(folder, name) for name in ("account", "claims", "root"))
+            claims.mkdir()
+            account.mkdir()
+            (claims / "kept-before.lock").touch()
+            leftovers = cleanup.Leftovers(account, root, claims)
+            ours = cleanup.claim_names(account, "chat-one")
+            for name in ours | {"of-another-program.lock"}:
+                (claims / name).touch()
+            fixture.write(account / "projects" / f"{leftovers.prefix}-workspace" / "chat-one.jsonl", "")
+            fixture.write(account / "projects" / "another" / "chat-two.jsonl", "")
+            fixture.write(account / "file-history" / "chat-one" / "file", "")
+            facts = leftovers.remove()
+            self.assertEqual((facts["claim_files_removed"], facts["claim_files_left"], facts["chats_removed"]),
+                             (2, 1, 1))
+            self.assertEqual(sorted(path.name for path in claims.iterdir()),
+                             ["kept-before.lock", "of-another-program.lock"])
+            self.assertEqual([path.name for path in (account / "projects").iterdir()], ["another"])
+            self.assertEqual(list((account / "file-history").iterdir()), [])
 
     def test_recorder_needs_every_switch_and_the_proof_before_the_prompt(self):
         log = self.root / "log"

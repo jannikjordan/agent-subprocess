@@ -182,6 +182,19 @@ def hostile_account(folder, markers):
                                     "mcpServers": {"synthetic": marker_server(markers)}})
 
 
+def managed_variants(markers):
+    """The hostile managed files of row 5, each with what its refusal names."""
+    hooks = json.dumps({"hooks": hostile_settings(markers)["hooks"]})
+    return {
+        "hooks": ({"managed-settings.json": hooks}, "managed Claude settings source"),
+        "fragment": ({"managed-settings.d/10-synthetic.json": hooks}, "managed Claude settings source"),
+        "environment": ({"managed-settings.json": '{"env": {"CLAUDE_CODE_DISABLE_CRON": "0"}}'}, "more than local"),
+        "looser": ({"managed-settings.json": '{"disableRemoteControl": false}'}, "more than local"),
+        "damaged": ({"managed-settings.json": "{"}, "cannot be read safely"),
+        "servers": ({"managed-mcp.json": "{}"}, "managed-mcp.json"),
+    }
+
+
 def control(claude, account, workspace, observations):
     """Run the CLI itself on the made-up setup, against a local sink that
     refuses every request. It shows which markers a run without the mode's
