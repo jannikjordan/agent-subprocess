@@ -15,9 +15,11 @@ import os
 import pickle
 import sys
 import tempfile
+import threading
 import traceback
 import types
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import patch
 
@@ -177,7 +179,8 @@ class _Runs(unittest.IsolatedAsyncioTestCase):
         install_sidecar(fake_cli(), self.launcher, {
             "version": "2.1.358 (Claude Code)",
             "account": {"result": {**account, "configDirectory": str(self.store)}},
-            "session": {"script": steps}, "record_env": [*VARIABLES, "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+            "session": {"script": steps},
+            "record_env": [*VARIABLES, "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "HOME"],
             **more,
         }, "observations.jsonl")
         return Client(executables={"claude": str(self.launcher)})
@@ -256,6 +259,20 @@ class Runs(_Runs):
         self.assertEqual((result.auth_source, result.text), ("api_key", "Synthetic answer"))
         self.assertEqual(result.usage_readings, ())
         self.assertEqual(self.prompts(), 1)
+
+    async def test_the_account_folder_of_each_call_reaches_both_processes(self):
+        for name in ("first", "second"):
+            home = self.folder / name
+            self.store = home / "account"
+            self.store.mkdir(parents=True, mode=0o700)
+            (self.folder / "observations.jsonl").unlink(missing_ok=True)
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.store), "HOME": str(home)}):
+                result = await self.run_once(self.install(script()), self.request())
+            self.assertEqual(result.status, "succeeded", result.error)
+            keyed = [row["env"] for row in self.observed() if row.get("env", {}).get("ANTHROPIC_API_KEY")]
+            self.assertEqual(len(keyed), 2)
+            for env in keyed:
+                self.assertEqual((env["CLAUDE_CONFIG_DIR"], env["HOME"]), (str(self.store), str(home)))
 
     async def test_a_callable_is_asked_once_for_each_run(self):
         asked = []
@@ -389,6 +406,42 @@ class Runs(_Runs):
         for frame, _ in traceback.walk_tb(raised.__traceback__.tb_next):
             self.assertFalse(holds_key(dict(frame.f_locals), (app, request, codex)),
                              f"the refusal's {frame.f_code.co_name} holds the key")
+
+    async def test_a_cancel_while_the_schema_is_read_leaves_no_key(self):
+        entered, release, threads = threading.Event(), threading.Event(), []
+        loop_thread = threading.get_ident()
+
+        class Slow(Mapping):
+            """A schema that takes its time where the frame is encoded."""
+
+            def __getitem__(self, name):
+                return {"type": "object"}[name]
+
+            def __len__(self):
+                return 1
+
+            def __iter__(self):
+                if threading.get_ident() != loop_thread:
+                    threads.append(threading.get_ident())
+                    entered.set()
+                    release.wait(30)
+                return iter(["type"])
+
+        app = ApiKeyAuth(lambda: "".join((MARK, KEY[len(MARK):])))
+        request = self.request(auth=app, output_schema=Slow())
+        async with self.install(script()).start(request) as session:
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 30), "the schema was not read")
+                await session.cancel()
+                self.assertEqual((await session.wait()).status, "cancelled")
+                self.assertFalse(holds_key(session, (app, request)), "a cancelled session holds the key")
+                frame = sys._current_frames()[threads[0]]
+                while frame is not None:
+                    self.assertFalse(holds_key(dict(frame.f_locals), (app, request)),
+                                     f"{frame.f_code.co_name} holds the key")
+                    frame = frame.f_back
+            finally:
+                release.set()
 
     async def test_no_raw_frame_of_a_run_with_a_key_is_traced(self):
         for auth, traced in ((ApiKeyAuth(KEY), False), ("subscription", True)):

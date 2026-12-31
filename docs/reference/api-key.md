@@ -80,9 +80,9 @@ A status 402 without a reason stays `provider_error`. A rate limit stays
 
 ## Verification
 
-Fake CLI tests cover the routes above. Claude Code 2.1.358 was observed with a
-made-up key against a local server. No run with a real key has been verified;
-`tests/live/test_live_api_key.py` is that check.
+Fake CLI tests cover the routes above. On 2026-12-31 the live check passed with
+Claude Code 2.1.358 on Linux and Haiku: a fresh run, its resume and a refused
+made-up key.
 
-It takes the key from
+`tests/live/test_live_api_key.py` is that check. It takes the key from
 `AGENT_SUBPROCESS_LIVE_API_KEY`, never from a file, and costs two short prompts.

@@ -64,6 +64,26 @@ fn the_environment_holds_the_key_once_beside_its_guards() {
     assert!(pairs == expected, "another environment");
 }
 
+#[tokio::test]
+async fn the_environment_is_the_one_of_the_place_that_awaits() {
+    let auth = auth();
+    let work = auth.key().unwrap().holding(async { crate::system::process::restricted_environment() });
+    let call = vec![("HOME".into(), "/home/of-the-call".into()), ("CLAUDE_CONFIG_DIR".into(), "/account".into())];
+    let env = crate::system::process::CHILD_ENVIRONMENT.scope(call.clone(), work).await;
+    assert!(env.starts_with(&call), "another environment");
+}
+
+#[test]
+fn a_report_that_names_another_way_is_refused() {
+    let report = json!({"apiKeySource":VARIABLE});
+    assert!(report_names_the_key(&report));
+    for (field, value) in [("apiProvider", "bedrock"), ("authMethod", "oauth_token")] {
+        let mut report = report.clone();
+        report[field] = json!(value);
+        assert!(!report_names_the_key(&report), "{field}");
+    }
+}
+
 #[test]
 fn nothing_beside_the_key_may_be_named() {
     let status = json!({"loggedIn":true, "authMethod":"api_key", "apiProvider":"firstParty",

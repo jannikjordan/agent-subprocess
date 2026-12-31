@@ -42,10 +42,11 @@ impl ApiKey {
     }
 
     /// Run `work` so that its processes get the key and their output loses it
-    /// again before anything reads it.
-    pub(crate) fn holding<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
+    /// again before anything reads it. The environment is the one of the place
+    /// that awaits this, with the account folder of the call.
+    pub(crate) async fn holding<F: Future>(&self, work: F) -> F::Output {
         let env = self.environment(crate::system::process::restricted_environment());
-        CHILD_SECRET.scope(self.secret(), CHILD_ENVIRONMENT.scope(env, work))
+        CHILD_SECRET.scope(self.secret(), CHILD_ENVIRONMENT.scope(env, work)).await
     }
 
     fn secret(&self) -> Secret {
@@ -119,11 +120,14 @@ pub(crate) fn account_names_the_key(account: &Value) -> bool {
     report_names_the_key(account) && account["apiProvider"] == "firstParty"
 }
 
-/// Whether a record, such as a `system/init` report, names the key and no plan
-/// or other token.
+/// Whether a record, such as a `system/init` report, names the key and no plan,
+/// other token, provider or way to sign in. Only the key's name has to be there.
 pub(crate) fn report_names_the_key(report: &Value) -> bool {
+    let absent_or = |field: &str, ours: &str| report.get(field).is_none_or(|value| value == ours);
     report["apiKeySource"] == VARIABLE
-        && report.get("tokenSource").is_none_or(|token| token == "none")
+        && absent_or("tokenSource", "none")
+        && absent_or("apiProvider", "firstParty")
+        && absent_or("authMethod", "api_key")
         && ["subscriptionType", "planTier"].iter().all(|plan| report.get(plan).is_none())
 }
 
