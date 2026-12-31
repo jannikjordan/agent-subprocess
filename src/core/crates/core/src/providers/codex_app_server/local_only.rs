@@ -5,28 +5,30 @@
 
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::proof::{
-    Servers, echoes, expected_config, pinned_features, same_settings, server_names,
-    switch_off_servers,
+    Servers, echoes, expected_config, no_requirements, pinned_features, same_settings,
+    server_names, switch_off_servers,
 };
-use super::rpc::RemoteError;
+use super::rpc::{Message, RemoteError};
+use super::store::verify_sqlite_home;
 use crate::base::failure::Failure;
-use crate::providers::{Launch, codex_app_server_launch, codex_local_only_settings, recognized_error};
+use crate::providers::Provider;
+use crate::providers::{
+    Launch, codex_app_server_launch, codex_local_only_settings, codex_required_features,
+    codex_thread_features, recognized_error,
+};
 use crate::rules::local_only::refused;
 use crate::run::run_usage::Totals;
+use crate::system::claims::Store;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::fs::canonicalize;
+use std::path::{Component, Path, PathBuf};
 
 const FUNCTION: &str = "This run";
 /// One record of a text turn, or one page of a report.
 const RECORD_LIMIT: usize = 8 * 1024 * 1024;
-/// The pinned features the report must list, or the mode cannot tell that they
-/// are off. Without `code_mode_host` the model's code tool answers every call
-/// with a refusal and starts no process.
-const REPORTED: [&str; 7] = [
-    "apps", "code_mode_host", "daemon_auto_start", "hooks", "plugins", "remote_plugin", "shell_tool",
-];
 /// The settings that replace Codex's instructions or model list. Codex's
 /// configuration file may hold them, and no flag takes them back.
 const REPLACING: [&str; 6] = [
@@ -58,12 +60,14 @@ pub(crate) struct Run<'a> {
     pub(crate) chat: Chat,
     /// The private folder the thread works in.
     pub(crate) private: &'a str,
-    /// The account folder, whose instruction files are the person's own.
+    /// The account folder of this call: its sessions and the person's own
+    /// instruction files.
     pub(crate) account_folder: PathBuf,
+    /// The environment the App Server starts with.
+    pub(crate) environment: Vec<(OsString, OsString)>,
 }
 
 enum Step {
-    Requirements,
     Features,
     Servers(Servers),
     Ready,
@@ -74,6 +78,10 @@ pub(crate) struct LocalText {
     config: Vec<(String, Value)>,
     private: String,
     account_folder: PathBuf,
+    store: Store,
+    environment: Vec<(OsString, OsString)>,
+    /// The `sqlite_home` of the effective configuration.
+    sqlite_home: Value,
     chat: Chat,
     /// The request that opened the thread, which later settings have to match.
     asked: Value,
@@ -96,11 +104,14 @@ pub(crate) fn held_turn(
         pinned: pinned_features(&settings),
         config: expected_config(&settings),
         private: run.private.to_owned(),
+        store: Store::new(Provider::Codex, Some(run.account_folder.clone())),
         account_folder: run.account_folder,
+        environment: run.environment,
+        sqlite_home: Value::Null,
         chat: run.chat,
         asked: Value::Null,
         servers: Vec::new(),
-        step: Step::Requirements,
+        step: Step::Features,
         thread: String::new(),
         restored: None,
     })
@@ -116,25 +127,13 @@ fn contradicted(rule: &str) -> Failure {
     refused(FUNCTION, rule).contradicting()
 }
 
-/// No requirement at all: any one could loosen or change what was proven.
-fn no_requirements(reply: &Value) -> Result<(), Failure> {
-    match reply.get("requirements") {
-        Some(Value::Null) => Ok(()),
-        Some(Value::Object(set)) if set.values().all(Value::is_null) => Ok(()),
-        Some(Value::Object(_)) => {
-            Err(contradicted("Codex reports managed requirements, which the mode does not accept"))
-        }
-        _ => Err(unproven()),
-    }
-}
-
 /// Only the launch, the person's and the system's file, and a project layer
 /// that Codex keeps off.
 fn known_layers(reply: &Value) -> Result<(), Failure> {
     let layers = reply["layers"].as_array().filter(|layers| !layers.is_empty());
     let known = |layer: &Value| match layer["name"]["type"].as_str() {
         Some("sessionFlags" | "user" | "system") => true,
-        Some("project") => layer["disabledReason"].is_string(),
+        Some("project") => layer["disabledReason"].as_str().is_some_and(|reason| !reason.is_empty()),
         _ => false,
     };
     match layers {
@@ -144,7 +143,8 @@ fn known_layers(reply: &Value) -> Result<(), Failure> {
     }
 }
 
-/// Every pinned feature off, and every other one that is on also on by default.
+/// Every pinned feature off, every other one that is on also on by default,
+/// and each switch the mode relies on listed.
 fn closed_features(reply: &Value, pinned: &BTreeMap<String, bool>) -> Result<(), Failure> {
     let rows = reply["data"].as_array()
         .filter(|_| reply.get("nextCursor").is_none_or(Value::is_null))
@@ -161,16 +161,85 @@ fn closed_features(reply: &Value, pinned: &BTreeMap<String, bool>) -> Result<(),
             return Err(contradicted("a Codex feature is on that the mode does not allow"));
         }
     }
-    if REPORTED.iter().all(|name| listed.contains_key(name)) { Ok(()) } else { Err(unproven()) }
+    match codex_required_features().find(|name| !listed.contains_key(name)) {
+        Some(name) => Err(refused(FUNCTION, &format!("Codex does not report the switch features.{name}"))),
+        None => Ok(()),
+    }
 }
 
-/// Whether `source` is one of the person's instruction files of this account.
-fn personal(source: &str, account_folder: &Path) -> bool {
-    let Ok(source) = std::fs::canonicalize(source) else {
+/// Whether `source` names one of the person's own instruction files: the file
+/// directly in the account folder, or the file that such a link points to.
+fn personal(source: &Path, account_folder: &Path) -> bool {
+    let Ok(home) = canonicalize(account_folder) else {
         return false;
     };
-    PERSONAL_FILES.iter()
-        .any(|name| std::fs::canonicalize(account_folder.join(name)).is_ok_and(|file| file == source))
+    source.is_absolute() && PERSONAL_FILES.iter().any(|name| {
+        let file = home.join(name);
+        let direct = source.file_name() == Some(name.as_ref())
+            && source.parent().is_some_and(|parent| canonicalize(parent).is_ok_and(|parent| parent == home));
+        let linked = std::fs::symlink_metadata(&file).is_ok_and(|file| file.is_symlink())
+            && canonicalize(&file).is_ok_and(|target| target == source);
+        direct && std::fs::symlink_metadata(&file).is_ok() || linked
+    })
+}
+
+/// Every instruction source is a personal file, and none is named twice.
+fn own_instructions(opened: &Value, account_folder: &Path) -> Result<(), Failure> {
+    let sources = opened["instructionSources"].as_array().ok_or_else(unproven)?;
+    let mut seen = HashSet::new();
+    let own = sources.iter().all(|source| {
+        source.as_str().is_some_and(|source| {
+            personal(Path::new(source), account_folder) && seen.insert(source)
+        })
+    });
+    let outside = "Codex loads instructions from outside the personal files of its account folder";
+    if own { Ok(()) } else { Err(contradicted(outside)) }
+}
+
+/// Whether the file of a kept thread lies among the sessions of the account
+/// folder. Codex may write it only later, so the deepest part that exists is
+/// resolved.
+fn among_sessions(path: &Value, account_folder: &Path) -> bool {
+    let Some(path) = path.as_str().map(Path::new) else {
+        return false;
+    };
+    let plain = path.is_absolute()
+        && !path.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir));
+    let Ok(home) = canonicalize(account_folder) else {
+        return false;
+    };
+    let sessions = home.join("sessions");
+    let sessions = canonicalize(&sessions).unwrap_or(sessions);
+    let resolved = path.ancestors().find_map(|existing| {
+        let rest = path.strip_prefix(existing).ok()?;
+        canonicalize(existing).ok().map(|existing| existing.join(rest))
+    });
+    plain && resolved.is_some_and(|path| path.starts_with(sessions))
+}
+
+/// What the model or a hook did, in any message about it.
+fn activity(message: &Message) -> Option<Failure> {
+    const TOOL: &str = "Codex used a tool";
+    match message {
+        Message::Request { method, .. } => {
+            (method.starts_with("item/") || method.starts_with("mcpServer/")).then(|| contradicted(TOOL))
+        }
+        Message::Notification { method, params } => match method.as_str() {
+            "hook/started" => Some(contradicted("Codex ran a hook")),
+            "item/started" | "item/completed" => {
+                match params.as_ref().and_then(|params| params["item"]["type"].as_str()) {
+                    Some("userMessage" | "reasoning" | "agentMessage" | "contextCompaction") => None,
+                    Some("hookPrompt") => Some(contradicted("Codex ran a hook")),
+                    _ => Some(contradicted(TOOL)),
+                }
+            }
+            method => {
+                let answer = method.starts_with("item/agentMessage/") || method.starts_with("item/reasoning/");
+                (method.starts_with("item/") && !answer).then(|| contradicted(TOOL))
+            }
+        },
+        _ => None,
+    }
 }
 
 impl LocalText {
@@ -189,6 +258,26 @@ impl LocalText {
 impl Route for LocalText {
     const IMAGE_INPUT: bool = false;
     const NEEDS_IMAGES: bool = false;
+    const CONFIRMS_DELIVERY: bool = true;
+
+    fn initialized(&mut self, reply: &Value) -> Result<(), Failure> {
+        let home = reply["codexHome"].as_str().ok_or_else(unproven)?;
+        self.store.verify_reported(Path::new(home))
+    }
+
+    fn screen(&self) -> Option<Call> {
+        Some(Call("configRequirements/read", Value::Null))
+    }
+
+    fn screened(&mut self, reply: &Value) -> Result<(), Failure> {
+        no_requirements(reply, FUNCTION)?;
+        let home = canonicalize(&self.account_folder).map_err(|_| unproven())?;
+        verify_sqlite_home(reply, &self.sqlite_home, &self.environment, Path::new(&self.private), &home)
+    }
+
+    fn forbidden(&self, message: &Message) -> Option<Failure> {
+        activity(message)
+    }
 
     fn record_limit(&self) -> usize {
         RECORD_LIMIT
@@ -238,6 +327,7 @@ impl Route for LocalText {
             ));
         }
         self.servers = server_names(config).ok_or_else(unproven)?;
+        self.sqlite_home = config["sqlite_home"].clone();
         Ok(())
     }
 
@@ -253,6 +343,7 @@ impl Route for LocalText {
         params["serviceTier"] = Value::Null;
         params["config"]["tools"] =
             json!({"experimental_request_user_input":{"enabled":false}});
+        params["config"]["features"] = codex_thread_features();
         switch_off_servers(params, &self.servers);
         if self.chat != Chat::Ephemeral {
             params["ephemeral"] = json!(false);
@@ -277,9 +368,13 @@ impl Route for LocalText {
     fn kept_as_requested(&self, thread: &Value) -> bool {
         match &self.chat {
             Chat::Ephemeral => thread["ephemeral"] == true && thread["path"].is_null(),
-            Chat::Persistent => thread["ephemeral"] == false && thread["path"].is_string(),
+            Chat::Persistent => {
+                thread["ephemeral"] == false && among_sessions(&thread["path"], &self.account_folder)
+            }
             Chat::Resume(id) => {
-                thread["ephemeral"] == false && thread["path"].is_string() && thread["id"] == *id
+                thread["ephemeral"] == false
+                    && among_sessions(&thread["path"], &self.account_folder)
+                    && thread["id"] == *id
             }
         }
     }
@@ -295,18 +390,12 @@ impl Route for LocalText {
         if opened["thread"].get("environments") != Some(&json!([])) {
             return Err(contradicted("Codex opened the thread with an environment"));
         }
-        let sources = opened["instructionSources"].as_array().ok_or_else(unproven)?;
-        let own = sources.iter().all(|source| {
-            source.as_str().is_some_and(|source| personal(source, &self.account_folder))
-        });
-        if !own {
-            return Err(contradicted(
-                "Codex loads instructions from outside the personal files of its account folder",
-            ));
-        }
+        own_instructions(opened, &self.account_folder)?;
+        let no_roots = opened.get("runtimeWorkspaceRoots")
+            .is_none_or(|roots| roots.as_array().is_some_and(Vec::is_empty));
         let closed = matches!(opened.get("serviceTier"), None | Some(Value::Null))
             && matches!(opened["sandbox"].get("networkAccess"), None | Some(Value::Bool(false)))
-            && opened["runtimeWorkspaceRoots"].as_array().is_none_or(Vec::is_empty);
+            && no_roots;
         if closed { Ok(()) } else { Err(self.other_settings()) }
     }
 
@@ -316,16 +405,11 @@ impl Route for LocalText {
 
     fn first_step(&mut self, thread: &str) -> Call {
         self.thread = thread.to_owned();
-        Call("configRequirements/read", Value::Null)
+        Call("experimentalFeature/list", json!({"threadId":self.thread, "limit":1000}))
     }
 
     fn reply(&mut self, result: &Value) -> Result<Option<Call>, Failure> {
         match &mut self.step {
-            Step::Requirements => {
-                no_requirements(result)?;
-                self.step = Step::Features;
-                Ok(Some(Call("experimentalFeature/list", json!({"threadId":self.thread, "limit":1000}))))
-            }
             Step::Features => {
                 closed_features(result, &self.pinned)?;
                 self.step = Step::Servers(Servers::default());
@@ -364,7 +448,6 @@ impl Route for LocalText {
             "remoteControl/status/changed" if params["status"] != "disabled" => {
                 Err(contradicted("Codex reports remote control"))
             }
-            "hook/started" => Err(contradicted("Codex started a hook")),
             "thread/settings/updated" if !same_settings(&params["threadSettings"], &self.asked) => {
                 Err(contradicted("Codex changed the settings of the thread"))
             }
@@ -379,17 +462,9 @@ impl Route for LocalText {
         }
     }
 
-    /// Everything but the messages and the reasoning of the turn is looked at here.
+    /// Codex shortens a long chat itself. Every other kind of item but the
+    /// messages and the reasoning was forbidden when it arrived.
     fn takes(&self, kind: Option<&str>) -> bool {
-        !matches!(kind, Some("userMessage" | "reasoning" | "agentMessage"))
-    }
-
-    /// Codex shortens a long chat itself. A hook or a tool call was not proven.
-    fn item(&mut self, _: &str, params: &Value, _: bool) -> Result<(), Failure> {
-        match params["item"]["type"].as_str() {
-            Some("contextCompaction") => Ok(()),
-            Some("hookPrompt") => Err(contradicted("Codex ran a hook")),
-            _ => Err(contradicted("Codex used a tool")),
-        }
+        kind == Some("contextCompaction")
     }
 }

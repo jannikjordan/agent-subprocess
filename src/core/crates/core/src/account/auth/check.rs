@@ -1,8 +1,7 @@
 //! Whether the signed-in account of a CLI may run: the subscription checks.
 
-use crate::system::process::StartGate;
 use super::*;
-use crate::account::local_only::{admit_start, check_plan};
+use crate::account::local_only::{admit_start, check_plan, codex_start};
 use crate::providers::{close_sources, restrict_launch};
 use crate::system::policy::LocalOnly;
 
@@ -90,8 +89,9 @@ async fn check_codex(
         home: None,
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd, local_only)?.argv());
+    screen_codex(&probe, cwd, local_only, stop, deadline).await?;
     let code = run_control_probe(
-        (&probe, StartGate::closed_by_launch()),
+        (&probe, codex_start(local_only)),
         cwd,
         &mut account,
         hook_label!("account"),

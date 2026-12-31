@@ -20,66 +20,90 @@ const LOCAL_ONLY_ENV: [(&str, &str); 2] =
 /// place to run a command or touch a file.
 const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
 
-/// What the mode adds to every Codex App Server: each feature that starts a
-/// process, loads code or connects elsewhere is off, whether or not it is on
-/// by default.
-const CODEX_LOCAL_ONLY_PINS: [&str; 26] = [
-    "features.apps=false",
-    "features.auth_elicitation=false",
-    "features.bedrock_setup_wizard=false",
-    "features.browser_use_external=false",
-    "features.browser_use_full_cdp_access=false",
-    "features.code_mode_host=false",
-    "features.daemon_auto_start=false",
-    "features.executor_capability_discovery_v2=false",
-    "features.external_agent_memory_import=false",
-    "features.gateway_setup_wizard=false",
-    "features.gcp_setup_wizard=false",
-    "features.guardian_approval=false",
-    "features.hooks=false",
-    "features.in_app_browser=false",
-    "features.in_app_local_automation=false",
-    "features.in_app_updates=false",
-    "features.plugin_sharing=false",
-    "features.plugins=false",
-    "features.remote_plugin=false",
-    "features.shell_tool=false",
-    "features.skill_mcp_dependency_install=false",
-    "features.sleep_tool=false",
-    "features.statsig_gates=false",
-    "features.system_proxy_fallback=false",
-    "features.tool_suggest=false",
-    "features.workspace_dependencies=false",
+/// Every Codex feature the mode pins off, and whether Codex has to report it.
+/// Required is each one that starts a process, loads code or connects
+/// elsewhere. The rest only shape the prompt or the display.
+const CODEX_LOCAL_ONLY_FEATURES: [(&str, bool); 35] = [
+    ("apps", true),
+    ("browser_use", true),
+    ("browser_use_external", true),
+    ("browser_use_full_cdp_access", true),
+    ("code_mode", true),
+    ("code_mode_host", true),
+    ("computer_use", true),
+    ("daemon_auto_start", true),
+    ("executor_capability_discovery_v2", true),
+    ("external_agent_memory_import", true),
+    ("hooks", true),
+    ("image_generation", true),
+    ("in_app_browser", true),
+    ("in_app_local_automation", true),
+    ("in_app_updates", true),
+    ("memories", true),
+    ("multi_agent", true),
+    ("multi_agent_v2", true),
+    ("plugin_sharing", true),
+    ("plugins", true),
+    ("remote_control", true),
+    ("remote_plugin", true),
+    ("shell_snapshot", true),
+    ("shell_tool", true),
+    ("skill_mcp_dependency_install", true),
+    ("statsig_gates", true),
+    ("view_image", true),
+    ("workspace_dependencies", true),
+    ("auth_elicitation", false),
+    ("bedrock_setup_wizard", false),
+    ("gateway_setup_wizard", false),
+    ("gcp_setup_wizard", false),
+    ("guardian_approval", false),
+    ("sleep_tool", false),
+    ("tool_suggest", false),
 ];
 /// Settings beside the features that the thread has to echo.
 const CODEX_LOCAL_ONLY_CONFIG: [&str; 3] =
     ["skills.include_instructions=false", "cloud.skills.enabled=false", "notify=[]"];
 
+/// The features Codex has to report as off.
+pub(crate) fn codex_required_features() -> impl Iterator<Item = &'static str> {
+    CODEX_LOCAL_ONLY_FEATURES.iter().filter(|(_, required)| *required).map(|(name, _)| *name)
+}
+
+/// The other pins, for the configuration of a thread, where Codex ignores a
+/// name it does not know. On the command line it would not start.
+pub(crate) fn codex_thread_features() -> Value {
+    let off = CODEX_LOCAL_ONLY_FEATURES.iter().filter(|(_, required)| !required);
+    Value::Object(off.map(|(name, _)| ((*name).to_owned(), json!(false))).collect())
+}
+
+/// The settings every Codex launch of the mode has on its command line.
+fn codex_mode_settings() -> impl Iterator<Item = String> {
+    // Its feature pin is one of the table's.
+    CODEX_SUBAGENTS_DISABLED.into_iter()
+        .filter(|setting| !setting.starts_with("features."))
+        .chain(CODEX_LOCAL_ONLY_CONFIG)
+        .map(str::to_owned)
+        .chain(codex_required_features().map(|name| format!("features.{name}=false")))
+}
+
 /// The settings of a Codex text thread of the mode, in the private folder `cwd`.
 pub(crate) fn codex_local_only_settings(cwd: &str) -> Vec<String> {
-    let extra = codex_private_settings(cwd)
-        .into_iter()
-        .chain(CODEX_SUBAGENTS_DISABLED.map(str::to_owned))
-        .collect::<Vec<_>>();
-    let mut settings: Vec<String> = codex_config_settings(cwd, &extra).collect();
-    for pin in CODEX_LOCAL_ONLY_PINS.into_iter().chain(CODEX_LOCAL_ONLY_CONFIG) {
-        if !settings.iter().any(|setting| setting == pin) {
-            settings.push(pin.to_owned());
+    let mut settings: Vec<String> = codex_config_settings(cwd, &codex_private_settings(cwd)).collect();
+    for setting in codex_mode_settings() {
+        if !settings.contains(&setting) {
+            settings.push(setting);
         }
     }
     settings
 }
 
-/// An account or sign-in launch of Codex with the pins of the mode.
+/// An account or sign-in launch of Codex with the settings of the mode.
 pub(crate) fn restrict_codex_launch(launch: &mut Launch, local_only: LocalOnly) {
     if local_only == LocalOnly::Off {
         return;
     }
-    let pins = CODEX_LOCAL_ONLY_PINS
-        .into_iter()
-        .chain(CODEX_LOCAL_ONLY_CONFIG)
-        .map(str::to_owned);
-    launch.args.extend(config_args(pins));
+    let missing: Vec<_> = codex_mode_settings().filter(|setting| !launch.args.contains(setting)).collect();
+    launch.args.extend(config_args(missing));
 }
 
 /// Every setting the mode adds, with the value Claude must report back.
@@ -219,7 +243,7 @@ mod tests {
     }
 
     /// Every argument list the mode can build for Codex: an App Server over
-    /// stdio with settings, the pins among them. No other program is reached.
+    /// stdio with settings, each of the mode's exactly once.
     #[test]
     fn every_codex_launch_of_the_mode_is_a_pinned_app_server() {
         let mut account = codex_account_launch("/private");
@@ -234,8 +258,8 @@ mod tests {
             for pair in pairs.clone() {
                 assert!(pair.len() == 2 && pair[0] == "--config" && pair[1].contains('='), "{argv:?}");
             }
-            for pin in CODEX_LOCAL_ONLY_PINS.into_iter().chain(CODEX_LOCAL_ONLY_CONFIG) {
-                assert!(pairs.clone().any(|pair| pair[1] == pin), "{pin}: {argv:?}");
+            for setting in codex_mode_settings() {
+                assert_eq!(pairs.clone().filter(|pair| pair[1] == setting).count(), 1, "{setting}: {argv:?}");
             }
         }
     }

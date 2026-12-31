@@ -19,9 +19,11 @@ pub(crate) mod guard;
 mod check;
 mod details;
 mod probe;
+mod screen;
 pub use check::*;
 pub(crate) use details::SignInDetails;
 pub use probe::*;
+pub(crate) use screen::screen_codex;
 
 pub(crate) const AUTH_SOURCE: &str = "auth_source";
 

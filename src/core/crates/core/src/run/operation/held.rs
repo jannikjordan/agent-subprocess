@@ -3,7 +3,8 @@
 
 use crate::system::process::StartGate;
 use crate::account::auth::AuthSource;
-use crate::account::local_only::admit_start;
+use crate::account::local_only::{admit_start, codex_start};
+use crate::rules::local_only::refused;
 use crate::providers::claude_session::guarded::Hold;
 use crate::providers::claude_session::proof::Proof;
 use crate::system::policy::LocalOnly;
@@ -173,7 +174,9 @@ async fn run_held<H: HeldPrompt>(
     let mut on_record = |line: &[u8]| {
         let mut turn = turn.lock().unwrap();
         let (held, state) = &mut *turn;
-        record(held, line, state)
+        let reply = record(held, line, state);
+        state.retract_if_contradicted(reply.as_ref().err());
+        reply
     };
     let settle = |primary: Option<&Failure>, exit: Option<&Exit>| {
         let turn = turn.lock().unwrap();
@@ -307,7 +310,7 @@ pub(super) async fn send_local_text(
 ) -> Result<()> {
     let Run { stop, deadline, .. } = run;
     let (command, admit, readings) = admit_prompt(run, settled);
-    let gate = local_start(state);
+    let gate = local_start(run.local_only, state);
     let mut held = held;
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
@@ -321,13 +324,32 @@ pub(super) async fn send_local_text(
     let exit = exit.map_err(|error| {
         error.code().and_then(|code| held.limited(code, &state.decoder, stop)).map_or(error, Into::into)
     })?;
-    image_run_result(&state.decoder, held.released(), &exit).map_err(Into::into)
+    if !held.released() {
+        return Err(ended_unproven(&state.decoder, &exit).into());
+    }
+    settle_plain(run, state, exit).await
+}
+
+/// A Codex that ended before it proved everything. A timeout and a sign-in
+/// failure stand; a switch the CLI does not know is named.
+fn ended_unproven(decoder: &Decoder, exit: &Exit) -> Failure {
+    if let Some(failure) = exit.incomplete() {
+        return failure;
+    }
+    let unknown = exit.stderr.split_once("unknown configuration field `features.")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .filter(|(name, _)| crate::providers::codex_required_features().any(|known| known == *name));
+    if let Some((name, _)) = unknown {
+        return refused("This run", &format!("Codex does not know the switch features.{name}"));
+    }
+    decoder.recognize_run_stderr(&exit.stderr)
+        .unwrap_or_else(|| refused("This run", "Codex ended before it proved that everything is closed"))
 }
 
 /// The start of a process of the mode, whose resumed chat is confirmed right
 /// before it: on the spawner thread, so that nothing comes between.
-fn local_start(state: &RunState<'_>) -> StartGate {
-    let start = StartGate::closed_by_launch();
+fn local_start(local_only: LocalOnly, state: &RunState<'_>) -> StartGate {
+    let start = codex_start(local_only);
     match state.chat.clone() {
         Some(chat) => start.and(Box::new(move || chat.confirm())),
         None => start,

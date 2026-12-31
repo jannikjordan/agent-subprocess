@@ -2,10 +2,24 @@
 //! the pinned features and settings, the MCP servers and later setting changes.
 
 use super::held::Call;
+use crate::base::failure::Failure;
+use crate::rules::local_only::refused;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 const MAX_STATUS_PAGES: usize = 20;
+
+/// No requirement at all: any one could loosen or change what was proven.
+/// `function` names what is refused.
+pub(crate) fn no_requirements(reply: &Value, function: &str) -> Result<(), Failure> {
+    let managed = "Codex reports managed requirements, which the mode does not accept";
+    match reply.get("requirements") {
+        Some(Value::Null) => Ok(()),
+        Some(Value::Object(set)) if set.values().all(Value::is_null) => Ok(()),
+        Some(Value::Object(_)) => Err(refused(function, managed).contradicting()),
+        _ => Err(refused(function, "Codex did not report its managed requirements")),
+    }
+}
 
 /// The pinned features, taken from the launch itself, so that both cannot
 /// drift apart.

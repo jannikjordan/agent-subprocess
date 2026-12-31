@@ -212,6 +212,16 @@ fn validate_output(
 }
 
 impl RunState<'_> {
+    /// Take a resumed chat's entry away the moment its proof is contradicted,
+    /// so that neither a stop nor a crash can keep it.
+    pub(super) fn retract_if_contradicted(&mut self, failure: Option<&Failure>) {
+        let contradicted = failure.or(self.decoder.error.as_ref()).is_some_and(Failure::contradicts_the_proof);
+        if contradicted && let (Some(chat), Some(claim)) = (&self.chat, &self.claim) {
+            // The result reports a failed removal, which finish tries again.
+            let _ = chat.forget_contradicted(claim);
+        }
+    }
+
     pub(super) fn codex_turn(&mut self, update: codex_app_server::held::TurnUpdate) -> std::result::Result<(), Failure> {
         let before = self.decoder.usage_summary;
         let event = self.decoder.codex_turn(update)?;

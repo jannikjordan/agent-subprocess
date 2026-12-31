@@ -3,6 +3,7 @@
 mod codex_probe;
 
 use crate::system::policy::LocalOnly;
+use crate::account::local_only::codex_start;
 use crate::system::process::StartGate;
 use super::*;
 pub(crate) use codex_probe::first_party_config;
@@ -40,8 +41,7 @@ async fn settle_probe(
     argv: &[OsString],
     cwd: &Path,
     probe: &mut dyn ControlProbe,
-    stop: &Stop,
-    deadline: Instant,
+    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
     cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<()> {
     let initial = probe.initial();
@@ -54,7 +54,7 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let exit = run_probe((invocation, StartGate::closed_by_launch()), &mut reply, stop, deadline, cleanup, |_| None).await?;
+    let exit = run_probe((invocation, codex_start(local_only)), &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -284,10 +284,10 @@ pub(crate) async fn preflight(
     route: &Route,
     (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
     cleanup: &crate::run::operation::RunCleanup<'_>,
-) -> Result<Snapshot> {
+) -> Result<(Snapshot, Option<String>)> {
     #[cfg(test)]
     if let Ok((readings, lifetime)) = TEST_PROVEN_USAGE.try_with(Clone::clone) {
-        return Ok(Snapshot::test_proven(readings, lifetime));
+        return Ok((Snapshot::test_proven(readings, lifetime), None));
     }
     if provider == Provider::Claude {
         // Claude reads its usage in the process of the run. No such route
@@ -300,7 +300,8 @@ pub(crate) async fn preflight(
         ..Default::default()
     };
     let argv = command(argv, account_launch(provider, probe_cwd, local_only)?.argv());
-    settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
+    screen_codex(&argv, probe_cwd, local_only, stop, deadline).await?;
+    settle_probe(&argv, probe_cwd, &mut probe, (stop, deadline, local_only), cleanup).await?;
     if !matches!(probe.step, CodexStep::Finished) {
         return Err(probe_failed().into());
     }
@@ -312,7 +313,7 @@ pub(crate) async fn preflight(
     }
     let (sent, received, windows) = probe.quota.ok_or_else(probe_failed)?;
     let proof = probe.named.then_some(Sample::Requested);
-    Ok(Snapshot::new(sent, received, proof, windows, route))
+    Ok((Snapshot::new(sent, received, proof, windows, route), Some(probe.plan)))
 }
 
 /// Check the sign-in and its store before a guarded Claude run, and return the

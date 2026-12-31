@@ -37,6 +37,8 @@ pub(crate) use inventory::inventory;
 pub(crate) use inventory::failed_inventory;
 pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
+#[cfg(test)]
+pub(crate) use outcome::TEST_KILLED_BEFORE_FINISH;
 pub use outcome::RunOutcome;
 use record::RunState;
 pub(crate) use request::configured_feature_refusal;

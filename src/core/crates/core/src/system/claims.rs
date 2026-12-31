@@ -9,6 +9,8 @@ mod unix;
 mod windows;
 
 pub(crate) use entry::StartedChat;
+#[cfg(test)]
+pub(crate) use entry::TEST_REMOVAL_FAILS;
 pub(crate) use namespace::open_claim;
 use namespace::{claim_directory_in, namespace_paths};
 #[cfg(test)]

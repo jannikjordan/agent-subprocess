@@ -53,7 +53,7 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
 | Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, run usage and usage guard |
 | Codex `workspace_read` and app tools, output schema, reports, answer deltas, turn limits | Refused |
-| Claude and Codex status, usage and model reading, sign-out, sign-in by code | Offered |
+| Claude and Codex status, usage and model reading, sign-out, sign-in by code (`code` for Claude, `device` for Codex) | Offered |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install and update, other sign-in methods | Refused |
@@ -74,14 +74,19 @@ For Codex the plan's name is not looked at. A run is refused when Codex reports 
 
 A Codex run gets an App Server thread without an environment. There is no place to run a command or change a file.
 
-Before the prompt, Codex reports its requirements, configuration layers, settings, features and MCP servers. A report that is missing or not as the mode set it keeps the prompt back.
+A Codex process of the mode does not start on a computer with a managed Codex configuration, because that wins over the switches. This is `/etc/codex/managed_config.toml`, and on macOS a managed preference file of `com.openai.codex`.
 
-- Every feature that starts a process, loads code or connects elsewhere is off. A feature that the mode does not pin may be on only where Codex has it on by default.
+Before the thread opens, Codex reports the account folder it uses, its configuration layers, settings and managed requirements. Then it reports features and MCP servers. A report that is missing or not as the mode set it keeps the prompt back.
+
+- Every feature that starts a process, loads code or connects elsewhere is off, and Codex has to report it. A CLI that does not know or report one of these switches is refused, and the refusal names the switch.
+- Features that only shape the prompt or the display are switched off for the thread, without that proof. Any other feature may be on only where Codex has it on by default.
 - MCP servers of your configuration are switched off for the thread.
 - The `AGENTS.md` and `AGENTS.override.md` of the account folder are loaded, as in other restricted runs. Claude does not load `CLAUDE.md` in its restricted runs. Any other instruction file refuses the run.
+- The kept chat has to lie among the sessions of the account folder, and so does the Codex database.
 - Settings of your `config.toml` that replace Codex's instructions or model list refuse the run.
 - The model may still be offered Codex's code tool. It is switched off and answers every call with a refusal, so it runs no code, starts no process and reaches no file or network. Such a call is not listed in the run's events.
-- Codex's account calls run with the same switches, without the proof that a run gives before its prompt.
+- A system proxy of the computer and `HTTPS_PROXY` keep working.
+- Before an account call, Codex has to report that it has no managed requirements. An account call has no proof of settings and features.
 
 ## Resume
 
@@ -106,7 +111,7 @@ The entry keeps foreign sessions out. It is no protection against code that runs
 - Before each start of Claude Code the library reads the organization cache and the managed settings, and checks them again.
 - A write by the same user between that check and the CLI's own read is not detected.
 - Account calls (status, usage, models, sign-out, sign-in) have the check before the start, but not the proof that a run gives before its prompt.
-- A report that contradicts the proof fails the run, also after the result, and keeps no entry.
+- A report that contradicts the proof fails the run and keeps no entry. The entry goes the moment the report is read; if it cannot be removed, the run says so and it resumes nothing.
 - Claude Code reports its built-in tools only after the prompt. An unasked tool ends the run before any answer is passed on.
 - The administrator's managed settings pass only where they repeat a switch, are stricter or are harmless.
 - A `managed-mcp.json` is refused, because Claude Code does not combine it with this mode.

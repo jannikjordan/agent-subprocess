@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use tokio::time::Instant;
 
 /// What the held turn tells the run decoder.
@@ -118,6 +118,26 @@ pub(crate) trait Route {
     fn unread(&self, _record: &[u8]) -> bool {
         false
     }
+    /// Whether a turn only counts once the prompt was written and Codex
+    /// answered the request that started it.
+    const CONFIRMS_DELIVERY: bool = false;
+    /// Check the reply to `initialize`.
+    fn initialized(&mut self, _reply: &Value) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// A request that has to be judged before the thread opens.
+    fn screen(&self) -> Option<Call> {
+        None
+    }
+    /// Judge the reply to that request.
+    fn screened(&mut self, _reply: &Value) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// What a message shows that the route must never see, whenever it comes
+    /// and however else it is malformed.
+    fn forbidden(&self, _message: &Message) -> Option<Failure> {
+        None
+    }
     /// Whether the route handles this kind of item itself.
     fn takes(&self, _kind: Option<&str>) -> bool {
         false
@@ -146,6 +166,7 @@ enum Stage {
     Initialize,
     Account,
     Config,
+    Screen,
     Models,
     Thread,
     Preparing,
@@ -170,6 +191,8 @@ pub(crate) struct HeldTurn<R> {
     last_id: i64,
     thread: String,
     turn: Option<String>,
+    /// Set by the writer once the prompt is out.
+    delivered: Arc<AtomicBool>,
     answer: Option<CodexTurnAnswer>,
     answer_bytes: usize,
     /// A hash of every completed side message.
@@ -201,6 +224,7 @@ impl<R: Route> HeldTurn<R> {
             last_id: 1,
             thread: String::new(),
             turn: None,
+            delivered: Arc::default(),
             answer: None,
             answer_bytes: 0,
             side_notes: HashMap::new(),
@@ -261,6 +285,9 @@ impl<R: Route> HeldTurn<R> {
             return Ok(Reply::Nothing);
         }
         let message = Message::decode(record).ok_or_else(unexpected_response)?;
+        if let Some(failure) = self.route.forbidden(&message) {
+            return Err(failure);
+        }
         account_drift(&self.plan, &message)?;
         let reply = match message {
             Message::Notification { method, params } => {
@@ -300,16 +327,21 @@ impl<R: Route> HeldTurn<R> {
         if self.stage == Stage::Preparing && self.route.ready() {
             admit()?;
             check_deadline(deadline)?;
-            self.stage = Stage::Released;
-            self.usage = self.route.usage_baseline().map(ThreadUsage::new);
-            let mut params = json!({
-                "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
-            });
-            self.route.turn_settings(&mut params);
-            let turn = self.request("turn/start", params);
-            return Ok(Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::new(AtomicBool::new(false))));
+            return Ok(self.release(admit));
         }
         Ok(reply)
+    }
+
+    /// Send the prompt, behind the gate that admits it once more.
+    fn release(&mut self, admit: impl FnMut() -> Result<(), Failure> + Send + 'static) -> Reply {
+        self.stage = Stage::Released;
+        self.usage = self.route.usage_baseline().map(ThreadUsage::new);
+        let mut params = json!({
+            "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
+        });
+        self.route.turn_settings(&mut params);
+        let turn = self.request("turn/start", params);
+        Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
     }
 
     fn answers(&self, id: &RequestId) -> bool {
@@ -335,6 +367,7 @@ impl<R: Route> HeldTurn<R> {
     ) -> Result<Reply, Failure> {
         match self.stage {
             Stage::Initialize => {
+                self.route.initialized(result)?;
                 self.stage = Stage::Account;
                 let account = self.request("account/read", json!({"refreshToken":false}));
                 Ok(Reply::Send(rpc(&[initialized_notification(), account])))
@@ -349,9 +382,16 @@ impl<R: Route> HeldTurn<R> {
             }
             Stage::Config if first_party_config(result) => {
                 self.route.config(result)?;
-                Ok(self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true)))
+                Ok(match self.route.screen() {
+                    Some(Call(method, params)) => self.advance(Stage::Screen, method, params),
+                    None => self.list_models(),
+                })
             }
             Stage::Config => Err(self.route.unrouted()),
+            Stage::Screen => {
+                self.route.screened(result)?;
+                Ok(self.list_models())
+            }
             Stage::Models => {
                 // A short name fails as on the other routes; a named ID as before.
                 let next = self.catalog.page(result).map_err(|_| match &self.family {
@@ -380,6 +420,10 @@ impl<R: Route> HeldTurn<R> {
             }
             Stage::Expired => Err(self.route.too_late()),
         }
+    }
+
+    fn list_models(&mut self) -> Reply {
+        self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true))
     }
 
     /// Codex drops images for a model without image input after it reported
@@ -478,6 +522,9 @@ impl<R: Route> HeldTurn<R> {
             && self.turn.as_ref().is_some_and(|turn| params["turnId"] == *turn);
         match method {
             "turn/started" => {
+                if params["threadId"] != self.thread {
+                    return Err(other_turn());
+                }
                 self.bind(params)?;
                 publish(TurnUpdate::Started)?;
             }
@@ -572,6 +619,10 @@ impl<R: Route> HeldTurn<R> {
             return Err(unexpected_response());
         }
         self.bind(params)?;
+        let confirmed = self.pending.is_none() && self.delivered.load(Ordering::Acquire);
+        if R::CONFIRMS_DELIVERY && !confirmed {
+            return Err(unexpected_response());
+        }
         let error = &params["turn"]["error"];
         let outcome = turn_outcome(params).map_err(Error::into_failure)?;
         let known = self.turn_error.take();

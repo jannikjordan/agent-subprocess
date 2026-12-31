@@ -3,7 +3,8 @@
 
 use crate::system::process::StartGate;
 use super::*;
-use crate::account::local_only::admit_start;
+use super::screen::screen_codex;
+use crate::account::local_only::{admit_start, codex_start};
 use crate::providers::{restrict_codex_launch, restrict_launch};
 use crate::system::policy::LocalOnly;
 
@@ -341,7 +342,7 @@ async fn read_catalog(
     deadline: Instant,
 ) -> Result<CatalogProbe> {
     let (launch, start) = match provider {
-        Provider::Codex => (account_launch(provider, cwd, local_only)?, StartGate::closed_by_launch()),
+        Provider::Codex => (account_launch(provider, cwd, local_only)?, codex_start(local_only)),
         Provider::Claude => {
             let mut launch = claude_usage_launch();
             restrict_launch(&mut launch, local_only);
@@ -349,6 +350,9 @@ async fn read_catalog(
         }
     };
     let argv = command(argv, launch.argv());
+    if provider == Provider::Codex {
+        screen_codex(&argv, cwd, local_only, stop, deadline).await?;
+    }
     let mut probe = CatalogProbe {
         provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None, complete: false,
     };

@@ -214,7 +214,7 @@ impl Admitted<'_> {
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
         let Run { request, stop, deadline, cleanup, local_only } = run;
-        let Admitted { argv, plan, guard } = self;
+        let Admitted { argv, mut plan, guard } = self;
         let mut command = command_line(run, checked, prepared, &argv, state).await?;
         let probe = prepared.probe.path();
         let usage = match guard {
@@ -233,11 +233,15 @@ impl Admitted<'_> {
             guard => {
                 let gate = match guard {
                     Some((guard, route)) => {
-                        let admission = preflight(
+                        let (admission, proven) = preflight(
                             request.provider, &argv, probe, checked.cwd(), guard, &route, (stop, deadline, local_only), cleanup,
                         ).await?;
                         state.auth_source = Some(AuthSource::Subscription);
                         admission.admit(guard, &mut state.usage_readings)?;
+                        // The held turn of the mode checks the plan once more.
+                        if local_only != crate::system::policy::LocalOnly::Off {
+                            plan = proven;
+                        }
                         Some((guard.clone(), Arc::new(admission)))
                     }
                     None => None,

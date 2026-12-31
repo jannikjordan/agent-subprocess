@@ -6,10 +6,10 @@ use super::steps::{run_before, run_steps};
 use super::{Context, Outcome, UNCONFIGURED_EXIT, configured, section};
 use fake_cli::scenario::Observer;
 use fake_cli::session;
-use serde_json::{Value, json};
-use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
+use serde_json::{Map, Value, json};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 /// Run the scripted interactive session of the `session` section.
 pub(crate) fn run_session(
@@ -23,7 +23,31 @@ pub(crate) fn run_session(
     if let Some(code) = run_before(context, spec)? {
         return Ok(code);
     }
-    session::run(&context.base, observer, spec)
+    match earlier(&context.base, spec)? {
+        Some(script) => {
+            let mut spec = spec.clone();
+            spec.insert("script".to_owned(), script);
+            session::run(&context.base, observer, &spec)
+        }
+        None => session::run(&context.base, observer, spec),
+    }
+}
+
+/// The script of an earlier process: the first processes of a session take the
+/// scripts of `first` in turn, one each, and every later one takes `script`.
+fn earlier(base: &Path, spec: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let Some(first) = spec.get("first").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    for (index, script) in first.iter().enumerate() {
+        let marker = base.join(format!("claimed-{index}"));
+        match OpenOptions::new().write(true).create_new(true).open(&marker) {
+            Ok(_) => return Ok(Some(script.clone())),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("claiming a script: {error}")),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {

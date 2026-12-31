@@ -15,6 +15,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Set where a test lets the removal of an entry fail.
+    pub(crate) static TEST_REMOVAL_FAILS: ();
+}
+/// What is left in an entry that was taken back and could not be removed.
+const RETRACTED: &[u8] = b"retracted";
 /// A damaged or grown file is not read further.
 const MAX_ENTRY_BYTES: u64 = 1024;
 #[cfg(unix)]
@@ -83,6 +90,9 @@ impl StartedChat {
         };
         let (path, expected) = self.entry(id)?;
         let found = read(&path).map_err(|_| not_started_here())?;
+        if found == RETRACTED {
+            let _ = std::fs::remove_file(&path);
+        }
         let found: Entry = serde_json::from_slice(&found).map_err(|_| not_started_here())?;
         if found == expected { Ok(()) } else { Err(not_started_here()) }
     }
@@ -108,9 +118,10 @@ impl StartedChat {
 
     /// A run that resumed this chat saw its proof contradicted: the mode vouches
     /// for it no longer. The run keeps its refusal if the entry stays.
-    pub(crate) fn forget_contradicted(&self, claim: &Claim) {
-        if self.resumed.is_some() {
-            let _ = self.store.forget(claim);
+    pub(crate) fn forget_contradicted(&self, claim: &Claim) -> Result<(), Failure> {
+        match self.resumed {
+            Some(_) => self.store.forget(claim),
+            None => Ok(()),
         }
     }
 
@@ -155,12 +166,18 @@ impl Store {
         let kept = || Failure::new("core_error", UNREMOVED);
         let directory = self.claim_directory().map_err(|_| kept())?;
         let path = directory.join(&claim.entry);
-        match std::fs::remove_file(&path) {
+        match remove(&path) {
             Ok(()) => Ok(()),
             // Only a verifiably missing entry is as good as a removed one.
             Err(_) => match std::fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                _ => Err(kept()),
+                _ => {
+                    // An emptied entry resumes nothing, and the next start of
+                    // the chat tries the removal again.
+                    retract(&path);
+                    eprintln!("{UNREMOVED}");
+                    Err(kept())
+                }
             },
         }
     }
@@ -260,6 +277,28 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn remove(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if TEST_REMOVAL_FAILS.try_with(|_| ()).is_ok() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::remove_file(path)
+}
+
+/// Overwrite an entry that could not be removed, without following a link.
+#[cfg(unix)]
+fn retract(path: &Path) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let _ = file.and_then(|mut file| file.write_all(RETRACTED));
 }
 
 // Windows has no "local calls only" yet.

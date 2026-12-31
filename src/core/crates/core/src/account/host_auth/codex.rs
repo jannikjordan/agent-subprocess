@@ -1,7 +1,8 @@
 //! Codex account operations over one contained App Server per exchange.
 
 use crate::system::policy::LocalOnly;
-use crate::system::process::StartGate;
+use crate::account::auth::screen_codex;
+use crate::account::local_only::codex_start;
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status, interruption};
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
@@ -273,6 +274,7 @@ impl Context {
                             context: self,
                             argv: process::command(&installation.argv, launch.argv().cloned()),
                         };
+                        screen_codex(&bound.argv, cwd, self.local_only, stop, probe_deadline).await?;
                         use_candidate(bound, probe_deadline).await
                     },
                 ),
@@ -371,7 +373,7 @@ async fn exchange(
         .verify_store("auth-verify-launch", move || store.verify_launch_path())
         .await?;
     process::with_auth_child(
-        (spec, StartGate::closed_by_launch()),
+        (spec, codex_start(bound.context.local_only)),
         operation.stop,
         probe_deadline,
         |input, output| async move {

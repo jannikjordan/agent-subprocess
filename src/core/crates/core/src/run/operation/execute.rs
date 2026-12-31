@@ -132,28 +132,39 @@ async fn prepare<'a>(
         launch.enable_claude_web_search(selection.0);
         state.decoder.require_web_search();
     }
-    let schema_operand = match checked.take_opt_in() {
-        Some(OptIn::Schema(schema)) => {
-            state.schema = Some(SchemaRun::new(schema));
-            state.decoder.enable_output_schema();
-            Some(launch.add_output_schema(request.provider))
-        }
-        Some(OptIn::Reports(spec)) => {
-            launch.add_reports(request.provider, &spec);
-            state.decoder.enable_reports(spec);
-            None
-        }
-        Some(OptIn::AnswerDeltas) => {
-            launch.add_opt_in_option(request.provider, RunOptIn::AnswerDeltas);
-            None
-        }
-        None => None,
-    };
+    let schema_operand = set_up_opt_in(run, checked, &mut launch, state);
     // Held Codex turns resolve the name from the catalog they read themselves.
     let holds_catalog = generation || image_route.is_some() || local_codex(run);
     let model_operand = (request.model_family.is_some() && !holds_catalog)
         .then(|| launch.add_model_operand());
     Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand, model_operand })
+}
+
+/// Set up what the run asks for beyond text, and return the place of a schema
+/// that the launch takes as an argument.
+fn set_up_opt_in(
+    run: Run<'_>,
+    checked: &mut Checked<'_>,
+    launch: &mut Launch,
+    state: &mut RunState<'_>,
+) -> Option<FileOperand> {
+    let provider = run.request.provider;
+    match checked.take_opt_in()? {
+        OptIn::Schema(schema) => {
+            state.schema = Some(SchemaRun::new(schema));
+            state.decoder.enable_output_schema();
+            Some(launch.add_output_schema(provider))
+        }
+        OptIn::Reports(spec) => {
+            launch.add_reports(provider, &spec);
+            state.decoder.enable_reports(spec);
+            None
+        }
+        OptIn::AnswerDeltas => {
+            launch.add_opt_in_option(provider, RunOptIn::AnswerDeltas);
+            None
+        }
+    }
 }
 
 /// Whether a Claude process has to prove its setup before it gets the prompt.
@@ -180,11 +191,13 @@ fn local_text_turn(
         Session::Persistent => codex_app_server::local_only::Chat::Persistent,
         Session::Resume(id) => codex_app_server::local_only::Chat::Resume(id.to_owned()),
     };
+    let environment = restricted_environment();
     let account_folder = Provider::Codex
-        .store(&restricted_environment(), checked.cwd())
+        .store(&environment, checked.cwd())
         .ok_or_else(|| refused("This run", "the account folder cannot be determined"))?;
     let settings = checked.settings();
-    let thread = codex_app_server::local_only::Run { chat, private: config_path(probe)?, account_folder };
+    let private = config_path(probe)?;
+    let thread = codex_app_server::local_only::Run { chat, private, account_folder, environment };
     Ok(codex_app_server::local_only::held_turn(
         plan.ok_or_else(probe_failed)?,
         (settings.model, settings.effort),

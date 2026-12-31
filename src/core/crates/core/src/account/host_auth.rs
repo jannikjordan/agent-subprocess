@@ -29,7 +29,7 @@ impl Action {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Method {
+pub(crate) enum Method {
     Browser,
     Device,
     Gui,
@@ -85,6 +85,27 @@ pub struct Request {
     method: Option<Method>,
     /// Sent with a status by an SDK that knows the sign-in details, else absent.
     include_identity: Option<bool>,
+}
+
+impl Method {
+    /// The way a provider signs in by a code.
+    pub(crate) fn by_code(provider: Provider) -> Self {
+        match provider {
+            Provider::Claude => Self::Code,
+            Provider::Codex => Self::Device,
+        }
+    }
+
+    /// The feature name of this way in the status table.
+    pub(crate) fn feature(self) -> &'static str {
+        match self {
+            Self::Browser => "browser_sign_in",
+            Self::Device => "device_sign_in",
+            Self::Gui => "gui_sign_in",
+            Self::Terminal => "terminal_sign_in",
+            Self::Code => "code_sign_in",
+        }
+    }
 }
 
 impl Request {
