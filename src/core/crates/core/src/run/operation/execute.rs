@@ -27,7 +27,7 @@ use super::held::{admit_prompt, send_generation, send_held, send_images};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
 use super::outcome::{FailureOrder, settle_provider, usable_run_answer};
-use super::{Run, compact, probe_directory};
+use super::{Run, probe_directory};
 #[cfg(test)]
 use super::TEST_RUN_DELAY;
 

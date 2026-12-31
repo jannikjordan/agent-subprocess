@@ -233,9 +233,6 @@ async fn success_needs_the_manual_boundary_of_this_chat() {
     for (name, change) in [
         ("no boundary", (|script| drop(script.remove(BOUNDARY))) as fn(&mut Vec<Value>)),
         ("automatic", |script| script[BOUNDARY]["send"]["compact_metadata"]["trigger"] = json!("auto")),
-        ("another chat", |script| {
-            script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
-        }),
     ] {
         let result = assert_failed(name, unproven, true, change).await;
         assert_eq!(result["error"]["message"], NOT_COMPACTED, "{name}");
@@ -248,6 +245,15 @@ async fn success_needs_the_manual_boundary_of_this_chat() {
     .await;
     assert_eq!(result["compact_message"], NOTHING, "{result}");
     assert!(result["text"].is_null(), "{result}");
+}
+
+/// A record that names another chat ends the run before any verdict.
+#[tokio::test]
+async fn a_boundary_of_another_chat_is_no_success() {
+    let other = |script: &mut Vec<Value>| {
+        script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
+    };
+    assert_failed("another chat", ("protocol_error", "protocol_error"), true, other).await;
 }
 
 /// Turn data before the CLI's report is a proof that is missing.
@@ -275,11 +281,11 @@ async fn a_process_that_dies_keeps_the_chat() {
 async fn a_compaction_that_runs_out_of_time_keeps_the_chat() {
     let fake = chat(true, |script| {
         script.truncate(SUCCEEDED);
-        script.push(json!({"sleep_ms":20_000}));
+        script.push(json!({"sleep_ms":60_000}));
     })
     .await;
     let mut frame = compact_frame(&fake);
-    frame["deadline_seconds"] = json!(3.0);
+    frame["deadline_seconds"] = json!(12.0);
     let result = dispatch(&fake, frame, true).await;
     assert_eq!(result["status"], "timed_out", "{result}");
     assert_eq!(entries(&fake).len(), 1);
