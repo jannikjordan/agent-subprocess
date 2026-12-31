@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.25.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Handle `auth_mismatch`, `credentials_refused` and `credit_exhausted` if you pass `ApiKeyAuth`.
+
+### Added
+
+- **API key:** Claude `prompt_only` runs take your own [API key](docs/reference/api-key.md).
+
 ## 0.24.0
 
 <!-- Generated from changes/ -->
