@@ -335,11 +335,13 @@ pub(super) async fn send_held(
     let writer = state.writer.clone();
     let turn = run_held(run, &mut held, (&command, cwd, gate), state, None, &readings, |held, line, state| {
         let writer = writer.clone();
-        held.record(
+        let reply = held.record(
             line,
             move || writer.event(RunEvent::Plain(EventKind::Started, None)),
             |line| run_record(state, line, stop, deadline),
-        )
+        );
+        compact::heard(state, held.released(), reply.as_ref().err());
+        reply
     });
     // A run with a key takes no usage guard, so the key's environment is whole.
     let exit = match key {
@@ -347,10 +349,11 @@ pub(super) async fn send_held(
         None => CHILD_ENVIRONMENT.scope(env, turn).await,
     };
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
-    // Only the command of `compact()` suspends a chat's entry.
-    if held.released() {
-        compact::sent(state);
-    }
+    let failed = match &exit {
+        Err(crate::base::failure::Error::Fail(failure)) => Some(failure),
+        _ => None,
+    };
+    compact::heard(state, held.released(), failed);
     if held.verified() {
         state.auth_source = Some(if key.is_some() { AuthSource::ApiKey } else { AuthSource::Subscription });
     }

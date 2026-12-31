@@ -275,6 +275,23 @@ async fn a_command_taken_as_a_prompt_is_said_so() {
     assert_eq!(result["error"]["message"], AS_TEXT, "{result}");
 }
 
+/// The contradiction counts although the deadline then decides the result.
+#[tokio::test]
+async fn a_contradiction_before_the_deadline_leaves_no_entry() {
+    let fake = chat(true, |script| {
+        script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
+        script.truncate(BOUNDARY + 1);
+        script.push(json!({"sleep_ms":60_000}));
+    })
+    .await;
+    let mut frame = compact_frame(&fake);
+    frame["deadline_seconds"] = json!(12.0);
+    let result = dispatch(&fake, frame, true).await;
+    assert_eq!(commands_sent(&fake), 1, "{result}");
+    assert_eq!(result["status"], "timed_out", "{result}");
+    assert!(entries(&fake).is_empty(), "{result}");
+}
+
 /// Turn data before the CLI's report is a proof that is missing.
 #[tokio::test]
 async fn an_answer_before_the_report_leaves_no_entry() {

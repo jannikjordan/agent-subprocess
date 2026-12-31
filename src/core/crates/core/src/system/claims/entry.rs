@@ -43,8 +43,8 @@ pub(crate) struct StartedChat {
     resumed: Option<String>,
     /// Its entry is taken away while something rewrites the chat.
     suspended: bool,
-    /// The CLI got what rewrites it.
-    command_sent: bool,
+    /// What was heard since the CLI got what rewrites it speaks against it.
+    unvouched: bool,
 }
 
 impl StartedChat {
@@ -69,7 +69,7 @@ impl StartedChat {
             mode: mode.to_owned(),
             resumed,
             suspended: false,
-            command_sent: false,
+            unvouched: false,
         })
     }
 
@@ -126,20 +126,19 @@ impl StartedChat {
         self.suspended
     }
 
-    pub(crate) fn command_sent(&mut self) {
-        self.command_sent = true;
+    /// Note a failure heard after the CLI got what rewrites the chat. A
+    /// contradiction or a missing proof is remembered here, because a stop or
+    /// the deadline that arrives with it can become the run's failure.
+    pub(crate) fn heard(&mut self, failure: &Failure) {
+        self.unvouched |= failure.contradicts_the_proof() || failure.code == "local_only_refused";
     }
 
     /// Write the entry of a suspended chat again, once every process of the run
     /// has ended. It says only that the chat began in the mode, and every
     /// resume proves itself again, so a stop, a timeout or a failed rewrite
-    /// keeps the chat. A contradiction or a missing proof after the command went
-    /// out does not; before that the CLI was sent nothing to contradict.
-    pub(crate) fn restore(&self, claim: &Claim, failure: Option<&Failure>) {
-        let unvouched = |failure: &Failure| {
-            failure.contradicts_the_proof() || failure.code == "local_only_refused"
-        };
-        if !(self.command_sent && failure.is_some_and(unvouched)) {
+    /// keeps the chat. What `heard` remembered does not.
+    pub(crate) fn restore(&self, claim: &Claim) {
+        if !self.unvouched {
             let _ = self.keep(claim);
         }
     }

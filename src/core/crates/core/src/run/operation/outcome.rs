@@ -127,10 +127,8 @@ impl RunOutcome {
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
-        // A process that did not end can still rewrite its chat.
-        let ended = cleanup.is_none();
-        let (claim, compacted) = claim_to_keep(self.chat.as_ref(), self.claim);
-        let release_error = Claim::release(claim).err();
+        // Before any return, and before the result, so that the next call finds no writer.
+        let release_error = release_claim(self.chat.as_ref(), self.claim, cleanup.is_none());
         if self.early_reported {
             return;
         }
@@ -168,11 +166,10 @@ impl RunOutcome {
         }
         // Nothing can fail the run from here on, so only now is its chat kept.
         let id = self.decoder.native_session_id.as_deref();
-        match (&self.chat, compacted) {
-            // Released before the result, so that the next call finds no writer.
-            (Some(chat), Some(claim)) if ended => chat.restore(&claim, error.as_ref()),
-            (Some(chat), None) if error.is_none() => chat.keep_new(id, stop, deadline),
-            _ => {}
+        if error.is_none()
+            && let Some(chat) = self.chat.as_ref().filter(|chat| !chat.suspended())
+        {
+            chat.keep_new(id, stop, deadline);
         }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -212,12 +209,17 @@ impl RunOutcome {
     }
 }
 
-/// A compacted chat keeps its writer claim until its entry is written again.
-/// Gives the claim to release now and the one to keep.
-fn claim_to_keep(chat: Option<&StartedChat>, claim: Option<Claim>) -> (Option<Claim>, Option<Claim>) {
-    match chat {
-        Some(chat) if chat.suspended() => (None, claim),
-        _ => (claim, None),
+/// Release the writer claim. A compacted chat gets its entry back under it
+/// first, unless a process that did not end can still rewrite it.
+fn release_claim(chat: Option<&StartedChat>, claim: Option<Claim>, ended: bool) -> Option<Failure> {
+    match (chat.filter(|chat| chat.suspended()), claim) {
+        (Some(chat), Some(claim)) => {
+            if ended {
+                chat.restore(&claim);
+            }
+            None
+        }
+        (_, claim) => Claim::release(claim).err(),
     }
 }
 
