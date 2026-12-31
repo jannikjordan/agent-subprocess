@@ -100,8 +100,8 @@ Before the thread opens, Codex reports the account folder it uses, its configura
 - The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
 - The update channel and the minimum version still apply. The library reads them from the person's `settings.json` and passes them on. A value it cannot read refuses the call, and so does a managed source that sets either.
 - `DISABLE_UPDATES` in the person's `env`, in a managed `env` or in the environment of the call
-  still blocks the update. The updater then answers as it does without the mode, and
-  `check_cli_update` says `updates_disabled` in `reason`.
+  reaches the updater, as without the mode, and `check_cli_update` says
+  `updates_disabled` in `reason`.
 - `DISABLE_AUTOUPDATER` and
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stop only background updates, so they are not passed on.
 - The person's settings are not changed.
