@@ -495,7 +495,7 @@ async fn usage_and_the_tool_inventory_work_with_a_key() {
 
 #[tokio::test]
 async fn a_stop_after_a_contradiction_keeps_the_sign_in_back() {
-    for (name, cancel, seconds) in [("cancel", Some(3), 18.0), ("timeout", None, 4.0)] {
+    for (name, cancel, seconds) in [("cancel", Some(2), 18.0), ("timeout", None, 3.0)] {
         let (fake, mut request) = keyed(|s| {
             let mut report = s.script[6].clone();
             report["send"]["apiKeySource"] = json!("none");
@@ -504,7 +504,21 @@ async fn a_stop_after_a_contradiction_keeps_the_sign_in_back() {
         });
         request.deadline_seconds = seconds;
         let cancel = cancel.map(Duration::from_secs);
-        let (result, output) = drive_stopping(&fake, request, LocalOnly::Off, cancel).await;
+        // The answering process is not cleaned up before the stop or the deadline.
+        let held = std::sync::Arc::new(tokio::sync::Notify::new());
+        let ended = std::cell::Cell::new(false);
+        let run = async {
+            let run = drive_stopping(&fake, request, LocalOnly::Off, cancel);
+            let out = process::TEST_UNCONFIRMED_CLEANUP.scope(("run", held.clone()), run).await;
+            ended.set(true);
+            out
+        };
+        let release = async {
+            tokio::time::sleep(cancel.unwrap_or(Duration::from_secs_f64(seconds)) + Duration::from_secs(1)).await;
+            assert!(!ended.get(), "{name}: the run did not wait for its clean-up");
+            held.notify_one();
+        };
+        let ((result, output), ()) = tokio::join!(run, release);
         assert_eq!(result["auth_source"], Value::Null, "{name}: {}", result["error"]["code"]);
         assert_eq!(result["error"]["code"], "auth_mismatch", "{name}: {}", result["error"]["code"]);
         assert_eq!(prompts(&fake), 1, "{name}");

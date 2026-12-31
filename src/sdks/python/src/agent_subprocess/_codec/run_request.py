@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .. import _protocol_tables
@@ -69,8 +69,10 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     return fields
 
 
-def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
-    """Encode a run."""
+def prepare_run(run_id: str, request: RunRequest, executable: object,
+                before_key: Callable[[], None] = lambda: None) -> bytes:
+    """Encode a run. `before_key` does whatever else has to read the application's
+    objects for this frame."""
     schema = request.output_schema
     prompt = request.prompt
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
@@ -109,6 +111,7 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
     if request.reports is not None:
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
+    before_key()
     # Last: what the application provides can take any time to read, and a call
     # that ends meanwhile has to leave no copy of the key behind.
     if isinstance(request.auth, ApiKeyAuth):
@@ -118,7 +121,7 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> bytes:
 
 def _add_key(line: bytes, auth: ApiKeyAuth) -> bytes:
     member = _encode({"auth": {"type": "api_key", "key": auth._key}})[1:-2]
-    if len(line) + len(member) <= MAX_OUTBOUND_FRAME_BYTES:
+    if len(line) + len(b",") + len(member) <= MAX_OUTBOUND_FRAME_BYTES:
         return line[:-2] + b"," + member + b"}\n"
     del member  # the traceback of the refusal keeps this function's names
     raise _bad_request(_protocol_tables.INPUT_MESSAGES["frame_limit"])
