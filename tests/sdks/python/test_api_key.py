@@ -40,16 +40,9 @@ NAMED = {"tokenSource": "none", "apiKeySource": "ANTHROPIC_API_KEY", "apiProvide
 VARIABLES = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"]
 
 
-def shows_key(value: object) -> bool:
-    """Whether a result or an event carries the key in any of its values;
-    their `repr` leaves texts out, so it says nothing."""
-    values = dataclasses.asdict(value) if dataclasses.is_dataclass(value) else value
-    return MARK in json.dumps(values, default=repr)
-
-
 def holds_key(root: object, apps: tuple = ()) -> bool:
-    """Whether any text or bytes reachable from `root` is the key, apart from
-    what belongs to the application (`apps`), modules, classes and the loop."""
+    """Whether any text or bytes reachable from `root`, such as a result or an
+    event, is the key, apart from what belongs to the application (`apps`), modules, classes and the loop."""
     seen, waiting = {id(value) for value in apps}, [root]
     while waiting:
         value = waiting.pop()
@@ -218,7 +211,7 @@ class _Runs(unittest.IsolatedAsyncioTestCase):
                 result = await session.wait()
         self.events = events
         for value in (result, *events):
-            self.assertFalse(shows_key(value), "a result or an event carries the key")
+            self.assertFalse(holds_key(value), "a result or an event carries the key")
         for text in (repr(session), *logs.output, *(str(vars(record)) for record in logs.records)):
             self.assertFalse(MARK in text, "a repr or a log carries the key")
         self.assert_isolated()
@@ -513,7 +506,7 @@ class Runs(_Runs):
                 result = await client.run(self.request(auth=ApiKeyAuth(value)))
                 self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"), result.error)
                 self.assertIn("printable ASCII", result.error.message)
-                self.assertFalse(shows_key(result), "the refusal repeats the key")
+                self.assertFalse(holds_key(result), "the refusal repeats the key")
         self.assertEqual(self.observed(), [])
 
     async def test_a_key_that_no_frame_can_hold_is_not_repeated(self):
@@ -522,7 +515,7 @@ class Runs(_Runs):
             with self.subTest(name):
                 result = await client.run(self.request(auth=ApiKeyAuth(value)))
                 self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"), result.error)
-                self.assertFalse(shows_key(result), "the refusal repeats the key")
+                self.assertFalse(holds_key(result), "the refusal repeats the key")
         self.assertEqual(self.observed(), [])
 
     async def test_local_calls_only_refuses_a_key_before_a_start(self):
