@@ -128,6 +128,10 @@ impl GuardedTurn {
 
     /// Watch for the compaction of the resumed `session`.
     pub(crate) fn compacting(mut self, session: &str) -> Self {
+        // The CLI runs a command only from plain text; as a content block the
+        // same words go to the model, which is why an ordinary prompt is one.
+        let command = crate::rules::compact::COMMAND.to_owned();
+        self.prompt = line(&super::codec::user(command, Some(session), &self.prompt_id));
         self.compaction = Some(Verdict::new(session));
         self
     }

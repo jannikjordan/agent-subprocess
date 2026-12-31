@@ -56,7 +56,7 @@ fn script(local_only: bool) -> Vec<Value> {
         reply("settings", settings),
         ask("mcp", "mcp_status"),
         reply("mcp", json!({"mcpServers":[]})),
-        json!({"expect":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"/compact"}]}},
+        json!({"expect":{"type":"user","message":{"role":"user","content":"/compact"}},
             "capture":{"prompt":"/uuid"}}),
         record("start", "status", json!({"status":"compacting"})),
         record("done", "status", json!({"compact_result":"success"})),
@@ -98,7 +98,7 @@ async fn compact(fake: &Fake, local_only: bool) -> Value {
 /// How often the command reached the CLI.
 fn commands_sent(fake: &Fake) -> usize {
     fake.observations().iter()
-        .filter(|row| row["received"]["message"]["content"][0]["text"] == "/compact")
+        .filter(|row| row["received"]["message"]["content"] == "/compact")
         .count()
 }
 

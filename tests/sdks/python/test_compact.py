@@ -47,7 +47,7 @@ def script(session: str, *, failed: bool = False, commands: list | None = None) 
                               "agents": [{"name": "general-purpose"}]}),
         *asked("get_settings", {"effective": FLAGS, "sources": [{"source": "flagSettings", "settings": FLAGS}]}),
         *asked("mcp_status", {"mcpServers": []}),
-        {"expect": {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "/compact"}]}},
+        {"expect": {"type": "user", "message": {"role": "user", "content": "/compact"}},
          "capture": {"prompt": "/uuid"}},
         reported("queued"), reported("started"),
         record("status", "start", status="compacting"), record("status", "done", **outcome), init, *boundary,
