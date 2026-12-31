@@ -100,7 +100,7 @@ There is no answer and no usage. It costs at least one model request of your pla
 - Claude only. Codex is refused with `unsupported_setting`: not offered yet. An older core is refused the same way and is sent nothing.
 - The CLI runs in a fresh process with every protection of a `prompt_only` run, except that this one launch takes the CLI's own commands. The core writes `/compact` itself. In every other run, `/compact` as a prompt stays blocked.
 - Before the command goes out, the CLI has to show that every command it offers is its own, that exactly one answers to `compact`, that only the library's flag settings are in force and that no MCP server is connected. Without local calls only, a machine with managed settings is therefore refused. A foreign command or skill refuses with `unsupported_setting`.
-- Success needs the CLI's record of a manual compaction of this chat, a clean end of the process and no stop. Context usage is never used to judge it.
+- Success needs the CLI's record of a manual compaction of this chat, a clean end of the process and no stop. Context usage is never used to judge it. Should a CLI answer the command as a prompt, the result fails and says that this cost a model request and that the text now stands in the chat.
 - While another run holds the chat, it returns `session_busy`, and the other way round.
 - Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
 - A cancel or the deadline ends the process and gives `cancelled` or `timed_out`. After that, and after a failure, it is open whether the chat was shortened. It can be continued. See [local calls only](local-only.md#resume) for the mode.

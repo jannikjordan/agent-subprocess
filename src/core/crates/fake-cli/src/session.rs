@@ -22,6 +22,7 @@
 //! `{"$template": name, ...}` (a recorded shape; the other keys are a JSON
 //! merge patch, RFC 7396, so `null` removes a key).
 
+use crate::command;
 use crate::scenario::Observer;
 use crate::stdio::{self, Stream};
 use crate::steps::{StepResult, common_step, count, status, stdout, wait_for_file, write_bytes};
@@ -265,8 +266,7 @@ fn optional(frame: &Value) -> bool {
 impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
-        // A step of only one of the two ways a command's input can go.
-        if step.get("as_command").and_then(Value::as_bool).is_some_and(|taken| taken != self.command_taken) {
+        if command::skips(step, self.command_taken) {
             return Ok(None);
         }
         if let Some(frame) = step.get("send") {
@@ -292,7 +292,7 @@ impl Session<'_> {
             let frame = self.expect(&pattern, exact, &defer, timeout(step)?)?;
             self.capture(step, &frame)?;
             if let Some(command) = step.get("command") {
-                self.take_command(command, &frame);
+                self.command_taken = command::take(command, &frame, &mut self.vars);
             }
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
@@ -317,14 +317,6 @@ impl Session<'_> {
             ));
         }
         Ok(None)
-    }
-
-    /// Claude Code runs a command only where the message's content is its plain
-    /// text; the same words as a content block go to the model, one turn.
-    fn take_command(&mut self, command: &Value, frame: &Value) {
-        self.command_taken = frame.pointer("/message/content") == Some(command);
-        let turns = u64::from(!self.command_taken);
-        self.vars.insert("turns".to_owned(), turns.into());
     }
 
     fn send(&mut self, step: &Map<String, Value>, frame: &str) -> Result<(), String> {
