@@ -105,15 +105,9 @@ impl StartedChat {
         let Ok(claim) = self.store.acquire(id, false, || Ok(())) else {
             return;
         };
-        self.keep_unless_stopped(&claim, stop, deadline);
-    }
-
-    /// Write the entry of the chat whose writer claim is held, unless a stop or
-    /// the deadline came first.
-    fn keep_unless_stopped(&self, claim: &Claim, stop: &Stop, deadline: Instant) {
         stop.with_reason(|reason| {
             if reason.is_none() && check_deadline(deadline).is_ok() {
-                let _ = self.keep(claim);
+                let _ = self.keep(&claim);
             }
         });
     }
