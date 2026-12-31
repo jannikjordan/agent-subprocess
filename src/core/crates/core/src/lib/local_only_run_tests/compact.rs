@@ -279,7 +279,7 @@ fn store(fake: &Fake) -> crate::system::claims::Store {
         .with_fixture_namespace(claims(fake))
 }
 
-async fn claim(store: &crate::system::claims::Store) -> Result<crate::system::claims::Claim, crate::base::failure::Fault> {
+async fn claim(store: &crate::system::claims::Store) -> crate::base::failure::Result<crate::system::claims::Claim> {
     let (_handle, stop) = process::stop_channel();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     store.claim(native::SESSION, true, &stop, deadline).await
