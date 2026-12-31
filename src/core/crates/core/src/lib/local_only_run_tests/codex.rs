@@ -460,7 +460,7 @@ async fn the_codex_thread_pins_features_by_dotted_keys_only() {
     let fake = host();
     let result = run(&fake, &Server::new(), json!({})).await;
     assert_eq!(result["status"], "succeeded", "{result}");
-    let config = sent(&fake, "thread/start")[0]["params"]["config"].clone();
+    let config = sent(&fake, "thread/start")[0]["config"].clone();
     assert_eq!(config["features.tool_suggest"], false, "{config}");
     assert!(config.get("features").is_none(), "{config}");
 }
