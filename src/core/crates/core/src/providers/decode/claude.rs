@@ -72,7 +72,11 @@ impl Decoder {
                 is_session_id(id) && expected.is_none_or(|expected| expected == id)
             }),
         };
-        if held { Ok(()) } else { Err(crate::system::claims::other_session()) }
+        if held {
+            return Ok(());
+        }
+        let other = crate::system::claims::other_session();
+        Err(if self.closed { other.contradicting() } else { other })
     }
 
     pub(super) fn restricted_tool_failure(
@@ -82,7 +86,7 @@ impl Decoder {
         reason: &'static str,
     ) -> Failure {
         if self.closed && !self.native_web_search {
-            return refused("This Claude run", message.trim_end_matches('.'));
+            return refused("This Claude run", message.trim_end_matches('.')).contradicting();
         }
         if !self.native_web_search {
             return Failure::new("permission_denied", message);

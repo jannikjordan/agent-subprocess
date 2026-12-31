@@ -470,12 +470,28 @@ async fn a_contradicted_resume_takes_the_entry_away() {
     let in_the_preflight: fn(&mut Vec<Value>) = |script| {
         script[3]["send"]["response"]["response"]["effective"]["disableAllHooks"] = json!(false);
     };
-    for change in [before_the_result, after_it, in_the_preflight] {
+    let unasked_tool: fn(&mut Vec<Value>) = |script| {
+        let message = json!({"content":[{"type":"tool_use", "id":"t1", "name":"Bash", "input":{}}]});
+        script.insert(8, json!({"send":{"type":"assistant", "message":message,
+            "session_id":native::SESSION}}));
+    };
+    let unknown_kind: fn(&mut Vec<Value>) =
+        |script| script.insert(8, json!({"send":{"type":"mystery"}}));
+    for change in [before_the_result, after_it, in_the_preflight, unasked_tool, unknown_kind] {
         let (fake, result) = resumed(json!({}), change).await;
         assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
         assert!(entries(&fake).is_empty(), "{result}");
         assert_refused_unstarted(&fake, json!({})).await;
     }
+}
+
+#[tokio::test]
+async fn a_resume_that_reports_another_session_takes_the_entry_away() {
+    let other: fn(&mut Vec<Value>) =
+        |script| script[7]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
+    let (fake, result) = resumed(json!({}), other).await;
+    assert_ne!(result["status"], "succeeded", "{result}");
+    assert!(entries(&fake).is_empty(), "{result}");
 }
 
 #[tokio::test]

@@ -89,6 +89,29 @@ async fn an_answer_before_its_request_is_written_ends_the_app_tools_start() {
     }
 }
 
+/// An app server nobody asked for contradicts the proof. One that fails does not.
+#[tokio::test]
+async fn only_what_claude_does_contradicts_the_proof_at_the_app_tools_start() {
+    for (name, status, contradicts) in [("other", "connected", true), ("synthetic", "failed", false)] {
+        let (mut guard, _keep) = guard();
+        let first = guard.begin();
+        answer(&mut guard, &first, initialize_reply()).unwrap();
+        let settings = guard.tick(false).unwrap().unwrap();
+        answer(&mut guard, &settings, settings_reply()).unwrap();
+        let asked = guard.tick(false).unwrap().unwrap();
+        let mut reported = server(status);
+        if contradicts {
+            reported["name"] = json!(name);
+        }
+        let body = json!({"mcpServers":[reported]});
+        let Some(crate::base::failure::Error::Fail(failure)) = answer(&mut guard, &asked, body).err()
+        else {
+            panic!("{name}: refusal");
+        };
+        assert_eq!(failure.contradicts_the_proof(), contradicts, "{name}: {failure:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_looser_answer_ends_the_app_tools_start() {
     for stage in ["initialize", "settings", "served_settings_state"] {

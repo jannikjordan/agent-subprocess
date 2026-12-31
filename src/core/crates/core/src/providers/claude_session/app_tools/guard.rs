@@ -156,8 +156,7 @@ impl<'a> Guard<'a> {
         match self.phase {
             Phase::Starting if now >= self.startup => {
                 self.proven_or_refused()?;
-                return Err(startup_unattested()
-                .into());
+                return Err(startup_unattested().into());
             }
             Phase::Prompted(by) if now >= by && !self.revoked => {
                 return Err(Failure::protocol(
@@ -290,7 +289,8 @@ impl<'a> Guard<'a> {
         {
             return Err(proof.refuse("Claude continued after its result").into());
         }
-        if self.relay(frame, replies)? {
+        let relayed = self.relay(frame, replies);
+        if self.reported(relayed)? {
             return Ok(Step::Settled);
         }
         if kind == "control_response" {
@@ -318,16 +318,21 @@ impl<'a> Guard<'a> {
             )
             .into());
         }
-        if kind == "system" && frame["subtype"] == "init" {
-            return self.open_turn(frame);
-        }
-        self.record(kind, frame, replies)
+        let judged = if kind == "system" && frame["subtype"] == "init" {
+            self.open_turn(frame)
+        } else {
+            self.record(kind, frame, replies)
+        };
+        self.reported(judged)
     }
 
     /// In a proven run, what Claude reports otherwise than asked contradicts the proof.
     fn reported<T>(&self, checked: Result<T>) -> Result<T> {
         checked.map_err(|error| match error {
-            Error::Fail(failure) if self.proof.is_some() => failure.contradicting().into(),
+            // A failure with a reason names the app server, not what Claude did.
+            Error::Fail(failure) if self.proof.is_some() && failure.reason().is_none() => {
+                failure.contradicting().into()
+            }
             error => error,
         })
     }
@@ -372,12 +377,12 @@ impl<'a> Guard<'a> {
         let inventory = ToolInventory::from_status(body)
             .ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
         let starting = self.phase == Phase::Starting;
-        let connected = status_matches(&inventory, self.config, !starting)?;
+        let connected = self.reported(status_matches(&inventory, self.config, !starting))?;
         // Claude can still omit or null the launch metadata of a pending server.
         if connected {
             let records = body["mcpServers"].as_array().into_iter().flatten();
             for (record, server) in records.zip(&inventory.mcp_servers) {
-                check_provenance(record, &server.name)?;
+                self.reported(check_provenance(record, &server.name))?;
                 self.whole_origin(complete_provenance(record))?;
             }
         }
