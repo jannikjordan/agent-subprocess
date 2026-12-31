@@ -117,7 +117,7 @@ impl Proof {
             "Claude did not report remote control as unavailable",
         )?;
         self.require(
-            personal_subscription(&reply["account"]),
+            names_a_personal_account(reply),
             "Claude did not report a personal subscription sign-in",
         )?;
         self.require(
@@ -149,7 +149,7 @@ impl Proof {
             "remote control is not locked",
         )?;
         self.require(
-            reply["served_settings_state"] == "ineligible",
+            rules_out_organization(reply),
             "organization settings may apply to this account",
         )
     }
@@ -197,6 +197,14 @@ impl Proof {
     }
 }
 
+/// Whether the reply to `get_settings` shows that no organization serves
+/// settings. This depends on the account.
+pub(crate) fn rules_out_organization(settings: &Value) -> bool {
+    settings["served_settings_state"] == "ineligible"
+}
+
+/// Whether the reply to `initialize` names a personal subscription.
+///
 /// The running process has to show a personal subscription itself. It reports
 /// no key or token source then, and its plan name is a display name.
 ///
@@ -204,7 +212,8 @@ impl Proof {
 /// status check before the start admits only Pro and Max by their fixed names.
 /// What protects a run whose account changed in between is the proof's
 /// `served_settings_state == "ineligible"`.
-fn personal_subscription(account: &Value) -> bool {
+pub(crate) fn names_a_personal_account(initialize: &Value) -> bool {
+    let account = &initialize["account"];
     let plan = account["subscriptionType"].as_str().filter(|plan| !plan.is_empty());
     let organization = |plan: &str| {
         let plan = plan.to_ascii_lowercase();

@@ -3,6 +3,8 @@
 
 use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::{HelpCache, Installation};
+use crate::providers::claude_session::closed_check;
+use crate::system::process::command;
 use crate::providers::Provider;
 use crate::run::operation::{base_launches, probe_directory};
 use crate::system::policy::LocalOnly;
@@ -61,10 +63,11 @@ impl Check {
     }
 }
 
-/// Whether `binary` declares every option the library launches it with. Only a
-/// missing one is `unfit`. Help that cannot be read, a refused start, a full
-/// disk, a stop or the deadline say nothing about the version. The account is
-/// not asked. Only an unsafe cleanup is an error.
+/// Whether `binary` declares every option the library launches it with and, for
+/// Claude with local calls only, shows without a prompt that it is closed. Only
+/// a missing option or a contradicted proof is `unfit`. Help that cannot be read, a refused start, a full
+/// disk, a stop, the deadline or the account say nothing about the version. Only
+/// an unsafe cleanup is an error.
 pub(crate) async fn fits(
     provider: Provider,
     binary: &Path,
@@ -83,14 +86,23 @@ pub(crate) async fn fits(
         let cache = HelpCache::default();
         let mut installation = Installation::new(provider, argv, cwd, stop, deadline, cache)
             .local_only(local_only);
-        let missing = installation.missing(&[&account, &run]).await?;
-        Ok::<_, Error>(missing.map(|problem| (problem, installation.unread_help)))
+        if let Some(problem) = installation.missing(&[&account, &run]).await? {
+            return Ok(Some((problem, installation.unread_help)));
+        }
+        if provider == Provider::Claude && local_only.is_on() {
+            let argv = command(&[binary.as_os_str().into()], run.argv());
+            closed_check::shows_closed(&argv, cwd, local_only, stop, deadline).await?;
+        }
+        Ok::<_, Error>(None)
     };
     Ok(match probed.await.map_err(Error::into_failure) {
         Ok(None) => Check::ok(),
         Ok(Some((problem, false))) => Check::new(Status::Unfit, "unsupported_setting", problem),
         Ok(Some((problem, true))) => Check::new(Status::Unproven, "provider_error", problem),
         Err(failure) if failure.code == "auth_cleanup_unsafe" => return Err(failure),
+        Err(failure) if failure.contradicts_the_proof() => {
+            Check::new(Status::Unfit, failure.code, failure.message)
+        }
         Err(failure) => Check::unproven(&failure),
     })
 }

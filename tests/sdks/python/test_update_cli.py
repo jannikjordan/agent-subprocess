@@ -16,6 +16,7 @@ from _binaries import needs_debug_core
 from _process_fixture import ProcessHandle
 from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import wait_for_path, wait_until
+from test_local_only_runs import INITIALIZE, answered, asked, settings
 from _update_fixture import VERSIONS, FakeInstall, official_directory
 from agent_subprocess import Client, VersionCheck
 from agent_subprocess._update import UpdateOperation
@@ -425,7 +426,10 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             "HTTPS_PROXY": "http://127.0.0.1:9"}))
         self.closed = Client(local_only=True)
         self.cli = self.official("claude")
-        self.cli.script("1.0.0", self.cli.stage("1.1.0"))
+        self.offer_next(_proof())
+
+    def offer_next(self, session):
+        self.cli.script("1.0.0", self.cli.stage("1.1.0", session=session))
 
     def own_settings(self, **values):
         (self.account / "settings.json").write_text(json.dumps({**self._PLANTED, **values}))
@@ -449,6 +453,41 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             self.assertEqual(call["env"]["PLANTED_VARIABLE"], None, call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_CRON"], "1", call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.account), call["argv"])
+
+    async def checked(self, session):
+        self.offer_next(session)
+        with self.on_path(self.cli.directory):
+            result = await self.closed.update_cli("claude")
+        self.assertEqual((result.outcome, result.error), ("updated", None), result)
+        return result.check
+
+    async def test_a_contradicted_proof_is_unfit(self):
+        loaded = {**INITIALIZE, "commands": [{"name": "planted"}]}
+        other = settings()
+        other["sources"].insert(0, {"source": "userSettings", "settings": {"hooks": {}}})
+        for name, session in (
+            ("own commands", _proof(initialize=loaded)),
+            ("another source", _proof(reply=other)),
+            ("a server", _proof(servers=[{"name": "planted"}])),
+            ("more activity", [*_proof(), {"send": {"type": "assistant"}}]),
+        ):
+            with self.subTest(name):
+                check = await self.checked(session)
+                self.assertEqual(check.status, "unfit", check)
+
+    async def test_an_account_or_a_broken_dialogue_is_unproven(self):
+        signed_out = {**INITIALIZE, "account": {}}
+        served = {**settings(), "served_settings_state": "loaded"}
+        for name, session in (
+            ("signed out", _proof(initialize=signed_out)),
+            ("organization settings", _proof(reply=served)),
+            ("no answer", [asked("initialize")]),
+            ("no clean end", [*_proof(), {"exit": 3}]),
+            ("not readable", [asked("initialize"), {"send_raw": "{"}]),
+        ):
+            with self.subTest(name):
+                check = await self.checked(session)
+                self.assertEqual(check.status, "unproven", check)
 
     async def test_check_asks_the_channel_of_the_person(self):
         self.own_settings(autoUpdatesChannel="stable")
@@ -490,6 +529,12 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             result = await self.closed.update_cli("claude")
         self.assertEqual(result.error.code, "local_only_refused", result)
         self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+
+
+def _proof(*, initialize=INITIALIZE, reply=None, servers=()):
+    """The dialogue of a version that shows it is closed, or does not."""
+    return [asked("initialize"), answered(initialize), asked("get_settings"), answered(reply or settings()),
+            asked("mcp_status"), answered({"mcpServers": list(servers)})]
 
 
 def _pause(*switch):

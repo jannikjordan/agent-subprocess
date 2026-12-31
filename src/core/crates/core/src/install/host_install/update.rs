@@ -2,7 +2,7 @@
 
 use crate::account::local_only::admit_start;
 use crate::system::policy::LocalOnly;
-use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
+use super::verify::{self, Context, Destination, destination_failure, stage_failure};
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
 use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
