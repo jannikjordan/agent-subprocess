@@ -7,6 +7,8 @@ print statuses, categories and the reported cost only.
 """
 
 import asyncio
+import dataclasses
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,8 +37,10 @@ class LiveApiKeyTest(unittest.IsolatedAsyncioTestCase):
             result = await Client().run(request)
         usage = result.usage_summary
         print(row, result.status, result.error and result.error.code, result.auth_source, usage)
-        self.assertEqual((result.status, result.auth_source, result.usage_windows), ("succeeded", "api_key", ()))
-        self.assertNotIn(read_key(), repr(result))
+        self.assertEqual((result.status, result.auth_source, result.usage_readings), ("succeeded", "api_key", ()))
+        # `repr` leaves texts out. The message is fixed: a failure must not print the key.
+        shown = json.dumps(dataclasses.asdict(result), default=repr)
+        self.assertFalse(read_key() in shown, "the result carries the key")
         return result
 
     async def test_a_persistent_run_and_its_resume(self):

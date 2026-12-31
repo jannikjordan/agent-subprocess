@@ -19,6 +19,8 @@ mod records;
 mod run;
 mod session;
 mod settle;
+mod secret;
+pub(crate) use secret::Secret;
 mod spawn;
 mod stop;
 #[cfg(test)]
@@ -51,7 +53,7 @@ pub(crate) use helpers::{with_auth_child, with_login_child, with_observed_child,
 use interact::interact;
 use options::argument_size_failure;
 pub(crate) use options::{
-    CHECK_RUN_ARGUMENTS, CHILD_ENVIRONMENT, InputGate, Prepared, RecordMode, Released,
+    CHECK_RUN_ARGUMENTS, CHILD_ENVIRONMENT, CHILD_SECRET, InputGate, Prepared, RecordMode, Released,
     map_argument_size_error, restricted_environment,
 };
 #[cfg(test)]

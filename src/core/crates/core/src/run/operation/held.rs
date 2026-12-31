@@ -325,8 +325,6 @@ pub(super) async fn send_held(
     let mut held = claude_session::guarded::GuardedTurn::new(hold, proof, &run.request.prompt);
     let env = if usage {
         claude_session::guarded::environment(restricted_environment())
-    } else if let Some(key) = key {
-        key.environment(restricted_environment())
     } else {
         restricted_environment()
     };
@@ -339,9 +337,15 @@ pub(super) async fn send_held(
             |line| run_record(state, line, stop, deadline),
         )
     });
-    let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
+    // A run with a key takes no usage guard, so the key's environment is whole.
+    let exit = match key {
+        Some(key) => key.holding(turn).await,
+        None => CHILD_ENVIRONMENT.scope(env, turn).await,
+    };
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
-    if held.verified() {
+    // A contradiction after the prompt takes the proven sign-in back.
+    let withdrawn = key.is_some() && exit.as_ref().is_err_and(|error| error.code() == Some("auth_mismatch"));
+    if held.verified() && !withdrawn {
         state.auth_source = Some(if key.is_some() { AuthSource::ApiKey } else { AuthSource::Subscription });
     }
     // A refusal that contradicts the proof stands as it is: it takes a resumed

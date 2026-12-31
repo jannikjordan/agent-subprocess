@@ -96,7 +96,7 @@ const RUN: &[Field] = &[
     payload("tool_inventory"),
     raw_payload("app_tools"),
     consent("system_prompt"),
-    consent("auth"),
+    raw_payload("auth"),
     payload(REMOVED_ATTESTATION),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),

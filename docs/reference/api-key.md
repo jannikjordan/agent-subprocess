@@ -24,7 +24,8 @@ The default, `auth="subscription"`, is unchanged.
 | [Local calls only](local-only.md) | Refused |
 
 A refusal comes before any process starts. `feature_status` answers for the same
-table under the name `api_key_auth`.
+table under the name `api_key_auth`. It does not check a key: that happens at
+the start of a run.
 
 A resume has to name `auth` again. Without it the run uses the plan.
 
@@ -37,7 +38,12 @@ A resume has to name `auth` again. Without it the run uses the plan.
 - `repr` shows no key and `ApiKeyAuth` cannot be pickled.
 - The key goes to the core on its standard input, then into the environment of
   Claude's status check and of the one process that answers. It goes into no
-  argument, file, event, result, log or error of the library.
+  argument, file, event, result, log or error of the library, and the SDK drops
+  its own copy once the request is written. No raw frame of such a run is traced.
+- Other processes of the same user can read the environment of Claude Code.
+- Where the output of the CLI repeats the exact key, the core puts
+  `[key removed]` in its place. It does not filter a key split over several
+  `answer_delta` events, or one shorter than 16 bytes.
 - Claude Code gets `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1` beside the key.
   `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is not set: it changes the permission mode,
   and a `prompt_only` run starts nothing that could read the key.
@@ -49,12 +55,17 @@ A resume has to name `auth` again. Without it the run uses the plan.
 
 The status check and the answering process both have to name the key and the
 first party provider, with no token and no plan beside it. Otherwise the run
-ends `auth_mismatch` and no prompt is sent.
+ends `auth_mismatch` and no prompt is sent. A plan that is also signed in on the
+computer does not stand in the way: Claude Code names no plan once it uses the
+key.
+
+If what the CLI reports after the prompt no longer fits the proof, the run ends
+`auth_mismatch` as well and `auth_source` is empty.
 
 ## Results
 
 - `auth_source` is `api_key`.
-- `usage_windows` stays empty. Tokens and cost are what Claude reports.
+- `usage_readings` stays empty. Tokens and cost are what Claude reports.
 
 | Code | Claude reported | What to do |
 | --- | --- | --- |

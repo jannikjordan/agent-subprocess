@@ -4,21 +4,26 @@ use serde_json::json;
 /// Made up, so that a test can look for it.
 const KEY: &str = "made-up-api-key-that-must-not-show";
 
+/// The member as a frame carries it: its JSON text.
+fn member(text: &str) -> RunAuth {
+    RunAuth::read(Some(&Value::from(text)))
+}
+
 fn auth() -> RunAuth {
-    RunAuth::read(Some(&json!({"type":"api_key", "key":KEY})))
+    member(&json!({"type":"api_key", "key":KEY}).to_string())
 }
 
 #[test]
 fn a_key_has_no_text_form() {
     let printed = format!("{:?} {:#?}", auth(), auth());
-    assert!(!printed.contains("made-up-api-key"), "{printed}");
+    assert!(!printed.contains("made-up-api-key"), "a text form carries the key");
 }
 
 #[test]
 fn only_one_line_of_printable_ascii_is_a_key() {
     assert!(auth().key().is_some());
     assert!(matches!(RunAuth::read(None), RunAuth::Subscription));
-    for member in [
+    for (case, member) in [
         json!(null),
         json!("api_key"),
         json!({"type":"api_key"}),
@@ -34,8 +39,15 @@ fn only_one_line_of_printable_ascii_is_a_key() {
         json!({"type":"api_key", "key":"ümlaut"}),
         json!({"type":"api_key", "key":"k".repeat(MAX_KEY_BYTES + 1)}),
         json!({"type":"api_key", "key":7}),
+    ].into_iter().enumerate() {
+        let read = self::member(&member.to_string());
+        assert!(matches!(read, RunAuth::Unreadable), "case {case}");
+    }
+    for repeated in [
+        format!(r#"{{"type":"bedrock","type":"api_key","key":"{KEY}"}}"#),
+        format!(r#"{{"type":"api_key","key":"another","key":"{KEY}"}}"#),
     ] {
-        assert!(matches!(RunAuth::read(Some(&member)), RunAuth::Unreadable), "{member}");
+        assert!(matches!(self::member(&repeated), RunAuth::Unreadable), "a repeated member");
     }
 }
 
@@ -48,11 +60,8 @@ fn the_environment_holds_the_key_once_beside_its_guards() {
     ];
     let env = auth().key().unwrap().environment(base);
     let pairs: Vec<_> = env.iter().map(|(name, value)| (name.to_str().unwrap(), value.to_str().unwrap())).collect();
-    assert_eq!(pairs, [
-        ("HOME", "/home/user"),
-        ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
-        (VARIABLE, KEY),
-    ]);
+    let expected = [("HOME", "/home/user"), ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"), (VARIABLE, KEY)];
+    assert!(pairs == expected, "another environment");
 }
 
 #[test]
@@ -60,7 +69,7 @@ fn nothing_beside_the_key_may_be_named() {
     let status = json!({"loggedIn":true, "authMethod":"api_key", "apiProvider":"firstParty",
         "apiKeySource":VARIABLE});
     let account = json!({"tokenSource":"none", "apiKeySource":VARIABLE, "apiProvider":"firstParty"});
-    assert!(status_names_the_key(status.as_object().unwrap()));
+    assert!(status_names_the_key(&status));
     assert!(account_names_the_key(&account));
     for (field, value) in [
         ("apiKeySource", json!("apiKeyHelper")),
@@ -68,11 +77,17 @@ fn nothing_beside_the_key_may_be_named() {
         ("apiProvider", json!("bedrock")),
         ("apiProvider", json!(null)),
         ("tokenSource", json!("ANTHROPIC_AUTH_TOKEN")),
+        ("tokenSource", json!("claude.ai")),
+        ("tokenSource", json!(null)),
         ("subscriptionType", json!("Claude Max")),
+        ("subscriptionType", json!(null)),
+        ("planTier", json!("max")),
     ] {
-        let mut account = account.clone();
-        account[field] = value;
-        assert!(!account_names_the_key(&account), "{field}");
+        for record in [&account, &status] {
+            let mut record = record.clone();
+            record[field] = value.clone();
+            assert!(!account_names_the_key(&record), "{field}");
+        }
     }
     for (field, value) in [
         ("loggedIn", json!(false)),
@@ -82,6 +97,24 @@ fn nothing_beside_the_key_may_be_named() {
     ] {
         let mut status = status.clone();
         status[field] = value;
-        assert!(!status_names_the_key(status.as_object().unwrap()), "{field}");
+        assert!(!status_names_the_key(&status), "{field}");
     }
+}
+
+#[test]
+fn output_loses_a_key_of_a_usable_length_only() {
+    let key = auth();
+    let secret = key.key().unwrap().secret();
+    let text = format!("a {KEY} b {KEY}");
+    assert!(*secret.mask(text.as_bytes()) == *b"a [key removed] b [key removed]", "the key is left");
+    // A kept start of a stream can end inside the key.
+    let mut sample = vec![b'x'; 64 * 1024 - 10];
+    sample.extend_from_slice(&KEY.as_bytes()[..10]);
+    assert!(!secret.mask_sample(sample).windows(7).any(|window| window == b"made-up"));
+    let quoted = r#"made-up-"quoted"-key"#;
+    let record = json!({"result":quoted}).to_string();
+    let secret = ApiKey::read(quoted).unwrap().secret();
+    assert_eq!(&*secret.mask(record.as_bytes()), br#"{"result":"[key removed]"}"#);
+    let short = ApiKey::read("short-made-up-k").unwrap().secret();
+    assert_eq!(&*short.mask(b"short-made-up-k"), b"short-made-up-k");
 }

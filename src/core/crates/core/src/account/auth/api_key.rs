@@ -2,12 +2,20 @@
 //! run frame and leaves the core only in the environment of the status check and
 //! of the one inference process.
 
+use crate::account::auth::guard::strict_record;
 use crate::base::failure::Failure;
-use serde_json::{Map, Value};
+use crate::system::process::{CHILD_ENVIRONMENT, CHILD_SECRET, Secret};
+use serde_json::Value;
 use std::ffi::OsString;
+use std::future::Future;
 
 /// Longer than any key in use, far below what an environment takes.
 const MAX_KEY_BYTES: usize = 4096;
+/// The JSON text of `auth`, with every byte of the longest key escaped.
+const MAX_MEMBER_BYTES: usize = 8 * MAX_KEY_BYTES;
+/// Shorter text is no key in use, and taking it out of output could damage a
+/// record that only happens to hold the same letters.
+const MIN_MASKED_BYTES: usize = 16;
 /// The variable Claude Code reads a key from, and the name it reports for it.
 const VARIABLE: &str = "ANTHROPIC_API_KEY";
 /// Set beside the key: Claude Code takes no provider setting from a settings
@@ -33,6 +41,17 @@ impl ApiKey {
             .then(|| Self(text.to_owned()))
     }
 
+    /// Run `work` so that its processes get the key and their output loses it
+    /// again before anything reads it.
+    pub(crate) fn holding<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
+        let env = self.environment(crate::system::process::restricted_environment());
+        CHILD_SECRET.scope(self.secret(), CHILD_ENVIRONMENT.scope(env, work))
+    }
+
+    fn secret(&self) -> Secret {
+        Secret::new(Some(self.0.as_str()).filter(|key| key.len() >= MIN_MASKED_BYTES))
+    }
+
     /// The environment of a process that may hold the key.
     pub(crate) fn environment(&self, mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
         env.retain(|(name, _)| {
@@ -55,13 +74,17 @@ pub(crate) enum RunAuth {
 }
 
 impl RunAuth {
-    /// Read the `auth` member of a run frame.
+    /// Read the `auth` member of a run frame, given as its JSON text so that a
+    /// repeated member inside it is seen.
     pub(crate) fn read(member: Option<&Value>) -> Self {
         let Some(member) = member else {
             return Self::Subscription;
         };
         member
-            .as_object()
+            .as_str()
+            .and_then(|text| strict_record(text.as_bytes(), MAX_MEMBER_BYTES).ok())
+            .as_ref()
+            .and_then(Value::as_object)
             .filter(|members| members.len() == 2 && members.get("type") == Some(&Value::from("api_key")))
             .and_then(|members| members.get("key")?.as_str())
             .and_then(ApiKey::read)
@@ -82,26 +105,26 @@ impl RunAuth {
 
 /// Whether an account status names the key and the first party provider, and
 /// nothing that would be used beside or instead of it.
-pub(crate) fn status_names_the_key(status: &Map<String, Value>) -> bool {
-    let text = |name: &str| status.get(name).and_then(Value::as_str);
-    status.get("loggedIn") == Some(&Value::Bool(true))
-        && text("authMethod") == Some("api_key")
-        && text("apiProvider") == Some("firstParty")
-        && text("apiKeySource") == Some(VARIABLE)
+pub(crate) fn status_names_the_key(status: &Value) -> bool {
+    status["loggedIn"] == true
+        && status["authMethod"] == "api_key"
+        && account_names_the_key(status)
 }
 
-/// Whether the `account` of an `initialize` answer names the key and the first
-/// party provider, with no plan and no token beside it.
+/// Whether a record of the CLI (the `account` of an `initialize` answer or an
+/// account status) names the key and the first party provider, with no plan and
+/// no other token beside it. A sign-in that is merely stored is not named once
+/// the key is used.
 pub(crate) fn account_names_the_key(account: &Value) -> bool {
-    account["apiKeySource"] == VARIABLE
-        && account["apiProvider"] == "firstParty"
-        && account.get("tokenSource").is_none_or(|token| token == "none")
-        && account.get("subscriptionType").is_none()
+    report_names_the_key(account) && account["apiProvider"] == "firstParty"
 }
 
-/// Whether a `system/init` report names the key.
+/// Whether a record, such as a `system/init` report, names the key and no plan
+/// or other token.
 pub(crate) fn report_names_the_key(report: &Value) -> bool {
     report["apiKeySource"] == VARIABLE
+        && report.get("tokenSource").is_none_or(|token| token == "none")
+        && ["subscriptionType", "planTier"].iter().all(|plan| report.get(plan).is_none())
 }
 
 /// Claude Code did not say that it would use the key.
