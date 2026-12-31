@@ -194,6 +194,8 @@ pub struct Installation<'a> {
     pub argv: Vec<OsString>,
     /// Why the candidate is unsupported, None when it is compatible.
     pub problem: Option<String>,
+    /// The last problem was help that could not be read, not a missing part.
+    pub(crate) unread_help: bool,
     provider: Provider,
     cwd: &'a Path,
     stop: &'a Stop,
@@ -216,6 +218,7 @@ impl<'a> Installation<'a> {
             argv,
             // Incompatible until checked.
             problem: Some("The CLI was not checked.".to_owned()),
+            unread_help: false,
             provider,
             cwd,
             stop,
@@ -254,6 +257,7 @@ impl<'a> Installation<'a> {
             let scope = required.scope;
             let probe = self.help.probe(&self.argv, scope);
             let Some(help) = probe.get_or_try_init(|| self.read_help(scope)).await? else {
+                self.unread_help = true;
                 return Ok(Some("The CLI did not report readable help.".to_owned()));
             };
             if required
@@ -318,6 +322,26 @@ impl<'a> Installation<'a> {
             provider: self.provider,
             output: self.probe_version(VersionPolicy::Optional).await?,
         })
+    }
+
+    /// Ask the binary for its version within the probe's own time. None: it ran
+    /// and named none, or did not answer in all of that time. Whatever kept it
+    /// from being asked, a refused start or the operation's own deadline, is
+    /// an error.
+    pub(crate) async fn start_version(&self) -> Result<Option<String>> {
+        let own = Instant::now() + VERSION_TIME;
+        let args = ["--version".to_owned()];
+        let deadline = self.deadline.min(own);
+        match self.capture(&args, MAX_VERSION_BYTES, deadline).await {
+            Ok(output) => {
+                let output = output.unwrap_or_default();
+                Ok(inventory_version(self.provider, &output).map(str::to_owned))
+            }
+            Err(error) if error.code() == Some("timeout") && own < self.deadline && !self.stop.is_set() => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Keep auth metadata and qualification tied to one required version probe.
@@ -558,6 +582,27 @@ impl<'a> Installation<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_probes_own_time_counts_as_a_silent_start() {
+        let root = crate::system::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::system::process::stop_channel();
+        let asked = async |remaining: u64, answer: fn() -> Result<Option<Vec<u8>>>| {
+            let deadline = Instant::now() + Duration::from_secs(remaining);
+            let argv = vec!["fake".into()];
+            let cache = HelpCache::default();
+            let installation =
+                Installation::new(Provider::Codex, argv, root.path(), &stop, deadline, cache);
+            let capture: Box<dyn Fn(Instant) -> Result<Option<Vec<u8>>>> = Box::new(move |_| answer());
+            VERSION_CAPTURE.scope(capture, installation.start_version()).await
+        };
+        let timeout = || Err(Failure::timeout().into());
+        assert_eq!(asked(60, timeout).await.unwrap(), None, "the probe's own time");
+        assert_eq!(asked(1, timeout).await.unwrap_err().code(), Some("timeout"));
+        let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        assert!(asked(60, refused).await.is_err(), "a refused start says nothing about the binary");
+        assert_eq!(asked(60, || Ok(None)).await.unwrap(), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn version_probe_policy_and_failed_cache() {

@@ -247,9 +247,57 @@ class UpdateLayoutTest(UpdateHostFixture):
                 with self.on_path(cli.directory):
                     result = await asyncio.wait_for(
                         self.client.update_cli(provider, deadline_seconds=10), 30)
-                self.assertEqual(result.outcome, "updated", result)
+                # Without `check` this is the result of an update that worked.
+                self.assertEqual((result.outcome, result.error), ("updated", None), result)
                 self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
                 self.assertEqual(result.after.version, VERSIONS[provider].format("1.1.0"))
+
+    async def test_help_that_cannot_be_read_is_unproven(self):
+        # What a full disk or a missing permission looks like: the help probe fails.
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider):
+                cli = self.official(provider)
+                cli.script("1.0.0", cli.stage("1.1.0", help={"exit_code": 1}))
+                with self.on_path(cli.directory):
+                    result = await self.client.update_cli(provider)
+                self.assertEqual((result.outcome, result.error), ("updated", None), result)
+                self.assertEqual((result.check.status, result.check.code), ("unproven", "provider_error"), result)
+
+    async def test_the_account_does_not_decide_about_a_version(self):
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider):
+                cli = self.official(provider)
+                cli.script("1.0.0", cli.stage("1.1.0"))
+                with self.on_path(cli.directory):
+                    result = await self.client.update_cli(provider)
+                self.assertEqual(result.check, VersionCheck("ok"), result)
+                asked = [call["argv"] for call in cli.calls()]
+                self.assertFalse([argv for argv in asked if argv[-1] not in ("--version", "--help", "update")])
+
+    @skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    async def test_a_version_that_does_not_start_beside_a_silent_old_one_is_unproven(self):
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider):
+                releases = official_directory(self.home, provider).parent
+                if provider == "codex":
+                    releases = releases.parent
+                old = FakeInstall(releases / "old", provider, "1.0.0")
+                new = FakeInstall(releases / "new", provider, None)
+                launchers = self.root / f"{provider}-silent"
+                launchers.mkdir()
+                link = launchers / old.binary.name
+                link.symlink_to(old.binary)
+                # The update also silences the old version.
+                old.script("1.0.0", old.stage(None))
+                with self.on_path(launchers), self.held("update-verify") as gate:
+                    task = asyncio.create_task(self.client.update_cli(provider))
+                    await self.reach(gate)
+                    link.unlink()
+                    link.symlink_to(new.binary)
+                    (gate / "resume").touch()
+                    result = await task
+                self.assertEqual((result.outcome, result.error, result.after), ("updated", None, None), result)
+                self.assertEqual(result.check.status, "unproven", result)
 
     async def test_a_caller_that_does_not_ask_gets_the_earlier_answer(self):
         frame = UpdateOperation.frame

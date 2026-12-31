@@ -95,7 +95,12 @@ before the first prompt and no proof that a run succeeds. The sign-in is not par
 | `unproven` | It could not be checked, for example because the deadline or a probe ran out | Call `list_providers` later |
 
 - `check.code` and `check.message` say why the status is not `ok`.
-- `unfit` for a silent version means two tries got no answer.
+- `unfit` means a missing option, a launcher that is gone, or two starts that named no version
+  while the version before had started. Where the old file is still there, it is asked again.
+  If it is silent too, the status is `unproven`.
+- The account, the network, a full disk, a missing permission or a stop never give `unfit`.
+- A new version that the system refuses to start, or that the deadline cut off, has no
+  version to report. The call then fails as it did before, without `check`.
 - `after` is `None` when there is no version to name. `outcome` is still `updated`, or `unchanged` for the same file.
 - `check` looks at the file that `after` names. A file that changes during the check gives `installer_verification_failed`.
 - The library restores nothing. `before` names the version from before the update. The vendor may remove that file later.

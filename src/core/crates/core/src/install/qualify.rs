@@ -1,11 +1,14 @@
 //! Whether an installed version starts and fits the library. It is a check
 //! before the first prompt: nothing is sent to a model.
 
-use crate::base::failure::Failure;
+use crate::base::failure::{Error, Failure, os_failure};
+use crate::install::compat::{HelpCache, Installation};
 use crate::providers::Provider;
+use crate::run::operation::{base_launches, probe_directory};
 use crate::system::policy::LocalOnly;
 use crate::system::process::Stop;
 use serde::Serialize;
+use std::path::Path;
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -45,6 +48,12 @@ impl Check {
         Self::new(Status::Unfit, "cli_missing", "The update left no executable behind.")
     }
 
+    /// Neither version starts, so something else than the version is in the way.
+    pub(crate) fn nothing_starts() -> Self {
+        let message = "Neither the new version nor the one before it started.";
+        Self::new(Status::Unproven, "provider_error", message)
+    }
+
     /// Two probes under the conditions of the old version got no version.
     pub(crate) fn no_start() -> Self {
         let message = "The new version did not start or reported no version.";
@@ -52,33 +61,36 @@ impl Check {
     }
 }
 
-/// Whether `executable` declares every option the library launches it with. Only a
-/// missing one is `unfit`: a probe that was stopped or ran out of time, or an
-/// account that cannot be read, says nothing about the version. Only an unsafe
-/// cleanup is an error.
+/// Whether `binary` declares every option the library launches it with. Only a
+/// missing one is `unfit`. Help that cannot be read, a refused start, a full
+/// disk, a stop or the deadline say nothing about the version. The account is
+/// not asked. Only an unsafe cleanup is an error.
 pub(crate) async fn fits(
     provider: Provider,
-    executable: String,
+    binary: &Path,
     local_only: LocalOnly,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Check, Failure> {
-    let info = crate::run::operation::provider_info_with_models(
-        provider,
-        Some(std::slice::from_ref(&executable)),
-        (false, false, local_only),
-        None,
-        stop,
-        deadline,
-    )
-    .await;
-    match info.error {
-        Some(error) if error.code == "auth_cleanup_unsafe" => Err(error),
-        _ if info.compatible => Ok(Check::ok()),
-        Some(error) if error.code == "unsupported_setting" => {
-            Ok(Check::new(Status::Unfit, error.code, error.message))
-        }
-        Some(error) => Ok(Check::unproven(&error)),
-        None => Ok(Check::unproven(&Failure::cli_missing())),
-    }
+    let folder = match probe_directory(provider) {
+        Ok(folder) => folder,
+        Err(error) => return Ok(Check::unproven(&os_failure(&error))),
+    };
+    let cwd = folder.path();
+    let probed = async {
+        let (account, run) = base_launches(provider, cwd, local_only)?;
+        let argv = vec![binary.as_os_str().into()];
+        let cache = HelpCache::default();
+        let mut installation = Installation::new(provider, argv, cwd, stop, deadline, cache)
+            .local_only(local_only);
+        let missing = installation.missing(&[&account, &run]).await?;
+        Ok::<_, Error>(missing.map(|problem| (problem, installation.unread_help)))
+    };
+    Ok(match probed.await.map_err(Error::into_failure) {
+        Ok(None) => Check::ok(),
+        Ok(Some((problem, false))) => Check::new(Status::Unfit, "unsupported_setting", problem),
+        Ok(Some((problem, true))) => Check::new(Status::Unproven, "provider_error", problem),
+        Err(failure) if failure.code == "auth_cleanup_unsafe" => return Err(failure),
+        Err(failure) => Check::unproven(&failure),
+    })
 }

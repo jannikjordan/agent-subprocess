@@ -5,7 +5,7 @@ use super::verify::{self, Context, Destination, destination_failure, failure, st
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
 use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
-use crate::base::failure::Failure;
+use crate::base::failure::{Error, Failure};
 use crate::system::platform::{self, Environment, TemporaryDirectory};
 use crate::system::process::{self, Spec, Stop};
 use crate::providers::Provider;
@@ -289,11 +289,28 @@ impl Operation<'_> {
 
     /// The version banner of one binary, None when it reports none.
     async fn version(&self, binary: &Path) -> Result<Option<String>, Failure> {
+        self.probe(binary, async |installation| {
+            installation.version_facts().await.map(|facts| facts.version())
+        })
+        .await
+    }
+
+    /// Like [`Self::version`], but a binary that could not be asked is an error.
+    async fn start_version(&self, binary: &Path) -> Result<Option<String>, Failure> {
+        self.probe(binary, async |installation| installation.start_version().await)
+            .await
+    }
+
+    async fn probe(
+        &self,
+        binary: &Path,
+        ask: impl AsyncFnOnce(Installation<'_>) -> crate::base::failure::Result<Option<String>>,
+    ) -> Result<Option<String>, Failure> {
         let provider = self.provider;
         let make = move || operation::probe_directory(provider);
         let removal = "update-probe-removal";
         self.in_folder(removal, destination_failure, make, async |folder| {
-            let version = Installation::new(
+            let installation = Installation::new(
                 self.provider,
                 vec![binary.as_os_str().into()],
                 folder,
@@ -301,10 +318,8 @@ impl Operation<'_> {
                 self.deadline,
                 HelpCache::default(),
             )
-            .version_facts()
-            .await
-            .map(|facts| facts.version())
-            .map_err(|error| error.into_failure());
+            .local_only(self.local_only);
+            let version = ask(installation).await.map_err(Error::into_failure);
             process::settle_orphans(self.deadline).await?;
             // A probe that was stopped says nothing about the binary.
             self.check_running()?;
@@ -407,12 +422,9 @@ impl Operation<'_> {
     }
 }
 
-fn text(binary: &Path) -> Result<&str, Failure> {
-    binary.to_str().ok_or_else(destination_failure)
-}
-
 fn artifact(binary: &Path, version: &str) -> Result<Value, Failure> {
-    Ok(json!({"executable": text(binary)?, "version": version}))
+    let executable = binary.to_str().ok_or_else(destination_failure)?;
+    Ok(json!({"executable": executable, "version": version}))
 }
 
 /// The core's environment, with the settings that apply to an update only.

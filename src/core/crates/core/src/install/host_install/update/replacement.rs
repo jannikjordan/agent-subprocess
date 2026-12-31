@@ -2,7 +2,7 @@
 
 use super::super::super::qualify::{self, Check};
 use super::super::verify::{Artifact, Context, Destination, destination_failure, failure, stage_failure};
-use super::{Operation, artifact, text};
+use super::{Operation, artifact};
 use crate::base::failure::Failure;
 use crate::system::process;
 use serde_json::{Value, json};
@@ -20,14 +20,18 @@ impl Operation<'_> {
         result: &mut Value,
     ) -> Result<(), Failure> {
         let Some(after) = self.replacement(destination, ctx).await? else {
-            return unfit(result, "updated", Check::gone());
+            return settle(result, "updated", Check::gone());
         };
         let Some(version) = self.installed_version(&after.binary).await? else {
             if !self.version_check {
                 return Err(destination_failure());
             }
             let outcome = if after == *bound { "unchanged" } else { "updated" };
-            return unfit(result, outcome, Check::no_start());
+            let check = match self.starts_beside(bound, &after).await? {
+                true => Check::no_start(),
+                false => Check::nothing_starts(),
+            };
+            return settle(result, outcome, check);
         };
         let check = match self.version_check {
             true => Some(self.fits(&after.binary).await?),
@@ -88,27 +92,41 @@ impl Operation<'_> {
     /// a silent binary broken.
     async fn installed_version(&self, binary: &Path) -> Result<Option<String>, Failure> {
         let interrupted = |error| stage_failure(error, destination_failure());
-        let version = self.version(binary).await.map_err(interrupted)?;
-        if version.is_some() || !self.version_check {
-            return Ok(version);
+        if !self.version_check {
+            return self.version(binary).await.map_err(interrupted);
         }
-        self.version(binary).await.map_err(interrupted)
+        let version = self.start_version(binary).await.map_err(interrupted)?;
+        match version {
+            Some(version) => Ok(Some(version)),
+            None => self.start_version(binary).await.map_err(interrupted),
+        }
+    }
+
+    /// Whether the version before still starts, asked again where the update
+    /// left its file in place. Without that file its earlier start counts.
+    async fn starts_beside(&self, bound: &Artifact, after: &Artifact) -> Result<bool, Failure> {
+        if bound.binary == after.binary || !bound.binary.is_file() {
+            return Ok(true);
+        }
+        match self.start_version(&bound.binary).await {
+            Err(error) if error.code == "auth_cleanup_unsafe" => Err(error),
+            version => Ok(version.is_ok_and(|version| version.is_some())),
+        }
     }
 
     /// The options check gets half of the time that is left, so that the
     /// selection can still be read when it does not finish.
     async fn fits(&self, binary: &Path) -> Result<Check, Failure> {
-        let executable = text(binary)?.to_owned();
         let now = Instant::now();
         let deadline = now + self.deadline.saturating_duration_since(now) / 2;
-        let check = qualify::fits(self.provider, executable, self.local_only, self.stop, deadline).await?;
+        let check = qualify::fits(self.provider, binary, self.local_only, self.stop, deadline).await?;
         process::settle_orphans(self.deadline).await?;
         Ok(check)
     }
 }
 
 /// The result of an update that left no version to name.
-fn unfit(result: &mut Value, outcome: &str, check: Check) -> Result<(), Failure> {
+fn settle(result: &mut Value, outcome: &str, check: Check) -> Result<(), Failure> {
     result["outcome"] = json!(outcome);
     result["check"] = json!(check);
     Ok(())
