@@ -312,7 +312,7 @@ pub(crate) async fn run(
         decoder: Decoder::new(request.provider, permissions)
             .persistent(request.persistent, request.resume_session_id.as_deref()).one_session(local_only != LocalOnly::Off)
             .collect_usage(request.run_usage)
-            .expect_max_turns(request.max_turns),
+            .expect_max_turns(request.max_turns).with_api_key(request.auth.key().is_some()),
         answer_bytes: 0,
         partial_text: request.max_turns.map(|_| String::new()),
         inventory_events: request.inventory_events,
@@ -1562,6 +1562,7 @@ mod schema_tests {
             ]),
             persistent: session != Session::Ephemeral,
             resume_session_id: match session { Session::Resume(id) => Some(id.to_owned()), _ => None },
+            auth: Default::default(),
             selector_failure: None,
             native_web_search: WIRE_NATIVE_SEARCH.try_with(|_| ()).is_ok(),
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),

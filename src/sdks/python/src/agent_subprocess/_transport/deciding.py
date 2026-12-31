@@ -89,6 +89,9 @@ class Deciding:
     def _settle(self, finished: Finished, at: str) -> None:
         if self._trace is not None:
             self._trace.record("settle", at=at, alive=not self._reaped())
+        # Nothing is written after this, and an unsent request may hold a key.
+        self._operation.forget_key()
+        self._request = None
         self._settled.set_result(finished)
         self.flow_changed()
         if self._on_settled is not None:

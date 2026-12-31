@@ -189,6 +189,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         a = entry(bits=(*BITS, "turn_usage"))
         run = statuses(a)
         self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases',
+                                     'api_key_auth',
                                      'web_search', 'web_fetch', 'image_generation',
                                      'sub_agents', 'codex_browser_use', 'codex_computer_use',
                                      'codex_memories', 'codex_view_image'))

@@ -7,7 +7,7 @@ Encode one-shot run requests and interpret the terminal result.
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../../src/protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
+| SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports`, [`auth`](../reference/api-key.md) |
 | SDK to core | `list_providers` | [list-providers](../../src/protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider, optional [`status_answers`](#delivered-status-answers) |
 | SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | No fields |
 | core to SDK | `event` | [event](../../src/protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
@@ -134,7 +134,7 @@ another process. Without the member, or with `false`, the frame does not change.
 ## Example run
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.24.0","features":["auth","claude_gui_auth","claude_code_sign_in","account_identity","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","provider_turns","sub_agents","chat_context","chat_compact","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names","settings_check","policy_decision","feature_status"]}
+{"type":"hello","protocol":1,"core_version":"0.25.0","features":["auth","claude_gui_auth","claude_code_sign_in","account_identity","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","provider_turns","sub_agents","chat_context","chat_compact","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names","settings_check","policy_decision","feature_status"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}

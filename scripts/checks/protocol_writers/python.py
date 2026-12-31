@@ -36,6 +36,7 @@ def sdk_lines(load) -> list[str]:
     for name, key in (("MAX_IMAGE_BYTES", "x-decoded-bytes"), ("MAX_IMAGE_COUNT", "maxItems"),
                       ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
         lines.append(f"{name} = {images[key]}")
+    lines.append(f"PLAN_AUTH = {tuple(common['x-plan-auth'])!r}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     lines += input_message_lines(load)
     lines += run_request_lines(load)
@@ -52,7 +53,7 @@ def input_message_lines(load) -> list[str]:
     and the size from which a check frame carries a text as its length."""
     run, chat = load("run")["x-run-check"], load("open-session")["x-chat-check"]
     messages = load("common")["x-sdk-input-messages"] | {
-        name: run[name] for name in ("provider", "provider_launch", "permission_profile")}
+        name: run[name] for name in ("auth", "provider", "provider_launch", "permission_profile")}
     trust = load("workspace-trust")["x-trust-messages"]
     messages |= {"approval_mode": chat["mode_identifier"], "acknowledgement": chat["acknowledgement"],
                  "payload": run["schema_payload"], "prompt_file_size": run["prompt_size"],

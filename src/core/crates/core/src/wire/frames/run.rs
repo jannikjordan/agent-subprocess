@@ -1,6 +1,7 @@
 //! The `run` request.
 
 use super::{Inbound, RunIdentity, WINDOW, identity};
+use crate::account::auth::api_key::RunAuth;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
 use crate::rules::check::{Selection, check};
@@ -49,6 +50,7 @@ pub struct RunFrame {
     pub(crate) native_web_search: bool,
     /// Where an image generation run publishes its files.
     pub(crate) artifact_dir: Option<String>,
+    pub(crate) auth: RunAuth,
 }
 
 impl RunFrame {
@@ -94,6 +96,7 @@ const RUN: &[Field] = &[
     payload("tool_inventory"),
     raw_payload("app_tools"),
     consent("system_prompt"),
+    raw_payload("auth"),
     payload(REMOVED_ATTESTATION),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
@@ -106,8 +109,9 @@ const RUN: &[Field] = &[
 ];
 
 /// A run that names one of these keeps its identity when it is refused.
-const SCOPED_MEMBERS: [&str; 9] = [
+const SCOPED_MEMBERS: [&str; 10] = [
     "app_tools",
+    "auth",
     "system_prompt",
     REMOVED_ATTESTATION,
     crate::rules::turn_limit::FEATURE,
@@ -312,6 +316,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .and_then(Value::as_array)
                 .is_some_and(|tools| tools.iter().any(|tool| tool == "web_search")),
             artifact_dir: fields.string("artifact_dir"),
+            auth: RunAuth::read(fields.get("auth")),
             answer_deltas: fields
                 .get("answer_deltas")
                 .and_then(Value::as_bool)

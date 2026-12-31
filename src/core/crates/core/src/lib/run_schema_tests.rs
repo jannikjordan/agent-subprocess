@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+mod api_key_run_tests;
 mod codex_image_tests;
 mod local_only_run_tests;
 
@@ -139,6 +140,7 @@ impl Fake {
 
     fn request(&self, schema: Option<&str>, permission: Permission) -> RunFrame {
         RunFrame {
+            auth: Default::default(),
             model_family: None,
             event_window: None,
             workspace_trusted: false,

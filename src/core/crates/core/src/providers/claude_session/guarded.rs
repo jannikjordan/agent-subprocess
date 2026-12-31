@@ -264,7 +264,8 @@ impl GuardedTurn {
         self.delivered.load(Ordering::Acquire)
     }
 
-    /// Claude's statements and its record named one subscription account.
+    /// Claude's statements and its record named one subscription account, or
+    /// its statement named the API key.
     pub(crate) fn verified(&self) -> bool {
         self.verified.load(Ordering::Acquire)
     }
@@ -336,9 +337,13 @@ impl GuardedTurn {
                 if matches!(self.hold, Some(Hold::Usage(_))) {
                     self.login = Some(Login::read(result).ok_or_else(unverified)?);
                 }
-                if self.proof.is_some() {
+                if self.proof.as_ref().is_some_and(Proof::asks_settings) {
                     Ok(self.ask(Stage::Settings, "settings", json!({"subtype":"get_settings"})))
                 } else {
+                    // A key is named in this answer, so it settles the sign-in.
+                    if self.proof.is_some() {
+                        self.verified.store(true, Ordering::Release);
+                    }
                     self.after_proof(on_delivery)
                 }
             }
@@ -449,7 +454,11 @@ impl GuardedTurn {
         record: &[u8],
         provider_record: impl FnOnce(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
-        let invalid = || Failure::protocol("Claude returned an invalid record.");
+        // With a key, whatever breaks the proof after the prompt says that the
+        // sign-in can no longer be vouched for.
+        let key = self.proof.as_ref().filter(|proof| proof.is_of_a_key());
+        let broken = |failure: Failure| key.map_or(failure, |proof| proof.refuse(""));
+        let invalid = || broken(Failure::protocol("Claude returned an invalid record."));
         // A proven run takes no repeated member.
         let message: Value = match self.proof {
             Some(_) => strict_record(record, MAX_RECORD).map_err(|_| invalid())?,
@@ -471,16 +480,19 @@ impl GuardedTurn {
         }
         if self.stage == Stage::Finished || message["type"] == "control_response" {
             let failure = Failure::protocol("Claude continued after the guarded turn.");
-            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
+            return Err(broken(if self.proof.is_some() { failure.contradicting() } else { failure }));
         }
         // The prompt is already sent. This stops a run that uses an API key,
         // it does not prevent it.
         if message["type"] == "system" && message["subtype"] == "init" {
-            if let Some(proof) = &self.proof {
-                proof.report(&message)?;
+            // One prompt gets one report. A second one vouches for no key.
+            if key.is_some() && self.stage == Stage::Attested {
+                return Err(invalid());
             }
-            if message["apiKeySource"] != "none" {
-                return Err(unverified());
+            match &self.proof {
+                Some(proof) => proof.report(&message)?,
+                None if message["apiKeySource"] != "none" => return Err(unverified()),
+                None => {}
             }
             self.stage = Stage::Attested;
         }
@@ -499,7 +511,7 @@ impl GuardedTurn {
             || message["type"] == "result" && message["is_error"] == false;
         if answers && self.stage != Stage::Attested {
             let failure = unverified();
-            return Err(if self.proof.is_some() { failure.contradicting() } else { failure });
+            return Err(broken(if self.proof.is_some() { failure.contradicting() } else { failure }));
         }
         let reply = provider_record(record)?;
         if message["type"] != "result" {

@@ -1,6 +1,7 @@
 //! The status of one run or chat, in the order of the feature registry.
 
 mod admission;
+mod api_key;
 mod app;
 mod chat;
 mod evaluate;
@@ -9,6 +10,7 @@ mod native;
 
 pub(crate) use app::PROFILE as APP_PROFILE;
 
+use crate::rules::api_key as key_rules;
 use crate::rules::sub_agents;
 use super::Status;
 use super::facts::{Candidate, ChatFacts, Facts, RunFacts};
@@ -184,7 +186,7 @@ pub(super) fn statuses(
 ) -> Vec<Status> {
     let ask = Ask { query, tools, facts, platform };
     if query.permissions == APP_PROFILE {
-        return app::statuses(&ask);
+        return api_key::close(&ask, app::statuses(&ask));
     }
     let mut statuses: Vec<Status> = table::DISCOVERY_FEATURES
         .iter()
@@ -194,7 +196,7 @@ pub(super) fn statuses(
     if !query.chat || !tools.is_empty() {
         statuses.extend(table::NATIVE_TOOLS.iter().map(|&(name, _)| tool(&ask, name)));
     }
-    statuses
+    api_key::close(&ask, statuses)
 }
 
 /// Whether this question lists the feature, by its scope in the registry.
@@ -215,6 +217,9 @@ fn feature(ask: &Ask, name: &'static str) -> Option<Status> {
     }
     if let Some(part) = app::part_refusal(name) {
         return Some(part);
+    }
+    if name == key_rules::FEATURE {
+        return Some(api_key::status(ask));
     }
     if model::is_model_feature(name) {
         return Some(model::status(ask, name));

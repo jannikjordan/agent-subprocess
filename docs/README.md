@@ -38,6 +38,7 @@ $ python docs/examples/python/analysis_job/minimal.py
 | Check official installer requirements | [Installers](reference/installers.md) |
 | Check for a CLI update and run it | [Check and update a CLI](reference/installers.md#check-and-update-a-cli) |
 | Keep every operation on this computer | [Local calls only](reference/local-only.md) |
+| Run Claude with your own API key | [Claude with an API key](reference/api-key.md) |
 | Check account status, authentication methods and subscription or API key use | [Host authentication](reference/host-auth.md) |
 | Check CLI versions and discovery paths | [Discovery and versions](reference/discovery-and-versions.md) |
 

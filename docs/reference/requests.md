@@ -21,6 +21,7 @@ Import the public types from `agent_subprocess`. See the
 | `output_schema` | Optional mapping for a [validated final object](structured-output.md) |
 | `answer_deltas` | Boolean, default `False`. Set `True` to require [verified native live text](results-and-events.md#answer-deltas) |
 | `reports` | Optional `ReportSpec` of `ReportType` [milestones](reports.md) |
+| `auth` | `"subscription"` (default) or `ApiKeyAuth(key)` for a Claude `prompt_only` run. See [API key](api-key.md) |
 | `deadline_seconds` | Positive time limit including startup and core handshake |
 
 ### Model selection

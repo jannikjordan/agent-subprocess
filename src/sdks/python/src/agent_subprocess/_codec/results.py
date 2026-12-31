@@ -41,10 +41,15 @@ class OperationFacts:
     kill_core_at_expiry = True
     #: Whether the frames may reach the trace.
     trace_frames = True
+    #: Whether it was asked with an API key, which keeps its frames out of the trace.
+    keyed = False
     #: Whether an expiry or a broken frame stays the failure, as no result can verify the cleanup.
     unverifiable_cleanup = False
     #: The members the request asks for once the core said hello.
     opt_ins: tuple[str, ...] = ()
+
+    def forget_key(self) -> None:
+        """Drop a key held for this operation; only a run can have one."""
 
     def ended(self, error: RunError, inbound: object) -> Finished:
         """The result of a failure the transport found, given the decoder that read the frames."""

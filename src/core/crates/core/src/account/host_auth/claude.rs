@@ -239,6 +239,7 @@ impl Bound<'_> {
             Some(&self.context.store),
             self.context.local_only,
             None,
+            auth::Members::Lenient,
         )
         .await?;
         let auth_source = account.auth_source();

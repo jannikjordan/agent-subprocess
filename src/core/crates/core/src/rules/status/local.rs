@@ -5,6 +5,7 @@ use super::facts::Facts;
 use super::{Query, Status};
 use crate::account::auth::{claude_plan_account, claude_subscription_plan};
 use crate::base::failure::{Error, Failure};
+use crate::rules::api_key;
 use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::rules::run_rules::table;
 use crate::system::policy::LocalOnly;
@@ -108,6 +109,7 @@ fn route(
         native_tools: names_native_tools
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
         extra_arguments: false,
+        api_key: has(api_key::FEATURE),
     }
 }
 

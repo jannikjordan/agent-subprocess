@@ -48,6 +48,7 @@
     "RunError",
     "RunEvent",
     "RunRequest",
+    "ApiKeyAuth",
     "RunResult",
     "RunSettingError",
     "RunStatus",
@@ -1798,12 +1799,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's `native_session_id` names it.\n`resume_session_id` continues such a session and needs `persistent`. Resume only an ID your application stored\nfor the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a supported JSON Schema, or `reports` to\nreceive typed milestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns`\nto require native turn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the\nsession or weekly subscription windows. Unavailable readings refuse by default. Choose `on_unavailable=\"allow\"`\nto permit independently verified inference with missing readings. Configured ordinary text uses\n`permissions=\"user_cli\"` with keyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI\nsetup. Only qualified ephemeral routes can launch. Optional approval policies and native deltas require their\nown qualification; request deltas explicitly with answer_deltas=True. Use events and reply for manual cards. The\napp_tools profile takes an AppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to\n16 KiB of text that replaces Claude's default system prompt. An excluded schema, report, delta or turn limit\nraises `RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection. `session=\"persistent\"` lets the CLI\nkeep the session; the result's `native_session_id` names it. `resume_session_id` continues such a session and needs\n`persistent`. Resume only an ID your application stored for the same provider, account and workspace. Pass\n`output_schema` to request a final object validated against a supported JSON Schema, or `reports` to receive typed\nmilestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns` to require native\nturn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose `on_unavailable=\"allow\"` to permit\nindependently verified inference with missing readings. Configured ordinary text uses `permissions=\"user_cli\"` with\nkeyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI setup. Only qualified ephemeral\nroutes can launch. Optional approval policies and native deltas require their own qualification; request deltas\nexplicitly with answer_deltas=True. Use events and reply for manual cards. The app_tools profile takes an\nAppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to 16 KiB of text that replaces\nClaude's default system prompt. `auth` takes an ApiKeyAuth. An excluded schema, report, delta or turn limit raises\n`RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,\n`client.start` entry or `Session(...)`.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse', model_literal: bool = False, system_prompt: str | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse', model_literal: bool = False, system_prompt: str | None = None, auth: Literal['subscription'] | agent_subprocess.ApiKeyAuth = 'subscription') -> None",
         "fields": [
           {
             "name": "provider",
@@ -1972,8 +1973,26 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "auth",
+            "type": "Literal['subscription'] | agent_subprocess.ApiKeyAuth",
+            "default": "'subscription'",
+            "default_factory": false,
+            "repr": true
           }
         ]
+      }
+    },
+    "ApiKeyAuth": {
+      "kind": "class",
+      "doc": "Sign a run in with an API key instead of the signed-in plan.\n\n`key` is the key or a callable that returns it. A callable is asked once for each call that starts a run,\nbefore the core starts. The key has no text form here: `repr` shows none and pickling is refused.",
+      "methods": {
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, key: str | collections.abc.Callable[[], str]) -> None",
+          "doc": "Initialize self.  See help(type(self)) for accurate signature."
+        }
       }
     },
     "RunResult": {

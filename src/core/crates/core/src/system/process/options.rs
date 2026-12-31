@@ -161,6 +161,8 @@ tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
     pub(crate) static CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+    /// What the output of the processes in this scope must not carry on.
+    pub(crate) static CHILD_SECRET: super::secret::Secret;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]

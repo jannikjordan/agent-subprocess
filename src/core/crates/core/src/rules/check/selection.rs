@@ -100,6 +100,8 @@ impl Selection {
                     // that frame's error, not a rule of the settings.
                     ("cwd", None) => Some(json!("")),
                     (_, None) => None,
+                    // The check table sees which way was named, never a key.
+                    ("auth", Some(_)) => Some(json!("api_key")),
                     ("output_schema" | "reports", Some(_)) => Some(json!({"$present": true})),
                     ("app_tools", Some(value)) => Some(app_tools(value)),
                     ("max_used_percent", Some(value)) => Some(thresholds(value)),

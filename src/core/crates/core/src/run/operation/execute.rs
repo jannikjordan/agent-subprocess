@@ -108,7 +108,7 @@ async fn prepare<'a>(
         codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
     } else if image_route.is_some() {
         image_launch(request.provider, settings.model, settings.effort, probe.path())?
-    } else if reads_own_usage(request) || local_only != LocalOnly::Off {
+    } else if reads_own_usage(request) || holds_for_proof(run) {
         // Only the stream-json input holds the prompt until Claude answered.
         claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
     } else {
@@ -150,6 +150,12 @@ async fn prepare<'a>(
     Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand, model_operand })
 }
 
+/// Whether a Claude process has to prove its setup before it gets the prompt.
+fn holds_for_proof(run: Run<'_>) -> bool {
+    run.request.provider == Provider::Claude
+        && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some())
+}
+
 /// Send the prompt the way the run holds it, and judge how the CLI ended.
 async fn exchange(
     run: Run<'_>,
@@ -169,7 +175,7 @@ async fn exchange(
         }
         Usage::Open(settled) => settled,
     };
-    if run.local_only != LocalOnly::Off && run.request.provider == Provider::Claude {
+    if holds_for_proof(run) {
         let (command, mut admit, readings) = admit_prompt(run, settled);
         let gate: InputGate = Box::new(move || admit());
         let held = (command, Hold::Gate(gate), readings);

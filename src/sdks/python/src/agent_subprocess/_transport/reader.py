@@ -53,7 +53,7 @@ class Reader:
                 self._cancelled_from_outside()
 
     async def _frame(self, line: bytearray) -> None:
-        if self._trace is not None and self._operation.trace_frames:
+        if self._trace is not None and self._operation.trace_frames and not self._operation.keyed:
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done() or self._facts.session_failure is not None:
             return

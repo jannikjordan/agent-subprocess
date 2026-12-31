@@ -26,6 +26,8 @@ from ._run_check import await_check, check_frame_of, check_now, raise_refusal, r
 from ._operations.requests import InventoryOperation, RunOperation
 from ._transport.core_transport import WATCHDOG_SECONDS, CoreTransport
 from ._transport.locate import CoreLocation, configured_core
+from ._transport.handshake import missing_for
+from ._api_key import ApiKeyAuth
 from ._models import (
     AppToolEvent,
     ToolInventory,
@@ -115,21 +117,33 @@ class Session:
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
+        if isinstance(request.auth, ApiKeyAuth):
+            auth = request.auth._resolved()  # asked once, before a core starts
+            if auth is None:
+                raise RunSettingError("invalid_request", _protocol_tables.INPUT_MESSAGES["api_key"])
+            request = replace(request, auth=auth)
         operation = RunOperation(self.run_id, request, executable, tags_fit=tags_fit)
         # A client awaits the answer of the run's own core instead.
         answer = started = None
-        if _ask_first:
-            # One deadline covers the settings, this check and the run.
-            started, since = asyncio.get_running_loop().time(), time.monotonic()
-            answer = check_frame_of(operation)
-            if not isinstance(answer, RunError):
-                answer = check_now(core, self.run_id, answer, request.deadline_seconds, since)
-        self._lane = False
-        if isinstance(answer, RunError):
-            self._settle(operation.failure(answer))
-            return
-        raise_refusal(answer)
-        if refused := refusal_result(answer):
+        try:
+            if _ask_first:
+                # One deadline covers the settings, this check and the run.
+                started, since = asyncio.get_running_loop().time(), time.monotonic()
+                answer = check_frame_of(operation)
+                if not isinstance(answer, RunError):
+                    answer = check_now(core, self.run_id, answer, request.deadline_seconds, since,
+                                       lambda hello: missing_for(operation, hello))
+            self._lane = False
+            if isinstance(answer, RunError):
+                refused = answer
+            else:
+                raise_refusal(answer)
+                refused = refusal_result(answer)
+        except BaseException:
+            operation.forget_key()  # a traceback would keep the request
+            raise
+        if refused:
+            operation.forget_key()
             self._settle(operation.failure(refused))
             return
         self._lane = answer is not None and answer.control_lane

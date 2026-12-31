@@ -1,5 +1,6 @@
 //! Interprets Claude's records and holds them to the requested profile.
 
+use super::claude_result::KeyRefusal;
 use super::shape::{CLAUDE_EVENT, parse_object};
 use super::{Decoded, Decoder, EventKind, TextMember, invalid_record, token, tool_label};
 use crate::base::failure::Failure;
@@ -167,6 +168,9 @@ impl Decoder {
             return self.claude_stream(event, primary);
         }
         if kind == "assistant" {
+            if primary && self.api_key.is_some() && self.is_own_record(event) {
+                self.api_key = Some(KeyRefusal::of(event));
+            }
             if self.check_claude_message(event.get("message"), false)? && primary {
                 return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
             }

@@ -21,6 +21,7 @@ pub(crate) mod setting;
 mod tests;
 
 use crate::base::failure::Failure;
+use crate::rules::api_key;
 use crate::providers::Provider;
 use crate::rules::evidence;
 use crate::rules::refusal::{RaiseAs, Refusal};
@@ -166,6 +167,7 @@ fn shape(run: &Selection) -> Shape<'_> {
 /// The rules of the settings, raised before a run exists.
 fn preflight(run: &Selection) -> Checked {
     admission(run)?;
+    auth(run)?;
     // The core checks the complete envelope before it refuses an image route.
     if has_images(run) || app_tools::check(run)? {
         return Ok(());
@@ -192,6 +194,23 @@ fn preflight(run: &Selection) -> Checked {
         return Err(run_approvals(run));
     }
     run_features(run, run.get("permissions").text().unwrap_or_default(), &features)
+}
+
+/// A run with an API key takes one narrow route.
+fn auth(run: &Selection) -> Checked {
+    match run.get("auth").text() {
+        Some("subscription") => Ok(()),
+        Some("api_key") => api_key::check(api_key::Route {
+            provider: provider(run),
+            chat: false,
+            permissions: run.get("permissions").text().unwrap_or_default(),
+            app_tools: !run.get("app_tools").is_null(),
+            images: has_images(run),
+            usage_guard: guarded(run),
+            native_tools: run.get("native_tools").truthy() || !run.get("artifact_dir").is_null(),
+        }),
+        _ => Err(invalid(table::CHECK_AUTH)),
+    }
 }
 
 /// Images need a prompt, and the usage guard one narrow route.

@@ -1,8 +1,10 @@
 //! What a run frame asks for, checked against the core's rules before anything starts.
 
+use crate::account::auth::api_key::RunAuth;
 use crate::base::failure::{Failure, Result};
 use crate::base::schema_subset::Schema;
 use crate::providers::{Permission, Provider, Session, Settings, select_run};
+use crate::rules::api_key;
 use crate::rules::evidence::{self, RunRoute};
 use crate::rules::shape::Shape;
 use crate::rules::run_rules::CHECK_PROMPT_SIZE;
@@ -68,6 +70,9 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
             return Err(crate::rules::turn_limit::unsupported(failure.message.clone()).into());
         }
     }
+    // Safety net behind the selector check: a key never reaches another route,
+    // where the run would go on with the plan.
+    check_auth(request)?;
     let settings = Settings {
         provider: request.provider,
         model: request.selection.model.as_deref(),
@@ -110,6 +115,26 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
         })
     }).transpose()?;
     Ok(Checked { platform, cwd, settings, opt_in, generation })
+}
+
+/// Refuse a key the run cannot use.
+fn check_auth(request: &RunFrame) -> Result<()> {
+    match request.auth {
+        RunAuth::Subscription => Ok(()),
+        RunAuth::Unreadable => Err(api_key::unreadable().into()),
+        RunAuth::ApiKey(_) => {
+            api_key::check(api_key::Route {
+                provider: Some(request.provider),
+                chat: false,
+                permissions: &request.permissions,
+                app_tools: request.app_tools.is_some(),
+                images: !request.images.is_empty(),
+                usage_guard: request.usage_guard.is_some(),
+                native_tools: request.uses_native_tools(),
+            })?;
+            Ok(())
+        }
+    }
 }
 
 /// Why the prompt cannot be sent, or None.

@@ -22,6 +22,7 @@
     "unavailable": "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply()."
   },
   "x-run-check": {
+    "auth": "Set auth to \"subscription\" or ApiKeyAuth(key).",
     "guard_threshold": "Set each session or weekly usage threshold once, from 0 to 100.",
     "on_unavailable": "Choose refuse or allow for on_unavailable.",
     "guard_route": "The usage guard is unavailable for this run.",
@@ -59,6 +60,7 @@
     "report_spec": "Describe reports with a ReportSpec of named ReportType entries."
   },
   "x-run-status": {
+    "api_key_upgrade": "Upgrade the SDK and bundled core together for API key support.",
     "app_provider": "The app_tools profile requires a Claude {route}.",
     "app_shape": "Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.",
     "app_worker": "Upgrade the SDK and bundled core together for {bit} support.",
@@ -198,6 +200,11 @@
     "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
     "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Exact integral JSON number within the wire range and shared exact decimal limits. The core checks the 64-byte number token limit before decoding. Requires max_turns in hello and a qualified native route."},
     "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
+    "auth": {
+      "description": "Sign the run in with this API key; absent means the signed-in plan. Claude prompt_only only. Requires api_key_auth in hello.features: an older core ignores the member, so the SDK refuses it there.",
+      "type": "object", "additionalProperties": false, "required": ["type", "key"],
+      "properties": {"type": {"const": "api_key"}, "key": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[!-~]+$"}}
+    },
     "model_literal": {"type": "boolean", "description": "With a provider model in `model`: the core reads a lower-case Codex word as a model family unless this is true. Absent means true. Older SDKs omit it and send model_selector."},
     "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
     "artifact_dir": {

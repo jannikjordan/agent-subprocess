@@ -307,7 +307,12 @@ pub(super) async fn send_held(
 ) -> Result<()> {
     let Run { stop, deadline, local_only, .. } = run;
     let usage = matches!(hold, Hold::Usage(_));
-    let proof = (local_only != LocalOnly::Off).then(|| Proof::local_only(&command));
+    let key = run.request.auth.key();
+    // The mode refused a key before. Its proof comes first all the same.
+    let proof = match key {
+        Some(_) if local_only == LocalOnly::Off => Some(Proof::api_key(&command)),
+        _ => (local_only != LocalOnly::Off).then(|| Proof::local_only(&command)),
+    };
     let proving = proof.is_some();
     let unproven = proof.as_ref().map(Proof::unproven);
     let admitted = admit_start(local_only, "This Claude run", cwd, stop, deadline).await?;
@@ -332,10 +337,14 @@ pub(super) async fn send_held(
             |line| run_record(state, line, stop, deadline),
         )
     });
-    let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
+    // A run with a key takes no usage guard, so the key's environment is whole.
+    let exit = match key {
+        Some(key) => key.holding(turn).await,
+        None => CHILD_ENVIRONMENT.scope(env, turn).await,
+    };
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     if held.verified() {
-        state.auth_source = Some(AuthSource::Subscription);
+        state.auth_source = Some(if key.is_some() { AuthSource::ApiKey } else { AuthSource::Subscription });
     }
     // A refusal that contradicts the proof stands as it is: it takes a resumed
     // chat's entry away, and it names the rule.

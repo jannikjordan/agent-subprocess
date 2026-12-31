@@ -2,17 +2,57 @@
 
 use super::diagnostics::{claude_api_diagnostic, claude_api_status, output_invalid};
 use super::{Decoded, Decoder, EventKind, TextMember, claude_turn_failed, invalid_record, nonempty_text, token, usage};
+use crate::account::auth::api_key;
 use crate::base::failure::Failure;
 use crate::providers::Permission;
 use crate::providers::launch::CLAUDE_WEB_SEARCH;
 use crate::run::run_usage::RunUsage;
 use serde_json::{Map, Value};
 
+/// What the provider said about the API key of a run, by the category of the
+/// session's latest assistant record. A bare 402 has none and stays a general
+/// error.
+#[derive(Clone, Copy)]
+pub(super) enum KeyRefusal {
+    None,
+    Credentials,
+    Credit,
+}
+
+impl KeyRefusal {
+    pub(super) fn of(message: &Map<String, Value>) -> Self {
+        match message.str_at("error") {
+            Some("authentication_failed") => Self::Credentials,
+            Some("billing_error") => Self::Credit,
+            _ => Self::None,
+        }
+    }
+
+    fn failure(self) -> Option<Failure> {
+        match self {
+            Self::None => None,
+            Self::Credentials => Some(api_key::credentials_refused()),
+            Self::Credit => Some(api_key::credit_exhausted()),
+        }
+    }
+}
+
 const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
 impl Decoder {
     pub(super) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        // Asked before the record is read: a plain run takes its session ID over.
+        let own = self.is_own_record(event);
         let decoded = self.check_claude_result(event)?;
+        // Where the session's own failed result ends the run, the category says
+        // more than its sentence about the key.
+        if self.error.is_some()
+            && own
+            && event.get("is_error") == Some(&Value::Bool(true))
+            && let Some(failure) = self.api_key.and_then(KeyRefusal::failure)
+        {
+            self.error = Some(failure);
+        }
         if !self.refused {
             return Ok(decoded);
         }

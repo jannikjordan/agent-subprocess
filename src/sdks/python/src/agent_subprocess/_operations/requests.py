@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from pathlib import Path
 
+from .._api_key import ApiKeyAuth
 from .._auth import AuthEvent, AuthOperation
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import _PROVIDERS
@@ -74,13 +75,29 @@ class RunOperation(OperationFacts):
 
     def payload(self, host_cwd: str | OSError | None) -> "tuple[RequestFrame, InboundFrames]":
         """The request frame and the decoder of its answers, encoded after the core allowed it."""
-        return _request_frame(self, host_cwd), self.inbound()
+        decoder: list[InboundFrames] = []
+        # The decoder reads the report types, so it is made while no frame holds a key.
+        frame = _request_frame(self, host_cwd, lambda: decoder.append(self.inbound()))
+        return frame, decoder[0]
 
     def prepare(
         self, seconds: float, host_cwd: str | OSError | None = None,
+        before_key: Callable[[], None] = lambda: None,
     ) -> bytes:
         request = replace(self.request, deadline_seconds=seconds)
-        return prepare_run(self.run_id, request, self._launcher().argv(host_cwd))
+        try:
+            return prepare_run(self.run_id, request, self._launcher().argv(host_cwd), before_key)
+        finally:
+            self.forget_key()  # from here on only the frame holds it
+
+    def forget_key(self) -> None:
+        if isinstance(self.request.auth, ApiKeyAuth):
+            self.request.auth._forget()
+
+    @property
+    def keyed(self) -> bool:
+        """A raw frame of a run with an API key could repeat it."""
+        return isinstance(self.request.auth, ApiKeyAuth)
 
     def _launcher(self) -> "_Launcher":
         if self.launcher is None:
@@ -304,6 +321,8 @@ def first_request(
         # This decoder reads only the hello, and nothing of the unchecked
         # settings; the check brings its own.
         return operation.check_frame(host_cwd), InboundFrames()
+    if isinstance(operation, RunOperation):
+        return operation.payload(host_cwd)
     request = (operation.frame() if isinstance(operation, SessionOperation)
                else _request_frame(operation, host_cwd))
     return request, operation.inbound()
@@ -311,7 +330,8 @@ def first_request(
 
 def _request_frame(
     operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
+    before_key: Callable[[], None] = lambda: None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
-        return RequestFrame(operation.prepare(_DEADLINE_TOKEN, host_cwd))
+        return RequestFrame(operation.prepare(_DEADLINE_TOKEN, host_cwd, before_key))
     return RequestFrame(operation.frame(_DEADLINE_TOKEN))

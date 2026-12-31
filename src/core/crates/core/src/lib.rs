@@ -317,6 +317,8 @@ async fn dispatch(
         && request.permissions == "user_cli"
         && request.usage_guard.is_none()
         && request.images.is_empty()
+        // A run that names `auth` is refused by the restricted operation.
+        && request.auth.is_subscription()
     {
         if let Inbound::Run(request) = first {
             session::one_turn::run(request, writer, frames, close, &stop, (start, local_only)).await;

@@ -99,6 +99,7 @@
     "x_test_interactive_control"
   ],
   "optional": [
-    "local_only"
+    "local_only",
+    "api_key_auth"
   ]
 }

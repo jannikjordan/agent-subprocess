@@ -11,6 +11,7 @@ from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
 from .._install import InstallOperation
 from .._codec.check import LOCAL_ONLY_FEATURE
+from .._api_key import ApiKeyAuth
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
 from .._protocol_tables import EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, INPUT_MESSAGES
@@ -19,6 +20,17 @@ from .decision import decide
 
 _HANDSHAKE_FAILED = "The core did not complete the protocol handshake."
 _LOG = logging.getLogger("agent_subprocess")
+# The `hello` feature of a run with an API key.
+API_KEY_FEATURE = "api_key_auth"
+
+
+def missing_for(operation: object, hello: Hello) -> RunError | None:
+    """The refusal of a core that would pass over what the request names. An
+    older core ignores an unknown member, so it would run on the plan."""
+    if isinstance(operation, RunOperation) and isinstance(operation.request.auth, ApiKeyAuth) \
+            and API_KEY_FEATURE not in hello.features:
+        return RunError("unsupported_setting", INPUT_MESSAGES["old_core_api_key"])
+    return None
 
 
 class Handshake:
@@ -100,6 +112,9 @@ class Handshake:
         if self._wishes and LOCAL_ONLY_FEATURE not in hello.features:
             # Before `hello_at`: a failed handshake counts only while no hello does.
             self._fail_handshake(RunError("local_only_refused", INPUT_MESSAGES["old_core_local_only"]))
+            return
+        if refused := missing_for(self._operation, hello):
+            self._fail_handshake(refused)
             return
         self._facts.hello_at = self._now()
         if not self._evaluate().greeted or self._greeted or self._settled.done():
