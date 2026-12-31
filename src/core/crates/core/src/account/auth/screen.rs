@@ -122,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_waits_for_the_one_clean_answer_about_the_requirements() {
+    fn a_local_only_probe_waits_for_the_one_clean_answer_about_the_requirements() {
         const CLEAN: &str = r#"{"id":"local-only-requirements","result":{"requirements":null}}"#;
         for (reply, released) in [
             (CLEAN, true),
