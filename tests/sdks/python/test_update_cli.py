@@ -210,10 +210,12 @@ class UpdateLayoutTest(UpdateHostFixture):
     async def test_a_new_version_that_cannot_be_used_is_unfit(self):
         for provider in _PROVIDERS:
             option = {"codex": "--json", "claude": "--output-format"}[provider]
-            for name, code, named, steps in (
-                ("no version", "provider_error", False, lambda cli: cli.stage(None)),
-                ("launcher gone", "cli_missing", False, lambda cli: {"rename": [cli.binary.name, "old"]}),
-                ("missing option", "unsupported_setting", True,
+            # `unchanged` when the executable is the same file as before.
+            for name, outcome, code, named, steps in (
+                ("no version", "unchanged", "provider_error", False, lambda cli: cli.stage(None)),
+                ("launcher gone", "updated", "cli_missing", False,
+                 lambda cli: {"rename": [cli.binary.name, "old"]}),
+                ("missing option", "updated", "unsupported_setting", True,
                  lambda cli: cli.stage("1.1.0", help={"omit": [option]})),
             ):
                 with self.subTest(provider=provider, case=name):
@@ -221,11 +223,21 @@ class UpdateLayoutTest(UpdateHostFixture):
                     cli.script("1.0.0", steps(cli))
                     with self.on_path(cli.directory):
                         result = await self.client.update_cli(provider)
-                    self.assertEqual((result.outcome, result.error), ("updated", None), result)
+                    self.assertEqual((result.outcome, result.error), (outcome, None), result)
                     self.assertEqual((result.check.status, result.check.code), ("unfit", code), result)
                     self.assertTrue(result.check.message)
                     self.assertEqual(result.before.version, VERSIONS[provider].format("1.0.0"))
                     self.assertEqual(result.after is not None, named, result)
+
+    async def test_a_replaced_executable_that_does_not_start_is_updated_and_unfit(self):
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider):
+                cli = self.official(provider)
+                cli.script("1.0.0", *cli.stage_binary(None))
+                with self.on_path(cli.directory):
+                    result = await self.client.update_cli(provider)
+                self.assertEqual((result.outcome, result.after), ("updated", None), result)
+                self.assertEqual(result.check.status, "unfit", result)
 
     async def test_a_check_that_runs_out_of_time_is_unproven(self):
         for provider in _PROVIDERS:

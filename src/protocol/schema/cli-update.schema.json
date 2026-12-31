@@ -135,7 +135,7 @@
         {
           "properties": {"action": {"const": "update"}, "outcome": {"enum": ["updated", "unchanged"]}},
           "required": ["action", "before", "after"],
-          "maxProperties": 7
+          "propertyNames": {"enum": ["operation_id", "provider", "action", "outcome", "before", "after", "check"]}
         },
         {
           "properties": {
@@ -144,8 +144,7 @@
             "check": {"properties": {"status": {"const": "unfit"}}}
           },
           "required": ["action", "before", "check"],
-          "not": {"required": ["after"]},
-          "maxProperties": 6
+          "propertyNames": {"enum": ["operation_id", "provider", "action", "outcome", "before", "check"]}
         },
         {
           "properties": {
