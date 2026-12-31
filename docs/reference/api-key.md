@@ -38,8 +38,9 @@ A resume has to name `auth` again. Without it the run uses the plan.
 - `repr` shows no key and `ApiKeyAuth` cannot be pickled.
 - The key goes to the core on its standard input, then into the environment of
   Claude's status check and of the one process that answers. It goes into no
-  argument, file, event, result, log or error of the library, and the SDK drops
-  its own copy once the request is written. No raw frame of such a run is traced.
+  argument, file, event, result, log or error of the library.
+- The SDK drops its own copy once the request is written. No raw frame of such a
+  run is traced.
 - Other processes of the same user can read the environment of Claude Code.
 - Where the output of the CLI repeats the exact key, the core puts
   `[key removed]` in its place. It does not filter a key split over several
@@ -55,9 +56,10 @@ A resume has to name `auth` again. Without it the run uses the plan.
 
 The status check and the answering process both have to name the key and the
 first party provider, with no token and no plan beside it. Otherwise the run
-ends `auth_mismatch` and no prompt is sent. A plan that is also signed in on the
-computer does not stand in the way: Claude Code names no plan once it uses the
-key.
+ends `auth_mismatch` and no prompt is sent.
+
+A plan that is also signed in on the computer does not stand in the way:
+Claude Code names no plan once it uses the key.
 
 If what the CLI reports after the prompt no longer fits the proof, the run ends
 `auth_mismatch` as well and `auth_source` is empty.
@@ -81,3 +83,6 @@ A status 402 without a reason stays `provider_error`. A rate limit stays
 Fake CLI tests cover the routes above. Claude Code 2.1.358 was observed with a
 made-up key against a local server. No run with a real key has been verified;
 `tests/live/test_live_api_key.py` is that check.
+
+It takes the key from
+`AGENT_SUBPROCESS_LIVE_API_KEY`, never from a file, and costs two short prompts.

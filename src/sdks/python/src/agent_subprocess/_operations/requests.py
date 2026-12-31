@@ -91,9 +91,9 @@ class RunOperation(OperationFacts):
             self.request.auth._forget()
 
     @property
-    def trace_frames(self) -> bool:
+    def keyed(self) -> bool:
         """A raw frame of a run with an API key could repeat it."""
-        return not isinstance(self.request.auth, ApiKeyAuth)
+        return isinstance(self.request.auth, ApiKeyAuth)
 
     def _launcher(self) -> "_Launcher":
         if self.launcher is None:
