@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.24.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Handle the new codes `local_only_refused`, `local_only_required`, `policy_invalid` and installer reason `local_only`. A host policy causes them.
+
+### Added
+
+- **Local calls only:** `Client(local_only=True)` or a host policy keeps every call local. [Guide](docs/reference/local-only.md)
+
+### Fixed
+
+- **App tools sessions:** a session that fails to start no longer leaves its profile folder in the temporary directory.
+
+### Maintenance
+
+- **Release:** main returns to dev as a tested merge without a sync PR or review request.
+
 ## 0.23.0
 
 <!-- Generated from changes/ -->

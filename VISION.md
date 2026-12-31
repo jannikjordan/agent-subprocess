@@ -143,6 +143,7 @@ MCP servers and plugins.
 | 0.22.0 | Every call uses the account folder the app sets with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` |
 | 0.22.1 | An early stop of a Claude turn works, and a chat no longer hangs on Windows with Python 3.11 or 3.12 |
 | 0.23.0 | The account status tells when a Claude sign-in ends and, on request, whose account it is |
+| 0.24.0 | An app or the administrator can keep every Claude call local: no remote settings, no remote control |
 
 ### Verification goals and limits
 
