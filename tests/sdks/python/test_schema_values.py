@@ -60,6 +60,7 @@ LITERALS = {
 # Values the SDK adds to a schema's list.
 SDK_VALUES = {"_models.EventKind": ["finished"]}  # its own closing event
 NO_COUNTERPART = {
+    "_models.RunRequest.auth": "the plan, which a frame states by leaving `auth` out",
     "_codec.fields.Inner": "a type annotation of the codec, not a public value",
     "_models.ProviderInfo.feature_status.permissions": "repeats one value of Permission, which is compared",
 }

@@ -49,7 +49,8 @@
         "system_prompt": {"$ref": "#/$defs/setting", "default": null},
         "max_used_percent": {"$ref": "#/$defs/setting", "default": null},
         "on_unavailable": {"$ref": "#/$defs/setting", "default": "refuse"},
-        "model_literal": {"$ref": "#/$defs/setting", "default": false}
+        "model_literal": {"$ref": "#/$defs/setting", "default": false},
+        "auth": {"$ref": "#/$defs/setting", "default": "subscription"}
       }
     },
     "chat_selection": {
