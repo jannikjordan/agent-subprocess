@@ -20,6 +20,7 @@ use tokio::time::Instant;
 mod run_producer_barrier;
 
 mod admission;
+mod compact;
 mod execute;
 mod held;
 mod inventory;
@@ -1540,6 +1541,7 @@ mod schema_tests {
         }
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
+            compact: false,
             model_family: None,
             event_window: None,
             workspace_trusted: false,

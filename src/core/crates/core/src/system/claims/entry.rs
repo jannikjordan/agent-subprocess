@@ -41,6 +41,8 @@ pub(crate) struct StartedChat {
     mode: String,
     /// The chat this run resumes.
     resumed: Option<String>,
+    /// Its entry is taken away until the run proved what it did.
+    suspended: bool,
 }
 
 impl StartedChat {
@@ -64,6 +66,7 @@ impl StartedChat {
             identity: (identity.0, identity.1),
             mode: mode.to_owned(),
             resumed,
+            suspended: false,
         })
     }
 
@@ -99,11 +102,31 @@ impl StartedChat {
         let Ok(claim) = self.store.acquire(id, false, || Ok(())) else {
             return;
         };
+        self.restore(&claim, stop, deadline);
+    }
+
+    /// Write the entry of the chat whose writer claim is held, unless a stop or
+    /// the deadline came first.
+    pub(crate) fn restore(&self, claim: &Claim, stop: &Stop, deadline: Instant) {
         stop.with_reason(|reason| {
             if reason.is_none() && check_deadline(deadline).is_ok() {
-                let _ = self.keep(&claim);
+                let _ = self.keep(claim);
             }
         });
+    }
+
+    /// Take the entry of the resumed chat away before something rewrites it,
+    /// as after `compact()`. Whatever ends the run then leaves no entry, and
+    /// [`Self::restore`] writes it again. Nothing may run if the removal fails.
+    pub(crate) fn suspend(&mut self, claim: &Claim) -> Result<(), Failure> {
+        self.store.forget(claim)?;
+        self.resumed = None;
+        self.suspended = true;
+        Ok(())
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.suspended
     }
 
     /// A run that resumed this chat saw its proof contradicted: the mode vouches

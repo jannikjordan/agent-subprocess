@@ -4,15 +4,19 @@
 //! ends the run. Nothing read here reaches events, errors or logs.
 
 use crate::account::auth::api_key;
+use super::codec;
 use crate::account::local_only::judged;
 use crate::base::failure::Failure;
-use crate::providers::local_only_switches;
+use crate::providers::{compaction, local_only_switches};
+use crate::rules::compact;
 use crate::rules::local_only::refused;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::sync::OnceLock;
 
 const RUN: &str = "This Claude run";
+const COMPACTION: &str = "This compaction";
 pub(crate) const APP_TOOLS_RUN: &str = "This app tools run";
 /// The tool that `--json-schema` adds.
 const SCHEMA_TOOL: &str = "StructuredOutput";
@@ -20,14 +24,28 @@ const SCHEMA_TOOL: &str = "StructuredOutput";
 /// The expectation of one held process. It is passed to the exchange that
 /// holds the prompt.
 pub(crate) struct Proof {
-    /// Set where the proof is of the API key alone.
-    key: bool,
+    kind: Kind,
     /// The function a refusal names.
     function: &'static str,
     /// The flag settings Claude has to report, with every switch.
     settings: Map<String, Value>,
     /// The tools `system/init` may name.
     tools: Vec<String>,
+}
+
+/// What a proof is of.
+enum Kind {
+    /// "Local calls only".
+    Mode,
+    /// The API key alone.
+    Key,
+    /// `compact()`, the one launch that takes a command of the CLI. `mode`
+    /// adds everything that "local calls only" asks for.
+    Compact {
+        mode: bool,
+        /// The commands and skills `initialize` listed, all of them the CLI's own.
+        own: OnceLock<HashSet<String>>,
+    },
 }
 
 fn operand<'a>(argv: &'a [OsString], flag: &str) -> Option<&'a str> {
@@ -39,9 +57,7 @@ impl Proof {
     /// The proof of "local calls only" for this command line. The switches are
     /// expected even if the command line lacks one.
     pub(crate) fn local_only(argv: &[OsString]) -> Self {
-        let mut settings: Map<String, Value> = operand(argv, "--settings")
-            .and_then(|settings| serde_json::from_str(settings).ok())
-            .unwrap_or_default();
+        let mut settings = flag_settings(argv);
         settings.extend(local_only_switches());
         let mut tools: Vec<String> = operand(argv, "--tools")
             .into_iter()
@@ -52,22 +68,38 @@ impl Proof {
         if operand(argv, "--json-schema").is_some() {
             tools.push(SCHEMA_TOOL.to_owned());
         }
-        Self { key: false, function: RUN, settings, tools }
+        Self { kind: Kind::Mode, function: RUN, settings, tools }
+    }
+
+    /// The proof that nothing but Claude's own `compact` answers `/compact`.
+    pub(crate) fn compact(argv: &[OsString], mode: bool) -> Self {
+        let kind = Kind::Compact { mode, own: OnceLock::new() };
+        let proof = Self { kind, function: COMPACTION, ..Self::local_only(argv) };
+        match mode {
+            true => proof,
+            // Without the mode none of its switches is asked for.
+            false => Self { settings: flag_settings(argv), ..proof },
+        }
     }
 
     /// The proof that a run with an API key signs in with it and nothing else.
     pub(crate) fn api_key(argv: &[OsString]) -> Self {
-        Self { key: true, ..Self::local_only(argv) }
+        Self { kind: Kind::Key, ..Self::local_only(argv) }
     }
 
     /// Whether the proof is of an API key alone.
     pub(crate) fn is_of_a_key(&self) -> bool {
-        self.key
+        matches!(self.kind, Kind::Key)
+    }
+
+    /// Whether everything "local calls only" asks for has to be shown.
+    fn holds_to_the_mode(&self) -> bool {
+        matches!(self.kind, Kind::Mode | Kind::Compact { mode: true, .. })
     }
 
     /// Whether the settings and MCP servers have to be shown as well.
     pub(crate) fn asks_settings(&self) -> bool {
-        !self.key
+        !self.is_of_a_key()
     }
 
     /// The proof of an app tools run, so that a refusal names that function.
@@ -77,18 +109,21 @@ impl Proof {
 
     /// The failure of an answer that is missing, repeated or unreadable.
     pub(crate) fn unproven(&self) -> Failure {
-        if self.key {
-            return api_key::mismatch();
+        match self.kind {
+            Kind::Key => api_key::mismatch(),
+            Kind::Compact { mode: false, .. } => compact::unproven(),
+            _ => refused(self.function, "Claude did not prove that everything is closed"),
         }
-        refused(self.function, "Claude did not prove that everything is closed")
     }
 
     /// The failure of anything that says the run is not closed.
     pub(crate) fn refuse(&self, rule: &str) -> Failure {
-        if self.key {
-            return api_key::mismatch().contradicting();
+        match self.kind {
+            Kind::Key => api_key::mismatch(),
+            Kind::Compact { mode: false, .. } => compact::refused(rule),
+            _ => refused(self.function, rule),
         }
-        refused(self.function, rule).contradicting()
+        .contradicting()
     }
 
     fn require(&self, met: bool, rule: &str) -> Result<(), Failure> {
@@ -109,23 +144,47 @@ impl Proof {
 
     /// Check the reply to `initialize`.
     pub(crate) fn initialized(&self, reply: &Value) -> Result<(), Failure> {
-        if self.key {
+        if self.is_of_a_key() {
             return self.require(api_key::account_names_the_key(&reply["account"]), "");
         }
+        if self.holds_to_the_mode() {
+            self.require(
+                reply["remote_control_available"] == false,
+                "Claude did not report remote control as unavailable",
+            )?;
+            self.require(
+                personal_subscription(&reply["account"]),
+                "Claude did not report a personal subscription sign-in",
+            )?;
+        }
+        let commands = match &self.kind {
+            Kind::Compact { own, .. } => self.only_own_commands(&reply["commands"], own),
+            _ => empty_list(&reply["commands"]),
+        };
         self.require(
-            reply["remote_control_available"] == false,
-            "Claude did not report remote control as unavailable",
-        )?;
-        self.require(
-            personal_subscription(&reply["account"]),
-            "Claude did not report a personal subscription sign-in",
-        )?;
-        self.require(
-            empty_list(&reply["commands"])
+            commands
                 && reply.get("skills").is_none_or(empty_list)
                 && reply["agents"].as_array().is_some_and(|agents| agents.iter().all(built_in)),
             "Claude loaded commands, skills or agents of its own setup",
         )
+    }
+
+    /// Every command is the CLI's own and one of them alone answers to
+    /// `compact`. A foreign skill or command of that name takes the mark away.
+    fn only_own_commands(&self, commands: &Value, own: &OnceLock<HashSet<String>>) -> bool {
+        let Some(list) = commands.as_array() else {
+            return false;
+        };
+        let marked = list.iter().all(|command| command["builtin"] == true);
+        if !marked || !codec::supports_builtin(commands, compaction::COMMAND) {
+            return false;
+        }
+        let names = list.iter().flat_map(|command| {
+            let aliases = command["aliases"].as_array().into_iter().flatten();
+            std::iter::once(&command["name"]).chain(aliases)
+        });
+        // A second reply would widen nothing: it does not fit the exchange.
+        own.set(names.filter_map(Value::as_str).map(str::to_owned).collect()).is_ok()
     }
 
     /// Check the reply to `get_settings`. A managed source may stand next to
@@ -134,7 +193,8 @@ impl Proof {
         let flags = json!({"source": "flagSettings", "settings": self.settings});
         let managed = match reply["sources"].as_array().map(Vec::as_slice) {
             Some([first]) if *first == flags => Map::new(),
-            Some([first, second]) if *first == flags && second["source"] == "policySettings" => {
+            Some([first, second])
+                if self.holds_to_the_mode() && *first == flags && second["source"] == "policySettings" => {
                 second["settings"].as_object().filter(|settings| judged(settings)).cloned()
                     .ok_or_else(|| self.refuse("a managed settings source sets more than local calls allow"))?
             }
@@ -144,6 +204,9 @@ impl Proof {
             reply["effective"] == Value::Object(in_force(&self.settings, managed)),
             "a required setting is not in force",
         )?;
+        if !self.holds_to_the_mode() {
+            return Ok(());
+        }
         self.require(
             reply["remote_control_policy_lock_reason"].as_str().is_some_and(|why| !why.is_empty()),
             "remote control is not locked",
@@ -161,7 +224,7 @@ impl Proof {
 
     /// Check a `system/init` record, the first report after the prompt.
     pub(crate) fn report(&self, record: &Value) -> Result<(), Failure> {
-        if !self.key {
+        if !self.is_of_a_key() {
             self.own_setup(record)?;
         }
         let tools = names(&record["tools"]).is_some_and(|tools| {
@@ -171,7 +234,7 @@ impl Proof {
             tools
                 && empty_list(&record["mcp_servers"])
                 && record["permissionMode"] == "dontAsk"
-                && if self.key {
+                && if self.is_of_a_key() {
                     api_key::report_names_the_key(record)
                 } else {
                     record["apiKeySource"] == "none"
@@ -187,14 +250,26 @@ impl Proof {
         let plugins = record["plugins"].as_array().filter(|plugins| {
             plugins.iter().all(|plugin| plugin["path"] == "builtin")
         });
+        let listed = |value: &Value| match &self.kind {
+            // Only what `initialize` showed to be the CLI's own.
+            Kind::Compact { own, .. } => names(value).zip(own.get())
+                .is_some_and(|(names, own)| names.iter().all(|name| own.contains(*name))),
+            _ => empty_list(value),
+        };
         self.require(
-            empty_list(&record["slash_commands"])
-                && empty_list(&record["skills"])
+            listed(&record["slash_commands"])
+                && listed(&record["skills"])
                 && names(&record["agents"]).is_some()
                 && plugins.is_some_and(|plugins| distinct(plugins.iter().map(|plugin| &plugin["name"]))),
             "Claude reported commands, skills, agents or plugins of its own setup",
         )
     }
+}
+
+fn flag_settings(argv: &[OsString]) -> Map<String, Value> {
+    operand(argv, "--settings")
+        .and_then(|settings| serde_json::from_str(settings).ok())
+        .unwrap_or_default()
 }
 
 /// The running process has to show a personal subscription itself. It reports

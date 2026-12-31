@@ -27,7 +27,7 @@ use super::held::{admit_prompt, send_generation, send_held, send_images};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
 use super::outcome::{FailureOrder, settle_provider, usable_run_answer};
-use super::{Run, probe_directory};
+use super::{Run, compact, probe_directory};
 #[cfg(test)]
 use super::TEST_RUN_DELAY;
 
@@ -114,6 +114,9 @@ async fn prepare<'a>(
     } else {
         run_launch(settings, checked.cwd(), selection)?
     };
+    if request.compact {
+        crate::providers::allow_compact_command(&mut launch);
+    }
     if request.provider == Provider::Claude {
         restrict_launch(&mut launch, local_only);
         if local_only != LocalOnly::Off {
@@ -153,7 +156,7 @@ async fn prepare<'a>(
 /// Whether a Claude process has to prove its setup before it gets the prompt.
 fn holds_for_proof(run: Run<'_>) -> bool {
     run.request.provider == Provider::Claude
-        && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some())
+        && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some() || run.request.compact)
 }
 
 /// Send the prompt the way the run holds it, and judge how the CLI ended.
@@ -176,6 +179,9 @@ async fn exchange(
         Usage::Open(settled) => settled,
     };
     if holds_for_proof(run) {
+        if run.request.compact {
+            compact::suspend(state)?;
+        }
         let (command, mut admit, readings) = admit_prompt(run, settled);
         let gate: InputGate = Box::new(move || admit());
         let held = (command, Hold::Gate(gate), readings);

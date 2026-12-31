@@ -24,7 +24,7 @@ fn resume(extra: Value) -> Value {
     frame
 }
 
-fn entries(fake: &Fake) -> Vec<PathBuf> {
+pub(super) fn entries(fake: &Fake) -> Vec<PathBuf> {
     let directory = claims(fake).join(crate::system::claims::CLAIM_DIRECTORY_COMPONENTS[0])
         .join(crate::system::claims::CLAIM_DIRECTORY_COMPONENTS[1]);
     let listed = match fs::read_dir(directory) {

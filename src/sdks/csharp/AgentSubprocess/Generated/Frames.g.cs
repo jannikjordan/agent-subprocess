@@ -232,6 +232,7 @@ internal static class Frames
         ["result"] = new(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
             ["auth_source"] = new(new("one_of", "subscription", "api_key"), Required: false, Unique: true),
+            ["compact_message"] = new(new("text", 0m, 4096m, null), Required: false),
             ["usage_readings"] = new(new("array", null, 1m, 2m, false), Required: false, Inner: new Items(new Table(new Dictionary<string, Field>
             {
                 ["kind"] = new(new("one_of", "session", "weekly"), Unique: true),

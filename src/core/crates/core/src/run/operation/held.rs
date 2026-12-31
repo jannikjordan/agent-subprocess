@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::Run;
+use super::{Run, compact};
 use super::admission::{Readings, Settled};
 use super::execute::{run_record, settle_plain};
 use super::record::RunState;
@@ -310,6 +310,7 @@ pub(super) async fn send_held(
     let key = run.request.auth.key();
     // The mode refused a key before. Its proof comes first all the same.
     let proof = match key {
+        _ if run.request.compact => Some(Proof::compact(&command, local_only != LocalOnly::Off)),
         Some(_) if local_only == LocalOnly::Off => Some(Proof::api_key(&command)),
         _ => (local_only != LocalOnly::Off).then(|| Proof::local_only(&command)),
     };
@@ -323,6 +324,9 @@ pub(super) async fn send_held(
         None => admitted,
     };
     let mut held = claude_session::guarded::GuardedTurn::new(hold, proof, &run.request.prompt);
+    if let Some(session) = run.request.resume_session_id.as_deref().filter(|_| run.request.compact) {
+        held = held.compacting(session);
+    }
     let env = if usage {
         claude_session::guarded::environment(restricted_environment())
     } else {
@@ -359,6 +363,9 @@ pub(super) async fn send_held(
     }
     if let Some(failure) = cut_short(&exit, usage || proving) {
         return Err(failure.into());
+    }
+    if run.request.compact {
+        return compact::settle(run, held.compaction(), state, exit);
     }
     if !usage {
         return settle_plain(run, state, exit).await;

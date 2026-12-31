@@ -814,6 +814,7 @@ async fn configured_delta_grace_notice_keeps_identity_and_cancelled_result() {
         artifacts: Vec::new(),
         usage_readings: Vec::new(),
         image_cleanup_error: None,
+        compact_message: None,
     });
     tokio::time::advance(std::time::Duration::from_secs(6)).await;
     let mut queue = writer.shared.0.lock().unwrap();

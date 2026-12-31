@@ -36,6 +36,8 @@ class RunOperation(OperationFacts):
     """One run: its frame, its inbound checks and its synthesized results."""
 
     opt_ins = RUN_OPT_INS
+    #: Whether the frame asks to compact the chat instead of naming a prompt.
+    compact = False
 
     run_id: str
     request: RunRequest
@@ -86,7 +88,8 @@ class RunOperation(OperationFacts):
     ) -> bytes:
         request = replace(self.request, deadline_seconds=seconds)
         try:
-            return prepare_run(self.run_id, request, self._launcher().argv(host_cwd), before_key)
+            return prepare_run(self.run_id, request, self._launcher().argv(host_cwd), before_key,
+                               compact=self.compact)
         finally:
             self.forget_key()  # from here on only the frame holds it
 

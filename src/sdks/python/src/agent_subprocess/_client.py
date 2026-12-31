@@ -28,6 +28,7 @@ from ._transport.core_transport import WATCHDOG_SECONDS, CoreTransport
 from ._transport.locate import CoreLocation, configured_core
 from ._transport.handshake import missing_for
 from ._api_key import ApiKeyAuth
+from ._compact import CompactOperation, CompactResult, compact_request, settle_compact
 from ._models import (
     AppToolEvent,
     ToolInventory,
@@ -406,6 +407,22 @@ class Client:
             raise
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
+
+    async def compact(
+        self, provider: Provider, session_id: str, *, cwd: str | Path, model: str | None = None,
+        deadline_seconds: float = 300,
+    ) -> CompactResult:
+        """Shorten a persistent `prompt_only` chat, with every protection of such a run.
+
+        Claude only. It costs at least one model request of the plan. After a
+        stop or a failure the state of the chat is unknown, and with local
+        calls only it cannot be resumed.
+        """
+        operation = CompactOperation(
+            uuid.uuid4().hex, compact_request(provider, session_id, cwd, model, deadline_seconds),
+            self._executables.get(provider), tags_fit=None,
+        )
+        return await settle_compact(self._carry(operation), operation)
 
     def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float,
               include_identity: bool = False) -> AuthSession:

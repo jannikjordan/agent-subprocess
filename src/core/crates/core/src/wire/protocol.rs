@@ -83,6 +83,7 @@ pub const FEATURES: &[&str] = &[
     // Optional: no SDK requires them, only a client or run that sets their options.
     "local_only",
     crate::rules::api_key::FEATURE,
+    crate::rules::compact::FEATURE,
 ];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;

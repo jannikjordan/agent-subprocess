@@ -56,6 +56,8 @@ pub struct Decoder {
     pub text: Option<String>,
     pub native_session_id: Option<String>,
     pub actual_model: Option<String>,
+    /// The CLI's sentence for a failed `compact()`.
+    pub(crate) compact_message: Option<String>,
     pub usage: Option<Map<String, Value>>,
     pub error: Option<Failure>,
     pub hint: Option<Failure>,
@@ -158,6 +160,7 @@ impl Decoder {
             text: None,
             native_session_id: None,
             actual_model: None,
+            compact_message: None,
             usage: None,
             error: None,
             hint: None,

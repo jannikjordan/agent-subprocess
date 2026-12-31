@@ -25,6 +25,7 @@ pub use decode::shape::{Shape, parse_object};
 use decode::shape::parse_value;
 use decode::usage;
 pub use decode::{Decoded, Decoder, EventKind};
+pub(crate) use launch::claude::allow_compact_command;
 pub use launch::claude::{claude_launch, claude_status_launch};
 pub(crate) use launch::local_only::{
     close_sources, local_only_account_arguments, local_only_arguments, local_only_switches,
