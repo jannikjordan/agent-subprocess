@@ -343,9 +343,7 @@ pub(super) async fn send_held(
         None => CHILD_ENVIRONMENT.scope(env, turn).await,
     };
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
-    // A contradiction after the prompt takes the proven sign-in back.
-    let withdrawn = key.is_some() && exit.as_ref().is_err_and(|error| error.code() == Some("auth_mismatch"));
-    if held.verified() && !withdrawn {
+    if held.verified() {
         state.auth_source = Some(if key.is_some() { AuthSource::ApiKey } else { AuthSource::Subscription });
     }
     // A refusal that contradicts the proof stands as it is: it takes a resumed

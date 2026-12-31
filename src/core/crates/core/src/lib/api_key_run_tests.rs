@@ -7,6 +7,7 @@ use crate::account::auth::{Members, claude_status};
 use crate::providers::claude_session::images::native;
 use crate::run::image_input::TEST_ACCEPTANCE_LIMIT;
 use crate::system::policy::{LocalOnly, Source};
+use std::ffi::OsString;
 
 /// Made up. It must show up nowhere but in the environment of two processes.
 const KEY: &str = "made-up-api-key-that-must-not-show";
