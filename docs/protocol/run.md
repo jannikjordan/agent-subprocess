@@ -103,11 +103,10 @@ another process. Without the member, or with `false`, the frame does not change.
 
 ## Retention and resume
 
-- `compact: true` (feature `run_compact`) asks to shorten the resumed chat instead of
-  answering. The frame has no `prompt`: the core writes the command. It takes Claude,
-  `permissions: "prompt_only"`, `session: "persistent"` and `resume_session_id`, and no
-  other run option. A failed result can carry `compact_message`. See
-  [Compact a restricted chat](../reference/requests.md#compact-a-restricted-chat).
+- `compact: true` (feature `run_compact`) asks to shorten the resumed chat. The frame
+  carries no `prompt`; the core writes the command.
+- A `compact` run takes no other run option. A failed result can carry `compact_message`.
+  See [Compact a restricted chat](../reference/requests.md#compact-a-restricted-chat).
 - `session` (opt-in feature `session`) is `ephemeral`, the default, or `persistent`.
 - An ephemeral run keeps no native session (Claude `--no-session-persistence`, Codex
   `--ephemeral`).
