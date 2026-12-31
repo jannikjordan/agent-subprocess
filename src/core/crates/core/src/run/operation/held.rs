@@ -316,7 +316,9 @@ pub(super) async fn send_local_text(
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let turn = run_held(run, &mut held, (&command, probe, gate), state, Some(&mut started), &readings,
         |held, line, state| {
-            held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
+            let reply = held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update));
+            state.check_answered_schema(stop, deadline);
+            reply
         });
     let exit = turn.await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());

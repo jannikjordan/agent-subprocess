@@ -62,7 +62,6 @@ fn codex_runs_serve_text_only() {
     let cases = [
         (Route { profile: Profile::WorkspaceRead, ..base }, "shell tool"),
         (Route { profile: Profile::AppTools, ..base }, "app tools"),
-        (Route { output_schema: true, ..base }, "output_schema"),
         (Route { reports: true, ..base }, "reports"),
         (Route { answer_deltas: true, ..base }, "answer deltas"),
         (Route { turn_limit: true, ..base }, "turn limit"),

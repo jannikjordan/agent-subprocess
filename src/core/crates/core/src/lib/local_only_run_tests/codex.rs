@@ -580,6 +580,31 @@ async fn a_contradicted_entry_is_gone_before_the_result() {
     assert!(entries(&fake).is_empty());
 }
 
+#[tokio::test]
+async fn codex_answers_with_a_schema_fresh_and_resumed() {
+    let schema = json!({"type":"object", "properties":{"n":{"type":"integer"}},
+        "required":["n"], "additionalProperties":false});
+    let fake = host();
+    for resumed in [false, true] {
+        for (text, status) in [(r#"{"n":1}"#, "succeeded"), (r#"{"n":"one"}"#, "failed")] {
+            let mut server = if resumed { Server::resumed() } else { Server::new().kept() };
+            server.turn.splice(1..server.turn.len() - 1, answer("answer", text));
+            let mut extra = json!({"session":"persistent", "output_schema":schema});
+            if resumed {
+                extra["resume_session_id"] = json!(THREAD);
+            }
+            let result = run(&fake, &server, extra).await;
+            assert_eq!(result["status"], status, "{result}");
+            if status == "succeeded" {
+                assert_eq!(result["structured_output"], json!({"n":1}), "{result}");
+            } else {
+                assert_eq!(result["error"]["code"], "output_invalid", "{result}");
+            }
+        }
+    }
+    assert_eq!(sent(&fake, "turn/start")[0]["outputSchema"], schema);
+}
+
 /// Run one account frame of the mode against the scripted App Server.
 async fn account_call(fake: &Fake, script: Vec<Value>, frame: Value) -> Value {
     let launch = fake.observations().len();

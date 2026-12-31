@@ -51,8 +51,8 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Call | In the mode |
 | --- | --- |
 | Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
-| Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, run usage and usage guard |
-| Codex `workspace_read` and app tools, output schema, reports, answer deltas, turn limits | Refused |
+| Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, output schema, run usage and usage guard |
+| Codex `workspace_read` and app tools, reports, answer deltas, turn limits | Refused |
 | Claude and Codex status, usage and model reading, sign-out, sign-in by code (`code` for Claude, `device` for Codex) | Offered |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |

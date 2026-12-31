@@ -153,7 +153,8 @@ fn set_up_opt_in(
         OptIn::Schema(schema) => {
             state.schema = Some(SchemaRun::new(schema));
             state.decoder.enable_output_schema();
-            Some(launch.add_output_schema(provider))
+            // The held App Server turn takes the schema with the prompt.
+            (!local_codex(run)).then(|| launch.add_output_schema(provider))
         }
         OptIn::Reports(spec) => {
             launch.add_reports(provider, &spec);
@@ -184,7 +185,7 @@ fn local_text_turn(
     checked: &Checked<'_>,
     probe: &Path,
     plan: Option<String>,
-    session: Session<'_>,
+    (session, schema): (Session<'_>, Option<&SchemaRun>),
 ) -> Result<codex_app_server::held::HeldTurn<codex_app_server::local_only::LocalText>> {
     let chat = match session {
         Session::Ephemeral => codex_app_server::local_only::Chat::Ephemeral,
@@ -196,8 +197,11 @@ fn local_text_turn(
         .store(&environment, checked.cwd())
         .ok_or_else(|| refused("This run", "the account folder cannot be determined"))?;
     let settings = checked.settings();
+    let output_schema = schema
+        .map(|schema| serde_json::from_str(schema.schema.compact()).map_err(|_| Failure::invalid_frame()))
+        .transpose()?;
     let private = config_path(probe)?;
-    let thread = codex_app_server::local_only::Run { chat, private, account_folder, environment };
+    let thread = codex_app_server::local_only::Run { chat, private, account_folder, environment, output_schema };
     Ok(codex_app_server::local_only::held_turn(
         plan.ok_or_else(probe_failed)?,
         (settings.model, settings.effort),
@@ -234,7 +238,8 @@ async fn exchange(
     }
     let probe = prepared.probe.path();
     if local_codex(run) {
-        let held = local_text_turn(run, checked, probe, plan, prepared.session)?;
+        let turn = (prepared.session, state.schema.as_ref());
+        let held = local_text_turn(run, checked, probe, plan, turn)?;
         return Box::pin(send_local_text(run, held, probe, settled, state)).await;
     }
     match (checked.generation(), prepared.media.as_deref()) {

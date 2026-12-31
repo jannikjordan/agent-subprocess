@@ -65,6 +65,8 @@ pub(crate) struct Run<'a> {
     pub(crate) account_folder: PathBuf,
     /// The environment the App Server starts with.
     pub(crate) environment: Vec<(OsString, OsString)>,
+    /// The schema the answer has to match.
+    pub(crate) output_schema: Option<Value>,
 }
 
 enum Step {
@@ -80,6 +82,7 @@ pub(crate) struct LocalText {
     account_folder: PathBuf,
     store: Store,
     environment: Vec<(OsString, OsString)>,
+    output_schema: Option<Value>,
     /// The `sqlite_home` of the effective configuration.
     sqlite_home: Value,
     chat: Chat,
@@ -107,6 +110,7 @@ pub(crate) fn held_turn(
         store: Store::new(Provider::Codex, Some(run.account_folder.clone())),
         account_folder: run.account_folder,
         environment: run.environment,
+        output_schema: run.output_schema,
         sqlite_home: Value::Null,
         chat: run.chat,
         asked: Value::Null,
@@ -363,6 +367,9 @@ impl Route for LocalText {
 
     fn turn_settings(&self, params: &mut Value) {
         params["environments"] = json!([]);
+        if let Some(schema) = &self.output_schema {
+            params["outputSchema"] = schema.clone();
+        }
     }
 
     fn kept_as_requested(&self, thread: &Value) -> bool {
