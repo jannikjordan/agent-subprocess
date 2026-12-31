@@ -28,6 +28,9 @@ from _repository import CURRENT
 from _scenarios import install_sidecar, read_observations, workspace_directory
 from agent_subprocess import (ApiKeyAuth, Client, Prompt, ReportSpec, ReportType, RunRequest, RunSettingError,
                               Session, _client)
+from agent_subprocess._codec import run_request
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._operations.requests import RequestFrame
 from agent_subprocess._transport.core_transport import CoreTransport
 
 KEY = "made-up-api-key-that-must-not-show"
@@ -452,14 +455,56 @@ class Runs(_Runs):
                 self.assertTrue(await asyncio.to_thread(entered.wait, 30), "the schema was not read")
                 await session.cancel()
                 self.assertEqual((await session.wait()).status, "cancelled")
-                self.assertFalse(holds_key(session, (app, request)), "a cancelled session holds the key")
-                frame = sys._current_frames()[threads[0]]
-                while frame is not None:
-                    self.assertFalse(holds_key(dict(frame.f_locals), (app, request)),
-                                     f"{frame.f_code.co_name} holds the key")
-                    frame = frame.f_back
+                self.assert_no_key_held(session, (app, request), threads[0])
             finally:
                 release.set()
+
+    @unittest.skipUnless(sys.platform == "darwin", "Claude reports are verified on macOS only.")
+    async def test_a_cancel_while_the_report_types_are_read_again_leaves_no_key(self):
+        entered, release, threads, reads = threading.Event(), threading.Event(), [], []
+        loop_thread = threading.get_ident()
+
+        class Slow(ReportSpec):
+            """Report types that take their time when they are read a second time."""
+
+            def __getattribute__(self, name):
+                if name == "reports" and threading.get_ident() != loop_thread:
+                    reads.append(name)
+                    if len(reads) == 2:
+                        threads.append(threading.get_ident())
+                        entered.set()
+                        release.wait(30)
+                return object.__getattribute__(self, name)
+
+        app = ApiKeyAuth(lambda: "".join((MARK, KEY[len(MARK):])))
+        request = self.request(auth=app, reports=Slow((ReportType("step", {"note": "string"}),)))
+        async with self.install(script()).start(request) as session:
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 30), "the types were not read twice")
+                await session.cancel()
+                self.assertEqual((await session.wait()).status, "cancelled")
+                self.assert_no_key_held(session, (app, request), threads[0])
+            finally:
+                release.set()
+
+    def assert_no_key_held(self, session: Session, apps: tuple, thread: int):
+        """Neither the session, an encoded frame nor the blocked worker holds the key."""
+        self.assertFalse(holds_key(session, apps), "a cancelled session holds the key")
+        written = [bytes(held.data) for held in gc.get_objects() if isinstance(held, RequestFrame)]
+        self.assertFalse(any(MARK.encode() in data for data in written), "an encoded frame holds the key")
+        frame = sys._current_frames()[thread]
+        while frame is not None:
+            self.assertFalse(holds_key(dict(frame.f_locals), apps), f"{frame.f_code.co_name} holds the key")
+            frame = frame.f_back
+
+    async def test_a_frame_with_a_key_keeps_the_limit(self):
+        line, auth = b'{"type":"run"}\n', ApiKeyAuth(KEY)
+        whole = run_request._add_key(line, auth)
+        with patch.object(run_request, "MAX_OUTBOUND_FRAME_BYTES", len(whole)):
+            self.assertEqual(len(run_request._add_key(line, auth)), len(whole))
+        with patch.object(run_request, "MAX_OUTBOUND_FRAME_BYTES", len(whole) - 1):
+            with self.assertRaises(WireError):
+                run_request._add_key(line, auth)
 
     async def test_no_raw_frame_of_a_run_with_a_key_is_traced(self):
         for auth, traced in ((ApiKeyAuth(KEY), False), ("subscription", True)):
