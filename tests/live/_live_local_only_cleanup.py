@@ -35,9 +35,13 @@ def claim_names(store, identifier):
     return {f"{digest}.lock", f"{digest}.entry"}
 
 
-def profile_folders():
-    """The empty-profile folders of the core; a row only counts them."""
-    return set(Path("/tmp").glob("agent-subprocess-claude-profiles-*"))
+def profile_folders(private):
+    """The empty-profile folders of the core, which no call may leave.
+
+    A debug build makes them below TMPDIR, which a row sets to `private`.
+    """
+    bases = (Path(private), Path("/tmp"))
+    return {folder for base in bases for folder in base.glob("agent-subprocess-claude-profiles-*")}
 
 
 class Leftovers:

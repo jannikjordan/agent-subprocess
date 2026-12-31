@@ -118,7 +118,7 @@ class LiveRows(AppToolsFixture):
         facts = {"row": name, "os": sys.platform, "pass": False}
         before = account_settings()
         self.log.unlink(missing_ok=True)
-        profiles = cleanup.profile_folders()
+        profiles = cleanup.profile_folders(self.marker)
         self.watch = watching.Watch(self.marker, sockets=sockets)
         try:
             with self.watch:
@@ -127,12 +127,14 @@ class LiveRows(AppToolsFixture):
             self.assertEqual(facts["left"], [], f"{name}: processes are left")
             facts["settings_unchanged"] = account_settings() == before
             self.assertTrue(facts["settings_unchanged"], f"{name}: the account settings changed")
+            left = cleanup.profile_folders(self.marker) - profiles
+            self.assertEqual(len(left), 0, f"{name}: profile folders are left")
             facts["pass"] = True
         finally:
             facts |= self.watch.facts()
             self.watch.stop_left()
             self.leftovers.pids |= {pid for pid, _ in self.watch.seen}
-            facts["profile_folders_left"] = len(cleanup.profile_folders() - profiles)
+            facts["profile_folders_left"] = len(cleanup.profile_folders(self.marker) - profiles)
             emit(facts)
 
     def starts(self):
@@ -197,6 +199,14 @@ class LiveRows(AppToolsFixture):
 
 @unittest.skipUnless(POSIX and CLAUDE and ACCOUNT, "requires a signed-in Claude, an account folder and a build")
 class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
+    async def test_account_calls_by_option(self):
+        """Row 1 without a prompt: status, usage and models answer in the mode."""
+        client = self.client(local_only=True)
+        with self.row("1 account calls in the mode") as facts:
+            status = await client.local_only_status()
+            self.assertEqual((status.on, status.source), (True, "client"))
+            facts["account"], facts["reads"] = await self.account_answers(client), READS
+
     async def test_mode_by_option_in_a_hostile_workspace(self):
         """Rows 1, 3, 8 and the normal end of row 9. Four prompts."""
         markers = self.root / "markers"
@@ -207,8 +217,6 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
         with self.row("1,3,8,9-normal mode by option") as facts:
             status = await client.local_only_status()
             self.assertEqual((status.on, status.source), (True, "client"))
-            facts["account"], facts["reads"] = await self.account_answers(client), READS
-            self.log.unlink()
             kept = entries()
             first = await self.answer(client, self.request(CODEWORDS, session="persistent"))
             facts["entries_written"] = entries() - kept
