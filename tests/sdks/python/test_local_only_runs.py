@@ -127,9 +127,10 @@ class Offered(unittest.IsolatedAsyncioTestCase):
 
     async def assert_refused(self, script: list, **request):
         """A report about a command that the run did not send ends it."""
-        for step in script:
-            if step.get("send", {}).get("type") == "command_lifecycle":
-                step["send"]["command_uuid"] = "00000000-0000-4000-8000-0000000000bb"
+        at = next(i for i, step in enumerate(script) if step.get("send", {}).get("type") == "command_lifecycle")
+        script[at]["send"]["command_uuid"] = "00000000-0000-4000-8000-0000000000bb"
+        # That report ends the run, so Claude has nothing to send after it.
+        del script[at + 1:]
         _, result = await self.run_offered(script, **request)
         self.assertEqual((result.status, result.error.code), ("failed", "local_only_refused"))
 

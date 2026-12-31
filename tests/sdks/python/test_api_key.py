@@ -372,8 +372,9 @@ class Runs(_Runs):
                     self.assertTrue(result.text == "Synthetic [key removed]", "the answer kept the key")
 
     async def test_a_second_answer_to_the_proof_takes_the_sign_in_back(self):
-        steps = script()
-        steps.insert(-2, steps[2])
+        # The second answer ends the run, so Claude has nothing to send after it.
+        steps = script()[:-2]
+        steps.append(steps[2])
         result = await self.run_once(self.install(steps), self.request())
         self.assertEqual((result.status, result.error.code, result.auth_source), ("failed", "auth_mismatch", None))
 
@@ -516,7 +517,8 @@ class Runs(_Runs):
 
     async def test_another_sign_in_sends_no_prompt(self):
         plan = {"apiProvider": "firstParty", "subscriptionType": "Claude Max"}
-        client = self.install(script(plan))
+        # The run ends at the answer to `initialize`, so Claude expects no prompt.
+        client = self.install(script(plan)[:3])
         result = await self.run_once(client, self.request())
         self.assertEqual((result.status, result.error.code, result.auth_source), ("failed", "auth_mismatch", None))
         self.assertEqual(self.prompts(), 0)
