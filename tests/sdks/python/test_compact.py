@@ -82,7 +82,7 @@ class Compact(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_proven_compaction_succeeds(self):
         result = await self.compact(self.install(script(self.session)))
-        self.assertEqual(result, CompactResult("claude", "succeeded"))
+        self.assertEqual(result, CompactResult("claude", "succeeded"), result.error and result.error.message)
         launched = [row["argv"] for row in self.observed()
                     if row.get("kind") == "session" and "argv" in row and "--help" not in row["argv"]]
         self.assertNotIn("--disable-slash-commands", launched[-1])
