@@ -2,17 +2,51 @@
 
 use super::diagnostics::{claude_api_diagnostic, claude_api_status, output_invalid};
 use super::{Decoded, Decoder, EventKind, TextMember, claude_turn_failed, invalid_record, nonempty_text, token, usage};
+use crate::account::auth::api_key;
 use crate::base::failure::Failure;
 use crate::providers::Permission;
 use crate::providers::launch::CLAUDE_WEB_SEARCH;
 use crate::run::run_usage::RunUsage;
 use serde_json::{Map, Value};
 
+/// What the provider said about the API key of a run, by the category of
+/// Claude's error record. A bare 402 has none and stays a general error.
+#[derive(Clone, Copy)]
+pub(super) enum KeyRefusal {
+    None,
+    Credentials,
+    Credit,
+}
+
+impl KeyRefusal {
+    pub(super) fn note(&mut self, message: &Map<String, Value>) {
+        match message.str_at("error") {
+            Some("authentication_failed") => *self = Self::Credentials,
+            Some("billing_error") => *self = Self::Credit,
+            _ => {}
+        }
+    }
+
+    fn failure(self) -> Option<Failure> {
+        match self {
+            Self::None => None,
+            Self::Credentials => Some(api_key::credentials_refused()),
+            Self::Credit => Some(api_key::credit_exhausted()),
+        }
+    }
+}
+
 const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
 impl Decoder {
     pub(super) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let decoded = self.check_claude_result(event)?;
+        // A failed turn says more than its sentence about the key.
+        if self.error.is_some()
+            && let Some(failure) = self.api_key.and_then(KeyRefusal::failure)
+        {
+            self.error = Some(failure);
+        }
         if !self.refused {
             return Ok(decoded);
         }

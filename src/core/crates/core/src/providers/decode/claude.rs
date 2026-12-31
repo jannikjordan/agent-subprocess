@@ -167,6 +167,9 @@ impl Decoder {
             return self.claude_stream(event, primary);
         }
         if kind == "assistant" {
+            if primary && let Some(refusal) = &mut self.api_key {
+                refusal.note(event);
+            }
             if self.check_claude_message(event.get("message"), false)? && primary {
                 return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
             }

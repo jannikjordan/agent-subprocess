@@ -30,10 +30,11 @@ NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex
     "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})
 AUTH_SOURCES = frozenset({"api_key", "subscription"})
-ERROR_CODES = frozenset({"agent_limit", "auth_check_failed", "auth_required", "cancelled",
-    "cli_missing", "core_error", "invalid_request", "local_only_refused", "local_only_required",
-    "permission_denied", "policy_invalid", "protocol_error", "provider_error", "quota_exceeded",
-    "session_busy", "session_not_found", "subscription_required", "timeout", "unsupported_setting"})
+ERROR_CODES = frozenset({"agent_limit", "auth_check_failed", "auth_mismatch", "auth_required",
+    "cancelled", "cli_missing", "core_error", "credentials_refused", "credit_exhausted",
+    "invalid_request", "local_only_refused", "local_only_required", "permission_denied",
+    "policy_invalid", "protocol_error", "provider_error", "quota_exceeded", "session_busy",
+    "session_not_found", "subscription_required", "timeout", "unsupported_setting"})
 RUN_ONLY_ERROR_CODES = frozenset({"image_cleanup_failed", "image_generation_failed",
     "image_validation_failed", "limit_turns", "limit_unsupported", "model_catalog_unavailable",
     "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch",

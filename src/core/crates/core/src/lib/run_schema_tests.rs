@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+mod api_key_run_tests;
 mod codex_image_tests;
 mod local_only_run_tests;
 

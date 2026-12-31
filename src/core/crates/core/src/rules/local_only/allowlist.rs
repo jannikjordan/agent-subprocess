@@ -59,6 +59,8 @@ pub(crate) struct Route {
     /// Provider tools: web search, image generation and the like.
     pub(crate) native_tools: bool,
     pub(crate) extra_arguments: bool,
+    /// The run signs in with an API key; the mode proves a personal plan.
+    pub(crate) api_key: bool,
 }
 
 /// Refuse what the mode does not offer. Without the mode nothing is asked.
@@ -128,6 +130,8 @@ pub(super) fn route_rule(route: Route) -> Option<&'static str> {
         Some("image input is not qualified yet")
     } else if route.native_tools {
         Some("provider tools are not qualified")
+    } else if route.api_key {
+        Some("an API key has no personal plan to prove")
     } else {
         executable_rule(route.extra_arguments)
     }

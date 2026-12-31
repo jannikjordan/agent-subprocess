@@ -1,6 +1,7 @@
 //! Reads the native events of both CLIs: what one run has observed so far.
 //! Each provider's records are interpreted in its own module.
 
+use claude_result::KeyRefusal;
 use super::{Permission, Provider, is_token};
 use crate::base::failure::Failure;
 use crate::run::reports::{Output as ReportOutput, Parser as ReportParser, ReportSpec};
@@ -70,6 +71,8 @@ pub struct Decoder {
     output_schema: bool,
     /// Claude refused the prompt as a command, so the run has no answer.
     refused: bool,
+    /// Set for a run with an API key, with what the provider said about it.
+    api_key: Option<KeyRefusal>,
     codex_authority: Option<CodexAuthority>,
     reports: Option<ReportAdapter>,
     report_record: ReportRecord,
@@ -168,6 +171,7 @@ impl Decoder {
             closed: false,
             output_schema: false,
             refused: false,
+            api_key: None,
             codex_authority: None,
             reports: None,
             report_record: ReportRecord::default(),
@@ -197,6 +201,12 @@ impl Decoder {
 
     pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
         self.collect_usage = enabled;
+        self
+    }
+
+    /// A run signed in with an API key tells why the provider refused it.
+    pub(crate) fn with_api_key(mut self, api_key: bool) -> Self {
+        self.api_key = api_key.then_some(KeyRefusal::None);
         self
     }
 

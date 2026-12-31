@@ -3,6 +3,7 @@
 //! from outside and no organization policy. A later report that says otherwise
 //! ends the run. Nothing read here reaches events, errors or logs.
 
+use crate::account::auth::api_key;
 use crate::account::local_only::judged;
 use crate::base::failure::Failure;
 use crate::providers::local_only_switches;
@@ -19,6 +20,8 @@ const SCHEMA_TOOL: &str = "StructuredOutput";
 /// The expectation of one held process. It is passed to the exchange that
 /// holds the prompt.
 pub(crate) struct Proof {
+    /// Set where the proof is of the API key alone.
+    key: bool,
     /// The function a refusal names.
     function: &'static str,
     /// The flag settings Claude has to report, with every switch.
@@ -49,7 +52,17 @@ impl Proof {
         if operand(argv, "--json-schema").is_some() {
             tools.push(SCHEMA_TOOL.to_owned());
         }
-        Self { function: RUN, settings, tools }
+        Self { key: false, function: RUN, settings, tools }
+    }
+
+    /// The proof that a run with an API key signs in with it and nothing else.
+    pub(crate) fn api_key(argv: &[OsString]) -> Self {
+        Self { key: true, ..Self::local_only(argv) }
+    }
+
+    /// Whether the settings and MCP servers have to be shown as well.
+    pub(crate) fn asks_settings(&self) -> bool {
+        !self.key
     }
 
     /// The proof of an app tools run, so that a refusal names that function.
@@ -59,11 +72,17 @@ impl Proof {
 
     /// The failure of an answer that is missing, repeated or unreadable.
     pub(crate) fn unproven(&self) -> Failure {
+        if self.key {
+            return api_key::mismatch();
+        }
         refused(self.function, "Claude did not prove that everything is closed")
     }
 
     /// The failure of anything that says the run is not closed.
     pub(crate) fn refuse(&self, rule: &str) -> Failure {
+        if self.key {
+            return api_key::mismatch().contradicting();
+        }
         refused(self.function, rule).contradicting()
     }
 
@@ -85,6 +104,9 @@ impl Proof {
 
     /// Check the reply to `initialize`.
     pub(crate) fn initialized(&self, reply: &Value) -> Result<(), Failure> {
+        if self.key {
+            return self.require(api_key::account_names_the_key(&reply["account"]), "");
+        }
         self.require(
             reply["remote_control_available"] == false,
             "Claude did not report remote control as unavailable",
@@ -134,7 +156,9 @@ impl Proof {
 
     /// Check a `system/init` record, the first report after the prompt.
     pub(crate) fn report(&self, record: &Value) -> Result<(), Failure> {
-        self.own_setup(record)?;
+        if !self.key {
+            self.own_setup(record)?;
+        }
         let tools = names(&record["tools"]).is_some_and(|tools| {
             tools.iter().all(|tool| self.tools.iter().any(|allowed| allowed == tool))
         });
@@ -142,7 +166,11 @@ impl Proof {
             tools
                 && empty_list(&record["mcp_servers"])
                 && record["permissionMode"] == "dontAsk"
-                && record["apiKeySource"] == "none",
+                && if self.key {
+                    api_key::report_names_the_key(record)
+                } else {
+                    record["apiKeySource"] == "none"
+                },
             "Claude reported tools, servers or a mode that the run did not ask for",
         )
     }

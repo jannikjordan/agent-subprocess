@@ -279,7 +279,10 @@ internal static class ErrorCodes
     public const string LocalOnlyRequired = "local_only_required";
     public const string LocalOnlyRefused = "local_only_refused";
     public const string PolicyInvalid = "policy_invalid";
-    public static readonly IReadOnlyList<string> All = [CliMissing, InvalidRequest, UnsupportedSetting, PermissionDenied, AuthRequired, SubscriptionRequired, AuthCheckFailed, QuotaExceeded, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, SessionNotFound, SessionBusy, AgentLimit, LocalOnlyRequired, LocalOnlyRefused, PolicyInvalid];
+    public const string AuthMismatch = "auth_mismatch";
+    public const string CredentialsRefused = "credentials_refused";
+    public const string CreditExhausted = "credit_exhausted";
+    public static readonly IReadOnlyList<string> All = [CliMissing, InvalidRequest, UnsupportedSetting, PermissionDenied, AuthRequired, SubscriptionRequired, AuthCheckFailed, QuotaExceeded, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, SessionNotFound, SessionBusy, AgentLimit, LocalOnlyRequired, LocalOnlyRefused, PolicyInvalid, AuthMismatch, CredentialsRefused, CreditExhausted];
 }
 
 internal static class RunOnlyErrorCodes

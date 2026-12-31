@@ -312,7 +312,8 @@ pub(crate) async fn run(
         decoder: Decoder::new(request.provider, permissions)
             .persistent(request.persistent, request.resume_session_id.as_deref()).one_session(local_only != LocalOnly::Off)
             .collect_usage(request.run_usage)
-            .expect_max_turns(request.max_turns),
+            .expect_max_turns(request.max_turns)
+            .with_api_key(request.auth.key().is_some()),
         answer_bytes: 0,
         partial_text: request.max_turns.map(|_| String::new()),
         inventory_events: request.inventory_events,
