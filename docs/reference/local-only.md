@@ -106,15 +106,16 @@ The browser that a sign-in opens is your own program. The library neither checks
 - The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
 - Every start of the CLI uses an empty Anthropic profile, as runs do.
 - The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
-- Before the updater starts, the account and plan are read as for a run. Organization settings may
-  reach a process that starts signed in, and whether the updater fetches them is not measured. A plan
-  the mode does not offer, or one that cannot be told, gives `local_only_refused` and no updater runs.
-  Signed out is allowed.
+- Before the updater starts, the account and plan are read as for a run. A plan the mode does not
+  offer, or one that cannot be told, gives `local_only_refused`. Signed out is allowed.
+- The reason: organization settings may reach a process that starts signed in. Whether the updater
+  fetches them is not measured.
 - The update channel and the minimum version still apply. The library reads them from the person's `settings.json` and passes them on. A value it cannot read refuses the call, and so does a managed source that sets either.
 - `DISABLE_UPDATES` in the person's `env`, in a managed `env` or in the environment of the call
   reaches the updater, as without the mode, and `check_cli_update` says
-  `updates_disabled` in `reason`. A managed source may set it only to a value that blocks
-  (`1`, `true`, `yes` or `on`); any other value refuses the call.
+  `updates_disabled` in `reason`.
+- A managed source may set `DISABLE_UPDATES` only to `1`, `true`, `yes` or `on`. Any other value
+  refuses the call.
 - `DISABLE_AUTOUPDATER` and
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stop only background updates, so they are not passed on.
 - The person's settings are not changed.
