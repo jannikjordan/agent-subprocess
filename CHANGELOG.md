@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.28.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Update a core that you build or ship yourself together with the SDK. An older core is refused.
+- Read `check.status` after `update_cli`. An unusable new version is now `updated` with `unfit`, and `after` can be `None`.
+- Move `.env` out of the Codex account folder where you use local calls only. Codex is refused otherwise.
+- Retry `auth_busy` from `update_cli` and sign-ins with local calls only. No other change is needed to update in the mode.
+
+### Added
+
+- **Updates:** `update_cli` says in `check` whether the new version starts and fits. [Check](docs/reference/installers.md#check-of-the-new-version)
+- **Sign-in with local calls only:** Claude's `gui` and `terminal` sign-ins work with the mode on, beside sign-in by code. [Sign-in](docs/reference/local-only.md#sign-in)
+- **Updates with local calls only:** Your update channel and minimum version still apply.
+- **Updates with local calls only:** `DISABLE_UPDATES` still counts, and the check says so.
+- **Updates with local calls only:** `check_cli_update` and `update_cli` work for Claude. [Updates](docs/reference/local-only.md#updates)
+- **Codex update check with local calls only:** `check_cli_update("codex")` works; `update_cli("codex")` stays refused. [Updates](docs/reference/local-only.md#updates)
+
+### Fixed
+
+- **Local calls only:** A `.env` in the Codex account folder now refuses every Codex start.
+
 ## 0.27.0
 
 <!-- Generated from changes/ -->

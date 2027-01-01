@@ -147,6 +147,7 @@ MCP servers and plugins.
 | 0.25.0 | An app can run restricted Claude prompts with its own API key instead of a signed-in plan |
 | 0.26.0 | An app or the administrator can keep restricted Codex runs and Codex account calls local too |
 | 0.27.0 | An app can shorten a restricted Claude chat with `compact()` and go on in it, with local calls only too |
+| 0.28.0 | An app can update Claude Code and sign in through the browser or a terminal with local calls only, and check for Codex updates |
 
 ### Verification goals and limits
 
