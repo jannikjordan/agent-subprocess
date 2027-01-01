@@ -10,7 +10,7 @@ use crate::base::failure::Failure;
 use crate::providers::{compaction, local_only_switches};
 use crate::rules::compact;
 use crate::rules::local_only::refused;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::sync::OnceLock;
