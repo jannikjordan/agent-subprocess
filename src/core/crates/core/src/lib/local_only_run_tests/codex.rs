@@ -748,9 +748,8 @@ async fn a_codex_sign_out_runs_in_the_mode() {
     assert_eq!(sent(&fake, "account/logout").len(), 1);
 }
 
-#[tokio::test]
-async fn codex_status_usage_and_models_are_read_in_the_mode() {
-    let fake = host();
+/// A Codex that answers a listing with its account, usage and models.
+fn listed_account(fake: &Fake) {
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     scenario["account"]["result"] = signed(json!({"type":"chatgpt", "planType":"plus"}));
@@ -761,6 +760,12 @@ async fn codex_status_usage_and_models_are_read_in_the_mode() {
     scenario["usage"] = json!({"result":{"rateLimits":{"limitId":"codex", "primary":{
         "windowDurationMins":10080, "usedPercent":40, "resetsAt":1_950_000_000}}}});
     fs::write(&path, scenario.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn codex_status_usage_and_models_are_read_in_the_mode() {
+    let fake = host();
+    listed_account(&fake);
     let frame = json!({"type":"list_providers", "include_usage":true, "include_models":true,
         "deadline_seconds":18.0, "executables":{"codex":[launcher(&fake)]}});
     let result = dispatch(&fake, frame, true).await;
@@ -776,6 +781,15 @@ async fn codex_status_usage_and_models_are_read_in_the_mode() {
 #[tokio::test]
 async fn a_guarded_codex_run_of_the_mode_reaches_its_prompt() {
     let fake = host();
+    guarded_account(&fake);
+    let frame = run_frame(&fake, &json!({"provider":"codex", "max_used_percent":{"weekly":80}}));
+    let result = dispatch(&fake, frame, true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(sent(&fake, "turn/start").len(), 1);
+}
+
+/// A Codex that answers the usage check of a guarded run and then the run.
+fn guarded_account(fake: &Fake) {
     let methods = ["initialize", "account/read", "getAuthStatus", "config/read", "config/read",
         "account/read", "account/rateLimits/read", "account/read", "getAuthStatus"];
     let mut probe = Vec::new();
@@ -787,15 +801,11 @@ async fn a_guarded_codex_run_of_the_mode_reaches_its_prompt() {
             probe.extend(asks_requirements());
         }
     }
-    Server::new().install(&fake);
+    Server::new().install(fake);
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     scenario["session"]["first"] = json!([probe]);
     fs::write(path, scenario.to_string()).unwrap();
-    let frame = run_frame(&fake, &json!({"provider":"codex", "max_used_percent":{"weekly":80}}));
-    let result = dispatch(&fake, frame, true).await;
-    assert_eq!(result["status"], "succeeded", "{result}");
-    assert_eq!(sent(&fake, "turn/start").len(), 1);
 }
 
 #[tokio::test]

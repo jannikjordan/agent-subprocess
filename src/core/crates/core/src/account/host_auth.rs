@@ -384,7 +384,7 @@ async fn select<'a, T>(
         }
         vec![Path::new(&argv[0]).to_path_buf()]
     } else {
-        crate::install::discovery::host_candidates(provider, platform)
+        operation::discovery_candidates(provider, platform)
     };
     let mut first = None;
     for binary in candidates {
@@ -440,7 +440,7 @@ async fn select<'a, T>(
                 *detected = facts;
                 return Ok(value);
             }
-            Err(error) if stop.is_set() || executable.is_some() => {
+            Err(error) if stop.is_set() || executable.is_some() || account_wide(&error) => {
                 *detected = facts;
                 return Err(error);
             }
@@ -459,6 +459,11 @@ async fn select<'a, T>(
         Failure::cli_missing()
         .into()
     }))
+}
+
+/// A refusal that ends the search and is what the app is told.
+fn account_wide(error: &Error) -> bool {
+    matches!(error, Error::Fail(failure) if failure.is_account_wide())
 }
 
 /// The sign-in routes that rest on the CLI probe; the others refuse on their own.
@@ -510,6 +515,40 @@ pub(crate) async fn inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An earlier CLI that does not qualify must not hide why no other one can.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_of_the_account_ends_the_search_and_is_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        process::start_test_spawner();
+        let root = crate::system::platform::TemporaryDirectory::new().unwrap();
+        // Too old, and it puts the file there before the next CLI is asked.
+        let script = root.path().join("script");
+        std::fs::write(&script, "#!/bin/sh\necho 'codex-cli 0.1.0'\n: > \"$CODEX_HOME/.env\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = root.path().join("old");
+        process::copy_program(&script, &old);
+        let candidates = vec![old.clone(), old];
+        let mut environment = crate::providers::child_environment();
+        environment.push(("CODEX_HOME".into(), root.path().into()));
+        let (_handle, stop) = process::stop_channel();
+        let mut detected = Detection::default();
+        let local_only = LocalOnly::On(crate::system::policy::Source::Client);
+        let search = select(
+            Provider::Codex,
+            None,
+            root.path(),
+            &stop,
+            Instant::now() + Duration::from_secs(8),
+            (&mut detected, local_only),
+            async |_, _| Ok(()),
+        );
+        let search = operation::TEST_DISCOVERY_CANDIDATES.scope(candidates, search);
+        let error = process::CHILD_ENVIRONMENT.scope(environment, search).await.unwrap_err().into_failure();
+        assert_eq!(error.code, "local_only_refused", "{error:?}");
+        assert!(error.message.contains("`.env`"), "{error:?}");
+    }
 
     #[test]
     fn only_a_status_takes_include_identity() {

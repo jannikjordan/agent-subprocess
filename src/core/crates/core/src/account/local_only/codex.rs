@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 const MANAGED: &str = "this computer has a managed Codex configuration, which wins over the switches of the mode";
 const DOTENV: &str = "`.env` in the Codex account folder is there or cannot be ruled out, and Codex loads it at every start, where it can set PATH, proxies and certificate files; remove or rename it";
+const START: &str = "Starting Codex";
 const SYSTEM_FILE: &str = "/etc/codex/managed_config.toml";
 
 /// The gate of one Codex start, checked right before the process starts.
@@ -33,14 +34,19 @@ pub(crate) fn codex_start(local_only: LocalOnly) -> StartGate {
 fn no_dotenv(launch: &Spec) -> Result<(), Failure> {
     let folder = Provider::Codex.store(&launch.env, &launch.cwd);
     let none = folder.is_some_and(|folder| absent(&folder.join(".env")));
-    if none { Ok(()) } else { Err(refused("This run", DOTENV)) }
+    if none { Ok(()) } else { Err(of_the_account(DOTENV)) }
+}
+
+/// A refusal that no other CLI of this account can escape.
+fn of_the_account(rule: &str) -> Failure {
+    refused(START, rule).account_wide()
 }
 
 /// No managed configuration, or one that cannot be ruled out.
 fn unmanaged(fixture: Option<&Path>) -> Result<(), Failure> {
     let file = fixture.map_or_else(|| PathBuf::from(SYSTEM_FILE), |root| root.join("codex-managed_config.toml"));
     let none = absent(&file) && no_managed_preferences(fixture);
-    if none { Ok(()) } else { Err(refused("This run", MANAGED)) }
+    if none { Ok(()) } else { Err(of_the_account(MANAGED)) }
 }
 
 fn absent(path: &Path) -> bool {

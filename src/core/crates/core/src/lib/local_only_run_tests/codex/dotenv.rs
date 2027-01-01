@@ -1,6 +1,8 @@
 //! A `.env` in the account folder refuses every Codex start of the mode.
 
 use super::*;
+use crate::run_test_hooks::BEFORE_SPAWN;
+use crate::system::process::Spec;
 
 const NAMED: &str = "`.env` in the Codex account folder";
 
@@ -45,22 +47,6 @@ async fn every_kind_of_start_is_refused_before_a_codex_process() {
     }
 }
 
-/// The version check, the account and the model reading of a listing.
-#[tokio::test]
-async fn a_listing_starts_no_codex() {
-    let fake = marked();
-    let frame = json!({"type":"list_providers", "include_usage":true, "include_models":true,
-        "deadline_seconds":18.0, "executables":{"codex":[launcher(&fake)]}});
-    let result = dispatch(&fake, frame, true).await;
-    let codex = result["providers"].as_array().unwrap().iter()
-        .find(|entry| entry["provider"] == "codex").unwrap();
-    assert_named("listing", &fake, codex);
-    let started: Vec<_> = fake.observations().into_iter()
-        .filter(|row| row["argv"].to_string().contains("app-server"))
-        .collect();
-    assert!(started.is_empty(), "{started:?}");
-}
-
 /// Nothing is kept from an earlier look, and a refused resume keeps its entry.
 #[tokio::test]
 async fn a_file_that_appears_refuses_the_next_start_and_keeps_the_chat() {
@@ -80,21 +66,109 @@ async fn a_file_that_appears_refuses_the_next_start_and_keeps_the_chat() {
     assert_eq!(resumed["status"], "succeeded", "{resumed}");
 }
 
-/// The account check runs, then the file appears before the run's own start.
-#[tokio::test]
-async fn a_file_written_by_the_account_check_stops_the_run_itself() {
+/// The operations that start Codex, each with a Codex that would answer.
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Run,
+    GuardedRun,
+    Listing,
+    SignInFacts,
+    Status,
+    SignOut,
+    SignIn,
+}
+
+impl Operation {
+    async fn perform(self, fake: &Fake) -> Value {
+        match self {
+            Self::Run => run(fake, &Server::new(), json!({})).await,
+            Self::GuardedRun => {
+                guarded_account(fake);
+                let extra = json!({"provider":"codex", "max_used_percent":{"weekly":80}});
+                dispatch(fake, run_frame(fake, &extra), true).await
+            }
+            Self::Listing => listed(fake, json!({"include_usage":true, "include_models":true})).await,
+            Self::SignInFacts => {
+                let asked = json!({"operation":"auth", "include_usage":false, "operation_facts_v1":true});
+                listed(fake, asked).await
+            }
+            Self::Status => {
+                let script = vec![
+                    json!({"expect":{"id":3, "method":"account/read"}}),
+                    respond(3, signed(json!({"type":"chatgpt", "planType":"plus"}))),
+                ];
+                account_call(fake, script, auth_frame(fake, json!({"action":"status"}))).await
+            }
+            Self::SignOut => {
+                let script = vec![
+                    json!({"expect":{"id":3, "method":"account/read"}}),
+                    respond(3, signed(json!({"type":"chatgpt", "planType":"plus"}))),
+                    json!({"expect":{"id":4, "method":"account/logout"}}),
+                    respond(4, json!({})),
+                    json!({"expect":{"id":5, "method":"account/read"}}),
+                    respond(5, signed(Value::Null)),
+                ];
+                account_call(fake, script, auth_frame(fake, json!({"action":"sign_out"}))).await
+            }
+            Self::SignIn => {
+                let frame = auth_frame(fake, json!({"action":"sign_in", "method":"device"}));
+                account_call(fake, Vec::new(), frame).await
+            }
+        }
+    }
+}
+
+/// The Codex entry of a listing in which no program of another provider starts.
+async fn listed(fake: &Fake, asked: Value) -> Value {
+    listed_account(fake);
+    let mut frame = json!({"type":"list_providers", "deadline_seconds":18.0,
+        "executables":{"codex":[launcher(fake)], "claude":["/nonexistent/claude"]}});
+    frame.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+    let result = dispatch(fake, frame, true).await;
+    result["providers"].as_array().unwrap().iter()
+        .find(|entry| entry["provider"] == "codex").unwrap().clone()
+}
+
+/// Write the file right before the start with this index, and give what the
+/// operation answered, the labels of its starts and its processes.
+async fn appearing(operation: Operation, index: usize) -> (Fake, Value, Vec<&'static str>, usize) {
     let fake = host();
-    Server::new().install(&fake);
-    let path = fake.root.path().join("scenario.json");
-    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let first = scenario["session"]["first"][0].as_array_mut().unwrap();
-    // The fake resolves the name from its own folder, which holds `.codex`.
-    first.insert(first.len() - 1, json!({"touch":".codex/.env"}));
-    fs::write(&path, scenario.to_string()).unwrap();
-    let result = dispatch(&fake, run_frame(&fake, &json!({"provider":"codex"})), true).await;
-    assert_named("later start", &fake, &result);
-    assert!(sent(&fake, "turn/start").is_empty());
-    assert!(sent(&fake, "thread/start").is_empty());
+    let file = account_folder(&fake).join(".env");
+    let starts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&starts);
+    let hook: Box<dyn Fn(&Spec) -> std::io::Result<()>> = Box::new(move |spec| {
+        if seen.borrow().len() == index {
+            fs::write(&file, "")?;
+        }
+        seen.borrow_mut().push(spec.label);
+        Ok(())
+    });
+    let result = BEFORE_SPAWN.scope(hook, operation.perform(&fake)).await;
+    let processes = fake.observations().iter().filter(|row| row["argv"].is_array()).count();
+    let starts = starts.borrow().clone();
+    (fake, result, starts, processes)
+}
+
+/// Whatever was started before, no later start happens: version and help
+/// probes, account, usage and model reading, the session and the sign-in.
+#[tokio::test]
+async fn a_file_that_appears_refuses_every_later_start() {
+    use Operation::*;
+    for operation in [Run, GuardedRun, Listing, SignInFacts, Status, SignOut, SignIn] {
+        for index in 0.. {
+            let (fake, result, starts, processes) = appearing(operation, index).await;
+            let Some(label) = starts.get(index) else {
+                assert!(!result.to_string().contains(NAMED), "{operation:?}: {result}");
+                println!("{operation:?} starts: {starts:?}");
+                assert!(index > 0, "{operation:?}: {result}");
+                break;
+            };
+            let at = format!("{operation:?} before {label} ({index} of {starts:?})");
+            assert_eq!(processes, index, "{at}: {result}");
+            assert!(result.to_string().contains(NAMED), "{at}: {result}");
+            assert!(!result.to_string().contains(account_folder(&fake).to_str().unwrap()), "{at}: {result}");
+        }
+    }
 }
 
 #[tokio::test]

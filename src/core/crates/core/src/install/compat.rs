@@ -105,9 +105,11 @@ impl Help {
     }
 }
 
-/// Metadata never fails an operation; only a requested stop is passed on.
+/// Metadata never fails an operation; only a requested stop and a refusal of
+/// the whole account are passed on.
 fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
     match probe {
+        Err(Error::Fail(failure)) if failure.is_account_wide() => Err(failure.into()),
         Err(error) if stopped => Err(error),
         probe => Ok(probe.unwrap_or_default()),
     }
