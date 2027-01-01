@@ -1781,7 +1781,11 @@ mod claude_configured {
             edit(&case, |v| {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
                 steps.truncate(4);
+                // Its answer shows that the core has read the `init` before it:
+                // a stop that crosses the `init` is written twice.
                 steps.extend([
+                    json!({"send":{"type":"control_request","request_id":"policy-tool","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"true"},"tool_use_id":"tool-1"}}}),
+                    json!({"expect":{"type":"control_response","response":{"request_id":"policy-tool"}}}),
                     json!({"touch":"policy-running"}),
                     json!({"expect":{"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}},"exact":true}),
                     json!({"touch":"policy-interrupted"}), json!({"expect_eof":true}), json!({"touch":"policy-eof"}),
