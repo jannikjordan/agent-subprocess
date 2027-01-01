@@ -117,6 +117,10 @@ An inventory has no events. `finished.providers` always holds two entries,
   run as ordinary runs and send no events.
 - With `outcome` `error`, `error` says why the test did not run to its end.
 
+```json
+{"type":"finished","self_test":{"operation_id":"op-1","provider":"claude","outcome":"tested","local_only":false,"system":"linux","version":"1.2.3 (Claude Code)","model":"claude-haiku-synthetic","check":{"status":"ok"},"planned_prompts":1,"sent_prompts":1,"results":[{"feature":"prompt_only","status":"works"}]}}
+```
+
 [Self test schema](../../src/protocol/schema/self-test.schema.json) ·
 [What the rows mean](../reference/self-test.md)
 
