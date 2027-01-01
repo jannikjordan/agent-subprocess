@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.27.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects.
+
+### Added
+
+- **Compact:** `client.compact()` shortens a restricted Claude chat. [Guide](docs/reference/requests.md#compact-a-restricted-chat)
+
 ## 0.26.0
 
 <!-- Generated from changes/ -->
