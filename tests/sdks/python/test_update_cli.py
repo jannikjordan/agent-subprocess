@@ -253,6 +253,16 @@ class UpdateLayoutTest(UpdateHostFixture):
                 self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
                 self.assertEqual(result.after.version, VERSIONS[provider].format("1.1.0"))
 
+    async def test_a_new_version_that_hangs_is_unproven(self):
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider):
+                cli = self.official(provider)
+                cli.script("1.0.0", cli.stage({"hang": True}))
+                with self.on_path(cli.directory):
+                    result = await asyncio.wait_for(self.client.update_cli(provider), 60)
+                self.assertEqual((result.outcome, result.error), ("unchanged", None), result)
+                self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+
     async def test_help_that_cannot_be_read_is_unproven(self):
         # What a full disk or a missing permission looks like: the help probe fails.
         for provider in _PROVIDERS:
@@ -425,17 +435,20 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             "CLAUDE_CONFIG_DIR": str(self.account), "PLANTED_VARIABLE": "caller"}))
         self.closed = Client(local_only=True)
         self.cli = self.official("claude")
+        self.cli.account = _account("max")
         self.offer_next(_proof())
 
-    def offer_next(self, session):
-        self.cli.script("1.0.0", self.cli.stage("1.1.0", session=session))
+    def offer_next(self, session, **new):
+        self.cli.script("1.0.0", self.cli.stage("1.1.0", session=session, **new))
 
     def own_settings(self, **values):
         (self.account / "settings.json").write_text(json.dumps({**self._PLANTED, **values}))
 
     async def test_update_runs_closed_and_keeps_channel_and_minimum(self):
         self.own_settings(autoUpdatesChannel="stable", minimumVersion="1.0.0")
-        with self.on_path(self.cli.directory), patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:9"}):
+        caller = {"HTTPS_PROXY": "http://127.0.0.1:9", "ANTHROPIC_CONFIG_DIR": str(self.root / "own"),
+                  "ANTHROPIC_PROFILE": "own"}
+        with self.on_path(self.cli.directory), patch.dict(os.environ, caller):
             result = await self.closed.update_cli("claude")
         self.assertEqual((result.outcome, result.error), ("updated", None), result)
         self.assertEqual(result.check, VersionCheck("ok"), result)
@@ -452,6 +465,93 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             self.assertEqual(call["env"]["PLANTED_VARIABLE"], None, call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_CRON"], "1", call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.account), call["argv"])
+            self.assertEqual(call["env"]["ANTHROPIC_PROFILE"], None, call["argv"])
+        # One empty Anthropic profile for every start of the operation.
+        profile, = {call["env"]["ANTHROPIC_CONFIG_DIR"] for call in calls}
+        self.assertNotIn(profile, (None, caller["ANTHROPIC_CONFIG_DIR"]))
+        self.assertFalse(Path(profile).exists(), profile)
+
+    def updater_runs(self):
+        return sum(call["argv"][-1] == "update" for call in self.starts())
+
+    def proof_starts(self):
+        return sum("stream-json" in call["argv"] for call in self.starts())
+
+    async def test_the_proof_starts_only_on_a_personal_plan(self):
+        for name, account, code in (
+            ("team", _account("team"), "local_only_refused"),
+            ("API key", _API_KEY, "subscription_required"),
+            ("signed out", _SIGNED_OUT, "auth_required"),
+        ):
+            with self.subTest(name):
+                self.offer_next(_proof(), account=account)
+                with self.on_path(self.cli.directory):
+                    result = await self.closed.update_cli("claude")
+                self.assertEqual((result.outcome, result.error), ("updated", None), result)
+                self.assertEqual((result.check.status, result.check.code), ("unproven", code), result)
+                self.assertEqual(self.proof_starts(), 0)
+
+    async def test_the_updater_starts_only_beside_a_plan_the_mode_offers(self):
+        for name, account in (("team", _account("team")), ("API key", _API_KEY), ("unreadable", {"odd": 1})):
+            with self.subTest(name):
+                self.cli.account = account
+                self.offer_next(_proof())
+                with self.on_path(self.cli.directory):
+                    result = await self.closed.update_cli("claude")
+                self.assertEqual(result.error.code, "local_only_refused", result)
+                self.assertEqual(result.before.version, VERSIONS["claude"].format("1.0.0"))
+                self.assertEqual(self.updater_runs(), 0)
+        self.cli.account = _SIGNED_OUT
+        self.offer_next(_proof(), account=_account("pro"))
+        with self.on_path(self.cli.directory):
+            result = await self.closed.update_cli("claude")
+        self.assertEqual((result.outcome, result.check), ("updated", VersionCheck("ok")), result)
+
+    @needs_debug_core
+    async def test_a_refusal_after_the_updater_names_the_version_before(self):
+        managed = self.root / "policy"
+        managed.mkdir(exist_ok=True)
+        with self.on_path(self.cli.directory), self.held("update-verify") as gate:
+            task = asyncio.create_task(self.closed.update_cli("claude"))
+            await self.reach(gate)
+            (managed / "managed-settings.json").write_text('{"hooks": {}}')
+            (gate / "resume").touch()
+            result = await task
+        self.assertEqual(result.error.code, "local_only_refused", result)
+        self.assertEqual(self.updater_runs(), 1)
+        self.assertEqual(result.before.version, VERSIONS["claude"].format("1.0.0"), result)
+
+    @skipIf(os.name == "nt", "a link to a folder needs a privilege on Windows")
+    async def test_the_updater_gets_the_folder_of_every_other_start(self):
+        link = self.root / "account-link"
+        link.symlink_to(self.account, target_is_directory=True)
+        with self.on_path(self.cli.directory), patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(link)}):
+            result = await self.closed.update_cli("claude")
+        self.assertEqual(result.outcome, "updated", result)
+        self.assertEqual(len({call["env"]["CLAUDE_CONFIG_DIR"] for call in self.starts()}), 1,
+                         [(call["argv"][-1], call["env"]["CLAUDE_CONFIG_DIR"]) for call in self.starts()])
+
+    async def test_a_new_version_that_hangs_in_the_proof_is_unproven(self):
+        self.offer_next([asked("initialize"), {"sleep_ms": 60000}])
+        with self.on_path(self.cli.directory):
+            result = await asyncio.wait_for(self.closed.update_cli("claude", deadline_seconds=20), 60)
+        self.assertEqual((result.outcome, result.error), ("updated", None), result)
+        self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+
+    async def test_a_stop_during_the_check_frees_the_claim(self):
+        self.offer_next([asked("initialize"), {"touch": "paused"},
+                         {"wait_for_file": "never", "timeout_ms": 30000}])
+        with self.on_path(self.cli.directory):
+            task = asyncio.create_task(self.closed.update_cli("claude"))
+            paused = self.cli.directory / "paused"
+            self.assertTrue(await wait_until(lambda: paused.exists() or task.done(), 30))
+            self.assertTrue(paused.exists(), task.done() and task.result())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 15)
+            self.cli.script("1.1.0")
+            again = await self.closed.update_cli("claude")
+        self.assertEqual((again.outcome, again.error), ("unchanged", None), again)
 
     def starts(self):
         """The starts of the CLI, without what its sessions read."""
@@ -534,7 +634,8 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
     async def test_a_managed_source_that_sets_more_refuses_before_any_start(self):
         managed = self.root / "policy"
         managed.mkdir(exist_ok=True)
-        for values in ({"hooks": {}}, {"autoUpdatesChannel": "stable"}, {"minimumVersion": "1.0.0"}):
+        for values in ({"hooks": {}}, {"autoUpdatesChannel": "stable"}, {"minimumVersion": "1.0.0"},
+                       {"env": {"DISABLE_UPDATES": "0"}}, {"env": {"DISABLE_UPDATES": 1}}):
             with self.subTest(values=values), self.on_path(self.cli.directory):
                 (managed / "managed-settings.json").write_text(json.dumps(values))
                 for reply in (await self.closed.check_cli_update("claude"),
@@ -552,6 +653,15 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             result = await self.closed.update_cli("claude")
         self.assertEqual(result.error.code, "local_only_refused", result)
         self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+
+
+def _account(plan):
+    return {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "subscriptionType": plan}
+
+
+_API_KEY = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty"}
+_SIGNED_OUT = {"loggedIn": False, "authMethod": "none"}
 
 
 def _proof(*, initialize=INITIALIZE, reply=None, servers=()):
@@ -602,9 +712,7 @@ class UpdateStageTest(UpdateHostFixture):
                 with self.on_path(cli.directory), self.held("update-revalidate") as gate:
                     task = asyncio.create_task(self.client.update_cli(provider))
                     await self.reach(gate)
-                    for step in cli.stage_binary("2.0.0"):
-                        first, second = step["rename"]
-                        os.replace(cli.directory / first, cli.directory / second)
+                    self.replace_binary(cli)
                     (gate / "resume").touch()
                     result = await task
                 self.assertEqual(result.error.code, "installer_verification_failed", result)
@@ -678,6 +786,31 @@ class UpdateStageTest(UpdateHostFixture):
                     with self.held(stage) as gate:
                         await self.cancel_at(gate, provider)
                     self.assertEqual((await self.client.update_cli(provider)).outcome, "unchanged")
+
+    async def test_a_version_that_does_not_start_is_judged_only_if_it_is_still_there(self):
+        for provider in _PROVIDERS:
+            for name, steps, meanwhile in (
+                ("gone, then back", lambda cli: [{"rename": [cli.binary.name, "old"]}],
+                 lambda cli: os.replace(cli.directory / "old", cli.binary)),
+                ("silent, then replaced", lambda cli: [cli.stage(None)], self.replace_binary),
+            ):
+                with self.subTest(provider=provider, case=name):
+                    cli = self.official(provider)
+                    cli.script("1.0.0", *steps(cli))
+                    with self.on_path(cli.directory), self.held("update-recheck") as gate:
+                        task = asyncio.create_task(self.client.update_cli(provider))
+                        await self.reach(gate)
+                        meanwhile(cli)
+                        (gate / "resume").touch()
+                        result = await task
+                    self.assertEqual(result.check, None, result)
+                    self.assertEqual(result.error.code, "installer_verification_failed", result)
+
+    @staticmethod
+    def replace_binary(cli):
+        for step in cli.stage_binary("2.0.0"):
+            first, second = step["rename"]
+            os.replace(cli.directory / first, cli.directory / second)
 
     async def test_a_second_process_finds_the_claim_held(self):
         cli = self.official("codex")

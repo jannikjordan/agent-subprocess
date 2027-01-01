@@ -7,9 +7,11 @@ use super::{channel, claim, offer_manual_route, refusal, report_error, settled, 
 use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
 use crate::base::failure::{Error, Failure};
+use crate::providers::claude_session::closed_check;
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::platform::{self, Environment, TemporaryDirectory};
 use crate::system::process::{self, CHILD_ENVIRONMENT, Spec, Stop, restricted_environment};
-use crate::providers::{Provider, local_only_update_arguments, restrict_environment};
+use crate::providers::{Provider, local_only_update_arguments};
 use crate::{run::operation, wire::protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -124,7 +126,6 @@ fn trim_failed(result: &mut Value, code: &str) {
         "update_check_failed" => &["installed"],
         "installer_selection_mismatch" => &["before", "after", "selected", "remedy", "check"],
         "installer_unavailable" => &["setup_url", "remedy"],
-        "local_only_refused" => &[],
         _ => &["before"],
     };
     result.as_object_mut().unwrap().retain(|name, _| {
@@ -168,8 +169,15 @@ impl Operation<'_> {
         let folder = crate::account::folder::environment(self.provider, self.stop, self.deadline)
             .await
             .map_err(Error::into_failure)?;
-        let mut environment = folder.environment.clone();
-        restrict_environment(&mut environment, self.provider, self.local_only);
+        let profiles = (self.provider == Provider::Claude)
+            .then(ProfileDirectory::new)
+            .transpose()?;
+        let mut environment = operation::probe_environment(
+            &folder,
+            profiles.as_ref(),
+            self.provider,
+            self.local_only,
+        );
         environment.extend(verify::host_proxies());
         CHILD_ENVIRONMENT.scope(environment, folder.keep(work)).await
     }
@@ -266,11 +274,29 @@ impl Operation<'_> {
 
         // Nothing runs unless the launcher still reaches the bound binary. The
         // update starts that file itself, so a later switch changes nothing.
+        if self.local_only.is_on() {
+            self.check_sign_in(&bound.binary, folder).await?;
+        }
         if destination.fingerprint("update-revalidate", &ctx).await?.as_ref() != Some(&bound) {
             return Err(destination_failure());
         }
         self.launch(account, &bound.binary, folder).await?;
         self.verify(destination, &ctx, (&bound, &before), result).await
+    }
+
+    /// Nobody, or a plan the mode offers, may be signed in when the updater
+    /// starts. A plan that cannot be told refuses the update.
+    async fn check_sign_in(&self, binary: &Path, cwd: &Path) -> Result<(), Failure> {
+        let checked =
+            closed_check::check_sign_in(binary, cwd, self.local_only, true, self.stop, self.deadline)
+                .await
+                .map_err(Error::into_failure);
+        process::settle_orphans(self.deadline).await?;
+        self.check_running()?;
+        checked.map_err(|error| {
+            let rule = "the plan of the signed-in account could not be read as one the mode offers";
+            stage_failure(error, crate::rules::local_only::refused("Updating a CLI", rule))
+        })
     }
 
     async fn bounded<T: Send + 'static>(
@@ -283,12 +309,14 @@ impl Operation<'_> {
 
     async fn account(&self) -> Result<Account, Failure> {
         let provider = self.provider;
+        // In the mode this is the folder bound for this call, already resolved.
+        let scoped = self.local_only.is_on().then(restricted_environment);
         self.bounded("update-home", move || {
             let home = platform::home_directory()
                 .and_then(|path| platform::resolve(&path).ok())
                 .ok_or_else(destination_failure)?;
             let variables: Vec<(OsString, OsString)> =
-                platform::environment().into_iter().collect();
+                scoped.unwrap_or_else(|| platform::environment().into_iter().collect());
             // A relative setting counts from the working directory, as it does
             // for the CLI, and every later stage gets the resolved folder.
             let cwd = std::env::current_dir().map_err(|_| destination_failure())?;

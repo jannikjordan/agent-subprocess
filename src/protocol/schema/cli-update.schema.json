@@ -150,7 +150,7 @@
           "properties": {
             "action": {"const": "update"},
             "outcome": {"enum": ["updated", "unchanged"]},
-            "check": {"properties": {"status": {"const": "unfit"}}}
+            "check": {"properties": {"status": {"enum": ["unfit", "unproven"]}}}
           },
           "required": ["action", "before", "check"],
           "propertyNames": {"enum": ["operation_id", "provider", "action", "outcome", "before", "check"]}
@@ -267,6 +267,15 @@
           },
           "required": ["action", "error"],
           "maxProperties": 5
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"const": "error"},
+            "error": {"properties": {"code": {"const": "local_only_refused"}}, "not": {"required": ["reason"]}}
+          },
+          "required": ["action", "before", "error"],
+          "maxProperties": 6
         },
         {
           "properties": {

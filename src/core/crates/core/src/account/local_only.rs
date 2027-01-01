@@ -8,6 +8,7 @@ use crate::account::trust::{
     Budget, LocalSources, harmless_setting, local_sources, managed_documents, managed_fixture,
     registry_documents,
 };
+use crate::install::host_install::{UPDATES_OFF, blocks_updates_value};
 use crate::base::failure::{Failure, Result};
 use crate::providers::{Provider, local_only_switches};
 use crate::rules::local_only::refused;
@@ -122,9 +123,10 @@ pub(crate) fn judged(settings: &Map<String, Value>) -> bool {
         let repeated = match (value, switches.get(name)) {
             // An `env` may set some of the variables, each to the same value.
             // Blocking updates only takes something away.
-            (Value::Object(set), Some(Value::Object(ours))) => set
-                .iter()
-                .all(|(name, value)| name == "DISABLE_UPDATES" || ours.get(name) == Some(value)),
+            (Value::Object(set), Some(Value::Object(ours))) => set.iter().all(|(name, value)| {
+                let blocks = name == UPDATES_OFF && value.as_str().is_some_and(blocks_updates_value);
+                blocks || ours.get(name) == Some(value)
+            }),
             (value, Some(ours)) => value == ours,
             (value, None) => name == "channelsEnabled" && *value == Value::Bool(false),
         };

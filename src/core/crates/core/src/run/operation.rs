@@ -36,6 +36,7 @@ pub(crate) use probe::base_launches;
 pub(crate) use inventory::provider_info_for;
 pub(crate) use inventory::inventory;
 pub(crate) use inventory::failed_inventory;
+pub(crate) use inventory::probe_environment;
 pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 #[cfg(test)]

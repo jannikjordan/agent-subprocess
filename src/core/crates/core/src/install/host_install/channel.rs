@@ -17,7 +17,7 @@ const MINIMUM: &str = "minimumVersion";
 /// A variable that blocks every update, the manual one too.
 /// `DISABLE_AUTOUPDATER` stops only the CLI's own background checks.
 /// https://code.claude.com/docs/en/env-vars
-pub(super) const UPDATES_OFF: &str = "DISABLE_UPDATES";
+pub(crate) const UPDATES_OFF: &str = "DISABLE_UPDATES";
 const CHANNELS: [&str; 2] = ["latest", "stable"];
 
 /// The effective channel of `profile`, or None when a source that could set it
@@ -87,7 +87,7 @@ impl Own {
 }
 
 /// Whether a value of [`UPDATES_OFF`] blocks updates.
-pub(super) fn is_on(value: &str) -> bool {
+pub(crate) fn is_on(value: &str) -> bool {
     ["1", "true", "yes", "on"].iter().any(|on| value.eq_ignore_ascii_case(on))
 }
 

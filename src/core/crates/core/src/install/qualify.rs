@@ -41,7 +41,7 @@ impl Check {
         Self { status: Status::Ok, code: None, message: None }
     }
 
-    fn unproven(failure: &Failure) -> Self {
+    pub(crate) fn unproven(failure: &Failure) -> Self {
         Self::new(Status::Unproven, failure.code, failure.message.clone())
     }
 
@@ -91,7 +91,7 @@ pub(crate) async fn fits(
         }
         if provider == Provider::Claude && local_only.is_on() {
             let argv = command(&[binary.as_os_str().into()], run.argv());
-            closed_check::shows_closed(&argv, cwd, local_only, stop, deadline).await?;
+            closed_check::shows_closed(binary, &argv, cwd, local_only, stop, deadline).await?;
         }
         Ok::<_, Error>(None)
     };

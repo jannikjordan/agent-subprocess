@@ -239,7 +239,7 @@ async fn provider_info_with_models(
 }
 
 /// The bound folder's environment, restricted in "local only".
-fn probe_environment(
+pub(crate) fn probe_environment(
     folder: &crate::account::folder::Binding,
     profiles: Option<&ProfileDirectory>,
     provider: Provider,

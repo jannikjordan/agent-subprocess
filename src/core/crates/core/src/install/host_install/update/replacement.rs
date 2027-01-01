@@ -20,18 +20,30 @@ impl Operation<'_> {
         result: &mut Value,
     ) -> Result<(), Failure> {
         let Some(after) = self.replacement(destination, ctx).await? else {
+            self.still(destination, ctx, None).await?;
             return settle(result, "updated", Check::gone());
         };
-        let Some(version) = self.installed_version(&after.binary).await? else {
-            if !self.version_check {
-                return Err(destination_failure());
+        let outcome = if after == *bound { "unchanged" } else { "updated" };
+        let version = match self.installed_version(&after.binary).await {
+            Ok(Some(version)) => version,
+            Ok(None) => {
+                if !self.version_check {
+                    return Err(destination_failure());
+                }
+                let check = match self.starts_beside(bound, &after).await? {
+                    true => Check::no_start(),
+                    false => Check::nothing_starts(),
+                };
+                self.still(destination, ctx, Some(&after)).await?;
+                return settle(result, outcome, check);
             }
-            let outcome = if after == *bound { "unchanged" } else { "updated" };
-            let check = match self.starts_beside(bound, &after).await? {
-                true => Check::no_start(),
-                false => Check::nothing_starts(),
-            };
-            return settle(result, outcome, check);
+            // The probe ran out of its own time, which says nothing about the version.
+            Err(error) if self.version_check && error.code == "timeout" => {
+                self.check_running()?;
+                self.still(destination, ctx, Some(&after)).await?;
+                return settle(result, outcome, Check::unproven(&error));
+            }
+            Err(error) => return Err(error),
         };
         let check = match self.version_check {
             true => Some(self.fits(&after.binary).await?),
@@ -42,9 +54,7 @@ impl Operation<'_> {
             Err(error) if error.code == "cli_missing" => None,
             Err(error) => return Err(stage_failure(error, destination_failure())),
         };
-        if destination.fingerprint("update-recheck", ctx).await?.as_ref() != Some(&after) {
-            return Err(destination_failure());
-        }
+        self.still(destination, ctx, Some(&after)).await?;
         result["after"] = artifact(&after.binary, &version)?;
         if let Some(check) = check {
             result["check"] = json!(check);
@@ -67,6 +77,26 @@ impl Operation<'_> {
         Ok(())
     }
 
+    /// Another updater may be at work, so a result is only given for what is
+    /// still there: the binary `seen`, or no file at all.
+    async fn still(
+        &self,
+        destination: &Destination,
+        ctx: &Context<'_>,
+        seen: Option<&Artifact>,
+    ) -> Result<(), Failure> {
+        let same = match seen {
+            Some(seen) => {
+                destination.fingerprint("update-recheck", ctx).await?.as_ref() == Some(seen)
+            }
+            None => {
+                let launcher = destination.clone();
+                self.bounded("update-recheck", move || Ok(launcher.is_gone())).await?
+            }
+        };
+        same.then_some(()).ok_or_else(destination_failure)
+    }
+
     /// The binary the launcher reaches now. None only for a check, when the
     /// launcher is gone or reaches no file.
     async fn replacement(
@@ -79,9 +109,9 @@ impl Operation<'_> {
             found if self.version_check => {
                 let launcher = destination.clone();
                 let gone = self.bounded("update-gone", move || Ok(launcher.is_gone())).await?;
-                match found {
-                    Err(error) if !gone => Err(error),
-                    _ => Ok(None),
+                match gone {
+                    true => Ok(None),
+                    false => found?.ok_or_else(destination_failure).map(Some),
                 }
             }
             found => found?.ok_or_else(destination_failure).map(Some),
