@@ -165,8 +165,8 @@ impl Store {
     /// none, nothing is written.
     #[cfg(unix)]
     pub(super) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
-        let kept = || Failure::new("core_error", UNREMOVED);
-        let directory = self.claim_directory().map_err(|_| kept())?;
+        // Without the folder the entry can be neither removed nor emptied.
+        let directory = self.claim_directory().map_err(|_| left(UNTAKEN))?;
         let path = directory.join(&claim.entry);
         match remove(&path) {
             Ok(()) => Ok(()),
@@ -176,9 +176,7 @@ impl Store {
                 _ => {
                     // An emptied entry resumes nothing, and the next start of
                     // the chat tries the removal again.
-                    let text = if retract(&path).is_ok() { UNREMOVED } else { UNTAKEN };
-                    eprintln!("{text}");
-                    Err(Failure::new("core_error", text))
+                    Err(left(if retract(&path).is_ok() { UNREMOVED } else { UNTAKEN }))
                 }
             },
         }
@@ -199,6 +197,13 @@ impl Store {
         let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
         claim_directory_in(anchor, &base)
     }
+}
+
+/// An entry that stayed, told in the result and in the log.
+#[cfg(unix)]
+fn left(text: &'static str) -> Failure {
+    eprintln!("{text}");
+    Failure::new("core_error", text)
 }
 
 pub(super) fn name(provider: Provider, store: &Identity, id: &str) -> String {
