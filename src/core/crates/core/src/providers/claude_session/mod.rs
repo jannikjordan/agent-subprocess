@@ -272,6 +272,8 @@ struct Connection<'a> {
     effort: Option<String>,
     turn: Option<Turn>,
     turns: attribution::Attribution,
+    /// How many stops were repeated in this session.
+    stop_repeats: u64,
     cleared: clear::Cleared,
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,

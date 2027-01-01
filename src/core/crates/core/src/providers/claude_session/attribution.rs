@@ -94,11 +94,8 @@ struct Inside {
 }
 
 pub(super) struct Failing {
-    pub(super) request: String,
     pub(super) by: Instant,
     pub(super) turn: u64,
-    /// The CLI accepted the interrupt.
-    pub(super) answered: bool,
     /// The result that names the turn's message arrived.
     pub(super) ended: bool,
 }

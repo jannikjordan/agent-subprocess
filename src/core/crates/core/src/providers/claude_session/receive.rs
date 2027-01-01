@@ -92,24 +92,8 @@ impl<'a> Connection<'a> {
                 self.repeat_lost_interrupt()?;
                 self.publish_inventory(&frame).await?;
             }
-            Some("control_response") if self.unassigned_settled(&frame).await? => {}
             Some("control_response") if self.context_reply(&frame).await? => {}
-            Some("control_response") => {
-                if let Some(turn) = &mut self.turn
-                    && turn.interrupt.is_some()
-                    && turn.interrupt.as_deref() == frame["response"]["request_id"].as_str()
-                {
-                    if frame["response"]["subtype"] != "success" {
-                        return Err(Failure::new(
-                            "provider_error",
-                            "Claude rejected the interrupt.",
-                        )
-                        .into());
-                    }
-                    turn.interrupt_ack = true;
-                }
-                self.release_unassigned().await?;
-            }
+            Some("control_response") => self.stop_reply(&frame).await?,
             Some("result") if frame.kind() == Kind::Repeat => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result") if self.settles_turn(&frame) => self.end_turn(&frame, closing).await?,

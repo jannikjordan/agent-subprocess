@@ -1,9 +1,9 @@
 //! A stop that comes before the `init` of its turn, driven through `receive`.
 
-use super::super::checked_tests::{ID, answers, background, chat, init, open, question};
+use super::super::checked_tests::{ID, answers, background, chat, init, open, question, spawn};
 use super::super::*;
 use crate::screening::user_cli::screen::Screen;
-use crate::session::ProviderEvent;
+use crate::session::{ProviderEvent, authority};
 use serde_json::{Value, json};
 
 const NEXT: &str = "00000000-0000-4000-8000-000000000c1b";
@@ -26,12 +26,10 @@ async fn started(connection: &mut Connection<'_>) {
     connection.attested = true;
 }
 
-fn given_up(answered: bool) -> attribution::Failing {
+fn given_up() -> attribution::Failing {
     attribution::Failing {
-        request: "unassigned-1".into(),
         by: control_deadline(hook_label!("claude-unassigned")),
         turn: 1,
-        answered,
         ended: false,
     }
 }
@@ -188,7 +186,7 @@ async fn an_init_after_the_turn_was_given_up_sends_nothing() {
         connection.interrupt(1).await.unwrap();
         connection.failed = case == "failed";
         if case == "unassigned" {
-            connection.turns.failing = Some(given_up(false));
+            connection.turns.failing = Some(given_up());
         }
         if case == "result" || case == "unassigned" {
             connection.receive(aborted(), false).await.unwrap();
@@ -238,7 +236,7 @@ async fn an_unassigned_turn_is_not_released_while_the_repeat_is_out() {
     let store = Store::new(Provider::Claude, None);
     let (events, mut received) = ProviderEvents::for_test();
     let (mut connection, _peer) = starting(&settings, &events, &store);
-    connection.turns.failing = Some(given_up(true));
+    connection.turns.failing = Some(given_up());
     connection.interrupt(1).await.unwrap();
     started(&mut connection).await;
     connection.receive(aborted(), false).await.unwrap();
@@ -331,6 +329,76 @@ async fn the_stop_of_an_unassigned_turn_grants_nothing_and_is_repeated() {
     assert_eq!(
         written(connection, peer).await,
         ["unassigned-1", "main:deny", "interrupt-1-again-1"],
+    );
+}
+
+/// Give the open turn up: a wait for its `init` runs out.
+async fn give_up(connection: &mut Connection<'_>) {
+    connection.turns.await_init();
+    connection.turns.init_by = Some(Instant::now());
+    connection.expire_attribution().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_stop_of_an_unassigned_turn_ends_the_grants_that_wait_for_a_person() {
+    let mut settings = chat();
+    settings.child_requests = ChildRequests::Detached;
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    events.ledger(|ledger| {
+        *ledger = authority::Ledger::new(Provider::Claude, ChildRequests::Detached, false);
+        ledger.verified();
+        ledger.turn_opened(1);
+    });
+    let (mut connection, peer) = starting(&settings, &events, &store);
+    started(&mut connection).await;
+    connection.receive(spawn("call", json!({})), false).await.unwrap();
+    let mut run = background("task_started");
+    run["task_type"] = json!("local_agent");
+    run["tool_use_id"] = json!("call");
+    connection.receive(run, false).await.unwrap();
+    connection.receive(question("main"), false).await.unwrap();
+    let mut child = question("child");
+    child["request"]["agent_id"] = json!("task");
+    connection.receive(child, false).await.unwrap();
+    let cards: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+        .filter_map(|event| match event {
+            ProviderEvent::Approval(card) => Some((card.key.detached(), card.key.ticket.unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cards.iter().map(|card| card.0).collect::<Vec<_>>(), [false, true]);
+    give_up(&mut connection).await;
+    // The write of a reply asks exactly this.
+    for (detached, ticket) in cards {
+        let granted = events.ledger(|ledger| ledger.verdict(ticket, Instant::now()));
+        assert!(!granted, "detached: {detached}");
+    }
+    connection.sweep().await.unwrap();
+    assert_eq!(written(connection, peer).await, ["unassigned-1"]);
+}
+
+/// A repeat of the app's stop, then the library's own, then a further repeat.
+#[tokio::test]
+async fn a_replaced_stop_is_not_used_again_and_its_answer_says_nothing() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (mut connection, peer) = starting(&settings, &events, &store);
+    connection.interrupt(1).await.unwrap();
+    started(&mut connection).await;
+    give_up(&mut connection).await;
+    connection.receive(init(), false).await.unwrap();
+    for replaced in ["interrupt-1-again-1", "unassigned-1"] {
+        connection.receive(answer(replaced, "error"), false).await.unwrap();
+    }
+    connection.receive(aborted(), false).await.unwrap();
+    assert!(finished(&mut received).is_empty());
+    connection.receive(answer("interrupt-1-again-2", "success"), false).await.unwrap();
+    assert_eq!(finished(&mut received), ["unassigned"]);
+    assert_eq!(
+        written(connection, peer).await,
+        ["interrupt-1", "interrupt-1-again-1", "unassigned-1", "interrupt-1-again-2"],
     );
 }
 
