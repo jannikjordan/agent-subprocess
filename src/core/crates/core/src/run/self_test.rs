@@ -104,3 +104,24 @@ pub(crate) async fn run(
     }
     report.into_value()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// "Local calls only" is asked about the runs the test will make. No rule
+    /// reads `output_schema` today, so only this holds the route to them.
+    #[test]
+    fn the_admitted_route_is_that_of_its_runs() {
+        for (features, output_schema) in [(json!(["output_schema"]), true), (json!(["persistent"]), false)] {
+            let request: Request = serde_json::from_value(
+                json!({"features": features, "max_prompts": 3, "deadline_seconds": 1}),
+            )
+            .unwrap();
+            let expected = Route { profile: Profile::PromptOnly, output_schema, ..Route::default() };
+            let Operation::Run(route) = request.operation() else { panic!("not judged as a run") };
+            assert_eq!(route, expected);
+        }
+    }
+}
