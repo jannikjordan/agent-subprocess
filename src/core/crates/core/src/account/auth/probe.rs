@@ -365,6 +365,7 @@ async fn read_catalog(
     let read = run_control_probe((&argv, start), cwd, &mut screened, hook_label!("account"), stop, budget);
     match read.await {
         Ok(0) if probe.complete => Ok(probe),
+        Err(error) if error.code().is_some_and(crate::rules::local_only::is_refusal) => Err(error),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
         _ => Err(crate::rules::model_catalog::unavailable().into()),
     }

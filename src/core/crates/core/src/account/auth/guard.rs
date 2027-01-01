@@ -108,7 +108,7 @@ fn settled_probe_result(
             if matches!(
                 error.code(),
                 Some("timeout" | "cancelled" | "auth_required" | "subscription_required" | "auth_check_failed")
-            ) =>
+            ) || error.code().is_some_and(crate::rules::local_only::is_refusal) =>
         {
             Err(error)
         }
