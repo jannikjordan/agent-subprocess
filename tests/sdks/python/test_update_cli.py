@@ -546,6 +546,9 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             ("no sources", _proof(reply=_without(settings(), "sources"))),
             ("no organization state", _proof(reply=_without(settings(), "served_settings_state"))),
             ("no servers", [*_proof()[:-1], answered({})]),
+            ("an organization plan", _proof(initialize={**INITIALIZE, "account": {
+                "apiProvider": "firstParty", "subscriptionType": "Claude Team"}})),
+            ("an organization state", _proof(reply={**settings(), "served_settings_state": "pending"})),
         ):
             with self.subTest(name):
                 check = await self.checked(session)
