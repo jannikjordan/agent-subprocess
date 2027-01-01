@@ -452,8 +452,6 @@ impl Session<'_> {
             Err(RecvTimeoutError::Timeout) => Ok(None),
         }
     }
-
-    /// Store the values `capture` names, by JSON pointer into the frame.
 }
 
 fn timeout(step: &Map<String, Value>) -> Result<Duration, String> {

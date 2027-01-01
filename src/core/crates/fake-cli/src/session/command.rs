@@ -6,7 +6,7 @@ use super::Session;
 use serde_json::{Map, Value, json};
 
 impl Session<'_> {
-    /// Keep what the step asks for of a received `frame`, and judge it where
+    /// Store the values `capture` names, by JSON pointer into `frame`, and judge it where
     /// the step names a command: `turns` is what the script's result reports.
     pub(super) fn capture(&mut self, step: &Map<String, Value>, frame: &Value) -> Result<(), String> {
         if let Some(command) = step.get("command") {
