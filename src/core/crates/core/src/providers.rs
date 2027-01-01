@@ -28,8 +28,9 @@ pub use decode::{Decoded, Decoder, EventKind};
 pub(crate) use launch::claude::allow_compact_command;
 pub use launch::claude::{claude_launch, claude_status_launch};
 pub(crate) use launch::local_only::{
-    close_sources, codex_local_only_settings, codex_required_features, codex_thread_features, unknown_required_switch, local_only_account_arguments, local_only_arguments,
-    local_only_switches, restrict_codex_launch,
+    close_sources, codex_local_only_settings, codex_required_features, codex_thread_features,
+    unknown_required_switch, local_only_account_arguments, local_only_switches, unknown_probe_option,
+    local_only_update_arguments, restrict_codex_launch,
     restrict_environment, restrict_launch,
 };
 pub use launch::codex::{codex_account_launch, codex_config_options, codex_run_launch, config_path};

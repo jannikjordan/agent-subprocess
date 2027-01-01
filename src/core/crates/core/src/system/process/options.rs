@@ -15,10 +15,13 @@ use std::time::Duration;
 /// What a record handler wants sent back to an interactive process.
 pub(crate) type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
 
+/// A check of a start that is given what is launched: its environment and folder.
+pub(crate) type LaunchGate = Box<dyn FnMut(&Spec) -> std::result::Result<(), Failure> + Send>;
+
 /// What a process start is asked right before its process is created, on the
 /// spawner thread. Every start takes one by value, so none can lose the check
 /// of "local calls only" by running somewhere else.
-pub struct StartGate(Option<InputGate>);
+pub struct StartGate(Option<LaunchGate>);
 
 impl StartGate {
     /// A program that is no provider, such as a system tool or the
@@ -31,7 +34,7 @@ impl StartGate {
     /// this operation: open while the mode is off, refused while it is on.
     pub(crate) fn never_in_local_only(local_only: LocalOnly, function: &'static str) -> Self {
         Self(local_only.is_on().then(|| {
-            Box::new(move || Err(refused(function, "this start has no check"))) as InputGate
+            Box::new(move |_: &Spec| Err(refused(function, "this start has no check"))) as LaunchGate
         }))
     }
 
@@ -39,7 +42,7 @@ impl StartGate {
     /// close it and there is no source on disk to look at first, so it always
     /// agrees. It counts as a checked start, unlike a start without a gate.
     pub(crate) fn closed_by_launch() -> Self {
-        Self(Some(Box::new(|| Ok(()))))
+        Self(Some(Box::new(|_| Ok(()))))
     }
 
     /// A start in a test that is not about the mode.
@@ -49,17 +52,22 @@ impl StartGate {
     }
 
     /// A start that only happens while `gate` agrees.
-    pub(crate) fn checked(gate: InputGate) -> Self {
-        Self(Some(gate))
+    pub(crate) fn checked(mut gate: InputGate) -> Self {
+        Self(Some(Box::new(move |_| gate())))
     }
 
     /// Ask `then` too, after the checks that are already there.
     pub(crate) fn and(self, mut then: InputGate) -> Self {
+        self.and_launch(Box::new(move |_| then()))
+    }
+
+    /// `and` for a check of what is launched.
+    pub(crate) fn and_launch(self, mut then: LaunchGate) -> Self {
         Self(Some(match self.0 {
             None => then,
-            Some(mut first) => Box::new(move || {
-                first()?;
-                then()
+            Some(mut first) => Box::new(move |spec| {
+                first(spec)?;
+                then(spec)
             }),
         }))
     }
@@ -69,8 +77,8 @@ impl StartGate {
         self.0.is_none()
     }
 
-    pub(super) fn ask(self) -> std::result::Result<(), Failure> {
-        self.0.map_or(Ok(()), |mut gate| gate())
+    pub(super) fn ask(self, spec: &Spec) -> std::result::Result<(), Failure> {
+        self.0.map_or(Ok(()), |mut gate| gate(spec))
     }
 }
 
@@ -199,12 +207,11 @@ pub(crate) fn marker_program(root: &std::path::Path) -> (Vec<OsString>, PathBuf)
 
 /// Copy a program for a test. `cp` writes it, so no process that this test run
 /// forks meanwhile holds it open for writing, which would refuse its start.
+///
+/// A hard link is no substitute: its names share one file, and macOS can check
+/// a start under the name another test has just removed and then kill it.
 #[cfg(all(test, unix))]
 pub(crate) fn copy_program(from: &std::path::Path, to: &std::path::Path) {
-    if cfg!(unix) {
-        let copied = std::process::Command::new("cp").arg(from).arg(to).status().unwrap();
-        assert!(copied.success(), "{to:?}");
-    } else {
-        std::fs::copy(from, to).unwrap();
-    }
+    let copied = std::process::Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(copied.success(), "{to:?}");
 }

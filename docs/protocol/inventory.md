@@ -95,6 +95,11 @@ An inventory has no events. `finished.providers` always holds two entries,
 - A core that advertises `cli_update` in hello accepts one `cli_update` request with
   `operation_id`, `provider`, `action`, `deadline_seconds` and optional `custom_executable`.
 - `action` is `check` or `update`. An `update` request grants consent to run the CLI's updater.
+- A core that advertises `cli_version_check` accepts `version_check`. The result of a finished
+  update then carries `check` with `status` `ok`, `unfit` or `unproven`, and `code` and `message`
+  unless it is `ok`. With `unfit`, `after` can be absent.
+- Without `version_check`, a new version
+  that names no version is `installer_verification_failed`, as before.
 - The core returns one `finished.cli_update` result with the same identity and `action`.
 - A request the core cannot read gets `invalid_request` without `action`.
 - `cancelled` and `timeout` outrank the error of the stage they interrupt. One exception:

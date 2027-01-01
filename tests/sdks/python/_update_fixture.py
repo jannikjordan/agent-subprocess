@@ -9,7 +9,9 @@ from _binaries import copy_binary, fake_cli
 from _scenarios import install_sidecar, read_observations, write_scenario
 
 VERSIONS = {"codex": "codex-cli {}", "claude": "{} (Claude Code)"}
-_ENV = ("CODEX_NON_INTERACTIVE", "CODEX_EXEC_SERVER_URL", "DO_NOT_TRACK", "CODEX_HOME")
+_ENV = ("CODEX_NON_INTERACTIVE", "CODEX_EXEC_SERVER_URL", "DO_NOT_TRACK", "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CRON", "HTTPS_PROXY", "PLANTED_VARIABLE",
+        "DISABLE_UPDATES", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE")
 
 
 def binary_name(provider):
@@ -33,18 +35,32 @@ class FakeInstall:
         self.provider = provider
         self.binary = directory / binary_name(provider)
         self.sidecar = directory / (self.binary.name + ".scenario.json")
+        # What `auth status` answers, for every version that names no other.
+        self.account = None
         directory.mkdir(parents=True, exist_ok=True)
         install_sidecar(fake_cli(), self.binary, self._scenario(version, steps), "cli.jsonl")
 
-    def _scenario(self, version, steps):
+    def _scenario(self, version, steps, help=None, session=None, account=None):
         scenario = {"record_env": list(_ENV), "run": {"steps": list(steps)}}
-        if version is not None:
+        if help is not None:
+            scenario["help"] = help
+        if session is not None:
+            scenario["session"] = {"script": session}
+        if (account or self.account) is not None:
+            scenario["account"] = {"report_config_dir": True, "result": account or self.account}
+        if isinstance(version, dict):
+            scenario["version"] = version
+        elif version is not None:
             scenario["version"] = VERSIONS[self.provider].format(version)
         return scenario
 
-    def stage(self, version, steps=()):
-        """The step that switches this CLI to `version`, as an update does."""
-        write_scenario(self.directory / "next.json", self._scenario(version, steps), "cli.jsonl")
+    def stage(self, version, steps=(), help=None, session=None, account=None):
+        """The step that switches this CLI to `version`, as an update does.
+
+        `help` changes what the new version's help probes answer, `session` is
+        the dialogue of its stream-json process and `account` its sign-in.
+        """
+        write_scenario(self.directory / "next.json", self._scenario(version, steps, help, session, account), "cli.jsonl")
         return {"rename": ["next.json", self.sidecar.name]}
 
     def stage_binary(self, version):

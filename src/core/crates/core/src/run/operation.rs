@@ -32,10 +32,12 @@ mod request;
 
 use admission::new_admission;
 use execute::execute;
+pub(crate) use probe::base_launches;
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use inventory::provider_info_for;
 pub(crate) use inventory::inventory;
 pub(crate) use inventory::failed_inventory;
+pub(crate) use inventory::probe_environment;
 pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 #[cfg(test)]
@@ -212,14 +214,7 @@ pub(crate) async fn select_installation<'a>(
     let mut first_incompatible = None;
     let mut denial = None;
     let mut launch_error = None;
-    let candidates = || discovery::host_candidates(provider, platform);
-    #[cfg(test)]
-    let candidates = || {
-        TEST_DISCOVERY_CANDIDATES
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| candidates())
-    };
-    for binary in candidates() {
+    for binary in discovery_candidates(provider, platform) {
         let mut installation = candidate(vec![binary.into_os_string()]);
         match installation.check(launches).await {
             Ok(()) => {}
@@ -253,6 +248,15 @@ pub(crate) async fn select_installation<'a>(
         first_incompatible.get_or_insert(installation);
     }
     without_compatible(first_incompatible, denial.or(launch_error))
+}
+
+/// The host's CLIs in the order they are tried.
+pub(crate) fn discovery_candidates(provider: Provider, platform: Platform) -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Ok(candidates) = TEST_DISCOVERY_CANDIDATES.try_with(Clone::clone) {
+        return candidates;
+    }
+    discovery::host_candidates(provider, platform)
 }
 
 /// What discovery reports when no candidate is compatible.

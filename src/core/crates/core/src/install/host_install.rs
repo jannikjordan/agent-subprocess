@@ -383,6 +383,7 @@ mod transport {
 }
 
 mod channel;
+pub(crate) use channel::{UPDATES_OFF, is_on as blocks_updates_value};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod install;
 #[cfg(test)]

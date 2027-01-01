@@ -4,7 +4,7 @@ use std::io::Cursor;
 use tokio::sync::{mpsc, watch};
 
 /// One request of every kind that can start a process.
-const REQUESTS: [&str; 7] = [
+const REQUESTS: [&str; 8] = [
     r#"{"type":"run","run_id":"r","provider":"claude","cwd":"/w","prompt":"Hi","permissions":"prompt_only","deadline_seconds":1.0}"#,
     r#"{"type":"open_session","session_ref":"s","provider":"claude","cwd":"/w"}"#,
     r#"{"type":"auth","auth_id":"a","provider":"claude","action":"status","deadline_seconds":1.0}"#,
@@ -12,6 +12,7 @@ const REQUESTS: [&str; 7] = [
     r#"{"type":"workspace_trust","operation_id":"o","provider":"claude","folder":"/w","action":"inspect","deadline_seconds":1.0,"maintenance_window":false}"#,
     r#"{"type":"install_cli","operation_id":"o","provider":"claude","deadline_seconds":1.0}"#,
     r#"{"type":"cli_update","operation_id":"o","provider":"claude","action":"check","deadline_seconds":1.0}"#,
+    r#"{"type":"cli_update","operation_id":"o","provider":"claude","action":"update","deadline_seconds":1.0}"#,
 ];
 const WISHED: Asked = Asked {
     local_only: true,
@@ -26,11 +27,13 @@ fn parsed(line: &str) -> Inbound {
 
 #[test]
 fn a_wish_refuses_what_the_table_does_not_offer_in_its_own_shape() {
-    // The run and status of both providers; all of it is refused on Windows.
+    // The run, status and update check of both providers and the Claude update;
+    // all of it is refused on Windows.
     for (index, line) in REQUESTS.iter().enumerate() {
         for provider in ["claude", "codex"] {
             let line = line.replace("claude", provider);
-            let offered = cfg!(unix) && [0, 2].contains(&index);
+            let claude_update = provider == "claude" && index == 7;
+            let offered = cfg!(unix) && ([0, 2, 6].contains(&index) || claude_update);
             let writer = Writer::new();
             let admitted = admit(&parsed(&line), WISHED, &writer);
             assert_eq!(admitted.is_some(), offered, "{line}");

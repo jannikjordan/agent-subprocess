@@ -11,6 +11,7 @@ mod checked_tests;
 mod clear;
 #[cfg(all(test, unix))]
 mod clear_tests;
+pub(crate) mod closed_check;
 pub(crate) mod codec;
 mod command;
 mod compact_proof;

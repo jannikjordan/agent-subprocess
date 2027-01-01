@@ -73,6 +73,8 @@ pub(crate) enum Hold {
     Usage(Box<Policy>),
     /// No usage guard: only what the run checks at every write.
     Gate(InputGate),
+    /// No prompt at all: the input is closed after the proof.
+    Nothing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

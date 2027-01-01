@@ -1,19 +1,25 @@
 //! Report and run the CLI's own update for the two official layouts.
 
+use crate::account::local_only::admit_start;
+use crate::rules::local_only;
 use crate::system::policy::LocalOnly;
-use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
+use super::verify::{self, Context, Destination, destination_failure, stage_failure};
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
 use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
-use crate::base::failure::Failure;
+use crate::base::failure::{Error, Failure};
+use crate::providers::claude_session::closed_check;
+use crate::system::claims::{self, LockedFile, Store};
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::platform::{self, Environment, TemporaryDirectory};
-use crate::system::process::{self, Spec, Stop};
-use crate::providers::Provider;
+use crate::system::process::{self, CHILD_ENVIRONMENT, Spec, Stop, restricted_environment};
+use crate::providers::{Provider, local_only_update_arguments};
 use crate::{run::operation, wire::protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -44,6 +50,9 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Sent by an SDK that reads the result of the check after an update.
+    #[serde(default)]
+    version_check: bool,
     /// Read by the stdin reader.
     #[serde(default, rename = "local_only")]
     _local_only: bool,
@@ -52,6 +61,14 @@ pub struct Request {
 }
 
 impl Request {
+    /// What "local calls only" is asked about.
+    pub(crate) fn operation(&self) -> local_only::Operation {
+        match self.action {
+            Action::Check => local_only::Operation::UpdateCheck,
+            Action::Update => local_only::Operation::Update,
+        }
+    }
+
     /// The action the result of a refused request echoes.
     pub(crate) fn refused(&self, id: &protocol::RunIdentity, failure: &Failure) -> Value {
         json!({
@@ -89,11 +106,20 @@ pub(crate) async fn run(
             stop,
             deadline,
             local_only,
+            version_check: request.version_check,
         };
-        match request.action {
-            Action::Check => operation.check(&mut result).await,
-            Action::Update => operation.update(&mut result).await,
+        if local_only.is_on() && matches!(request.action, Action::Update) && !request.version_check {
+            let rule = "the app's SDK cannot read the check of the new version";
+            return Err(local_only::refused("Updating a CLI", rule));
         }
+        operation
+            .in_mode_environment(async {
+                match request.action {
+                    Action::Check => operation.check(&mut result).await,
+                    Action::Update => operation.update(&mut result).await,
+                }
+            })
+            .await
     }
     .await;
     if let Err(error) = settled(outcome, stop) {
@@ -108,7 +134,7 @@ pub(crate) async fn run(
 fn trim_failed(result: &mut Value, code: &str) {
     let kept: &[&str] = match code {
         "update_check_failed" => &["installed"],
-        "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
+        "installer_selection_mismatch" => &["before", "after", "selected", "remedy", "check"],
         "installer_unavailable" => &["setup_url", "remedy"],
         _ => &["before"],
     };
@@ -130,6 +156,7 @@ struct Operation<'a> {
     stop: &'a Stop,
     deadline: Instant,
     local_only: LocalOnly,
+    version_check: bool,
 }
 
 /// The account home and the CLI's effective configuration folder, both absolute.
@@ -139,6 +166,32 @@ struct Account {
 }
 
 impl Operation<'_> {
+    /// In "local calls only" the updater, every probe and the reading of the
+    /// update source get one closed environment, bound to the account folder of
+    /// this call.
+    async fn in_mode_environment<T>(
+        &self,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        if !self.local_only.is_on() {
+            return work.await;
+        }
+        let folder = crate::account::folder::environment(self.provider, self.stop, self.deadline)
+            .await
+            .map_err(Error::into_failure)?;
+        let profiles = (self.provider == Provider::Claude)
+            .then(ProfileDirectory::new)
+            .transpose()?;
+        let mut environment = operation::probe_environment(
+            &folder,
+            profiles.as_ref(),
+            self.provider,
+            self.local_only,
+        );
+        environment.extend(verify::host_proxies());
+        CHILD_ENVIRONMENT.scope(environment, folder.keep(work)).await
+    }
+
     async fn check(&self, result: &mut Value) -> Result<(), Failure> {
         let account = self.account().await?;
         let selected = self.select("update-discovery").await?;
@@ -153,7 +206,20 @@ impl Operation<'_> {
         let source = match self.provider {
             Provider::Codex => CODEX_LATEST.to_owned(),
             Provider::Claude => {
-                let channel = channel::read(&account.store, self.stop, self.deadline).await?;
+                let channel = if self.local_only.is_on() {
+                    let own = channel::own(&account.store, self.stop, self.deadline).await?;
+                    let off = self.updates_off(&own)
+                        || channel::managed_blocks_updates(&account.store, self.stop, self.deadline)
+                            .await?;
+                    // An SDK that reads the check also knows this reason.
+                    if off && self.version_check {
+                        result["reason"] = json!("updates_disabled");
+                    }
+                    Some(own.channel().to_owned())
+                } else {
+                    let found = channel::read(&account.store, self.stop, self.deadline).await?;
+                    found.map(str::to_owned)
+                };
                 let Some(channel) = channel else {
                     result["reason"] = json!("update_channel_unknown");
                     return Ok(());
@@ -173,6 +239,12 @@ impl Operation<'_> {
         let account = self.account().await?;
         let home = account.home.clone();
         let _claim = self.bounded("update-claim", move || claim(&home)).await?;
+        // In the mode, held from the plan check through the updater and the
+        // proof, so that no sign-in by the library changes the account.
+        let _sign_ins = match self.local_only.is_on() {
+            true => Some(self.hold_sign_ins(&account.store).await?),
+            false => None,
+        };
         let selected = self.select("update-discovery").await?;
         // The launcher and the root are bound here for the whole operation.
         let destination = Destination {
@@ -218,45 +290,40 @@ impl Operation<'_> {
 
         // Nothing runs unless the launcher still reaches the bound binary. The
         // update starts that file itself, so a later switch changes nothing.
+        if self.local_only.is_on() {
+            self.check_sign_in(&bound.binary, folder).await?;
+        }
         if destination.fingerprint("update-revalidate", &ctx).await?.as_ref() != Some(&bound) {
             return Err(destination_failure());
         }
         self.launch(account, &bound.binary, folder).await?;
+        self.verify(destination, &ctx, (&bound, &before), result).await
+    }
 
-        let after = destination
-            .fingerprint("update-verify", &ctx)
-            .await?
-            .ok_or_else(destination_failure)?;
-        let version = self
-            .version(&after.binary)
-            .await
-            .map_err(|error| stage_failure(error, destination_failure()))?
-            .ok_or_else(destination_failure)?;
-        let selection = match self.select("update-reselect").await {
-            Ok(selection) => Some(selection),
-            Err(error) if error.code == "cli_missing" => None,
-            Err(error) => return Err(stage_failure(error, destination_failure())),
-        };
-        if destination.fingerprint("update-recheck", &ctx).await?.as_ref() != Some(&after) {
-            return Err(destination_failure());
-        }
-        result["after"] = artifact(&after.binary, &version)?;
-        let matches = selection.as_ref().is_some_and(|selection| {
-            selection.binary == after.binary && selection.version == version
-        });
-        if !matches {
-            if let Some(selection) = selection {
-                result["selected"] = artifact(&selection.binary, &selection.version)?;
+    async fn hold_sign_ins(&self, store: &Path) -> Result<Vec<LockedFile>, Failure> {
+        let store = Store::new(self.provider, Some(store.to_owned()));
+        claims::auth_mutation(&store, self.stop, self.deadline).await.map_err(|error| {
+            let error = error.into_failure();
+            match error.code {
+                "auth_busy" => error,
+                _ => stage_failure(error, destination_failure()),
             }
-            result["remedy"] = json!("use_verified_executable");
-            return Err(failure("installer_selection_mismatch"));
-        }
-        result["outcome"] = json!(if version == before {
-            "unchanged"
-        } else {
-            "updated"
-        });
-        Ok(())
+        })
+    }
+
+    /// Nobody, or a plan the mode offers, may be signed in when the updater
+    /// starts. A plan that cannot be told refuses the update.
+    async fn check_sign_in(&self, binary: &Path, cwd: &Path) -> Result<(), Failure> {
+        let checked =
+            closed_check::check_sign_in(binary, cwd, self.local_only, true, self.stop, self.deadline)
+                .await
+                .map_err(Error::into_failure);
+        process::settle_orphans(self.deadline).await?;
+        self.check_running()?;
+        checked.map_err(|error| {
+            let rule = "the plan of the signed-in account could not be read as one the mode offers";
+            stage_failure(error, local_only::refused("Updating a CLI", rule))
+        })
     }
 
     async fn bounded<T: Send + 'static>(
@@ -269,12 +336,14 @@ impl Operation<'_> {
 
     async fn account(&self) -> Result<Account, Failure> {
         let provider = self.provider;
+        // In the mode this is the folder bound for this call, already resolved.
+        let scoped = self.local_only.is_on().then(restricted_environment);
         self.bounded("update-home", move || {
             let home = platform::home_directory()
                 .and_then(|path| platform::resolve(&path).ok())
                 .ok_or_else(destination_failure)?;
             let variables: Vec<(OsString, OsString)> =
-                platform::environment().into_iter().collect();
+                scoped.unwrap_or_else(|| platform::environment().into_iter().collect());
             // A relative setting counts from the working directory, as it does
             // for the CLI, and every later stage gets the resolved folder.
             let cwd = std::env::current_dir().map_err(|_| destination_failure())?;
@@ -309,6 +378,15 @@ impl Operation<'_> {
         outcome.and_then(|value| removal.map(|()| value))
     }
 
+    /// Whether the call's environment or the person's settings block updates.
+    fn updates_off(&self, own: &channel::Own) -> bool {
+        let called = platform::environment()
+            .get(OsStr::new(channel::UPDATES_OFF))
+            .and_then(|value| value.to_str())
+            .is_some_and(channel::is_on);
+        called || own.updates_off
+    }
+
     fn check_running(&self) -> Result<(), Failure> {
         if self.stop.is_set() {
             return Err(crate::account::host_auth::interruption(self.stop));
@@ -318,11 +396,28 @@ impl Operation<'_> {
 
     /// The version banner of one binary, None when it reports none.
     async fn version(&self, binary: &Path) -> Result<Option<String>, Failure> {
+        self.probe(binary, async |installation| {
+            installation.version_facts().await.map(|facts| facts.version())
+        })
+        .await
+    }
+
+    /// Like [`Self::version`], but a binary that could not be asked is an error.
+    async fn start_version(&self, binary: &Path) -> Result<Option<String>, Failure> {
+        self.probe(binary, async |installation| installation.start_version().await)
+            .await
+    }
+
+    async fn probe(
+        &self,
+        binary: &Path,
+        ask: impl AsyncFnOnce(Installation<'_>) -> crate::base::failure::Result<Option<String>>,
+    ) -> Result<Option<String>, Failure> {
         let provider = self.provider;
         let make = move || operation::probe_directory(provider);
         let removal = "update-probe-removal";
         self.in_folder(removal, destination_failure, make, async |folder| {
-            let version = Installation::new(
+            let installation = Installation::new(
                 self.provider,
                 vec![binary.as_os_str().into()],
                 folder,
@@ -330,10 +425,8 @@ impl Operation<'_> {
                 self.deadline,
                 HelpCache::default(),
             )
-            .version_facts()
-            .await
-            .map(|facts| facts.version())
-            .map_err(|error| error.into_failure());
+            .local_only(self.local_only);
+            let version = ask(installation).await.map_err(Error::into_failure);
             process::settle_orphans(self.deadline).await?;
             // A probe that was stopped says nothing about the binary.
             self.check_running()?;
@@ -425,14 +518,33 @@ impl Operation<'_> {
 
     async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
-        let env = update_environment(self.provider, platform::environment(), &account.store);
+        // The mode's environment is already the closed one. What the person and
+        // the call say about updates has to reach the updater all the same.
+        let (base, kept) = match self.local_only.is_on() {
+            true => {
+                let own = channel::own(&account.store, self.stop, self.deadline).await?;
+                let mut base: Environment = restricted_environment().into_iter().collect();
+                if self.updates_off(&own) {
+                    base.insert(channel::UPDATES_OFF.into(), "1".into());
+                }
+                (base, own.into_settings())
+            }
+            false => (platform::environment(), Default::default()),
+        };
+        let mut argv = vec![binary.as_os_str().into()];
+        argv.extend(local_only_update_arguments(self.local_only, kept).into_iter().map(OsString::from));
+        argv.push("update".into());
         let spec = Spec {
-            argv: vec![binary.as_os_str().into(), "update".into()],
+            argv,
             cwd: cwd.into(),
-            env,
+            env: update_environment(self.provider, base, &account.store),
             label: hook_label!("update-command"),
         };
-        verify::vendor_command(spec, (self.stop, self.deadline, self.local_only)).await
+        // Codex is refused in the mode before this, so only Claude is admitted.
+        let gate = admit_start(self.local_only, "Updating a CLI", cwd, self.stop, self.deadline)
+            .await
+            .map_err(Error::into_failure)?;
+        verify::vendor_command(spec, gate, (self.stop, self.deadline)).await
     }
 }
 
@@ -485,5 +597,6 @@ fn codex_version(body: &[u8]) -> Option<String> {
     compat::is_release(version).then(|| version.to_owned())
 }
 
+mod replacement;
 #[cfg(test)]
 mod tests;

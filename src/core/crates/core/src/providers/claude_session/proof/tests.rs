@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use crate::providers::claude_session::guarded::{GuardedTurn, Hold};
 use crate::system::process::{InputGate, Prepared, Reply};
 use std::sync::Arc;
@@ -371,6 +372,204 @@ fn a_personal_plan_name_does_not_replace_the_served_settings_state() {
     }
 }
 
+/// How a reply is judged: it passes, lacks a part, or says it is not closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Class {
+    Shown,
+    Missing,
+    Contradiction,
+}
+use Class::{Contradiction as C, Missing as M, Shown as S};
+
+/// One member: its JSON pointer, a wrong type, a wrong value and the expected
+/// class of absent, null, wrong type and wrong value.
+type Member = (&'static str, Value, Value, [Class; 4]);
+
+fn initialize_members() -> Vec<Member> {
+    let account = json!({"apiProvider":"bedrock","subscriptionType":"Claude Max"});
+    vec![
+        ("/remote_control_available", json!("no"), json!(true), [M, M, C, C]),
+        ("/account", json!("me"), account, [M, M, C, C]),
+        ("/account/apiProvider", json!(1), json!("bedrock"), [M, M, C, C]),
+        ("/account/apiKeySource", json!(1), json!("ANTHROPIC_API_KEY"), [S, C, C, C]),
+        ("/account/tokenSource", json!(1), json!("none"), [S, C, C, C]),
+        ("/account/subscriptionType", json!(5), json!("Claude Team"), [M, M, C, C]),
+        ("/commands", json!({}), json!(["x"]), [M, M, C, C]),
+        ("/skills", json!({}), json!(["x"]), [S, C, C, C]),
+        ("/agents", json!({}), json!([{"source":"userSettings"}]), [M, M, C, C]),
+        ("/agents/0/source", json!(1), json!("userSettings"), [S, C, C, C]),
+    ]
+}
+
+fn settings_members() -> Vec<Member> {
+    let other = json!({"source":"userSettings","settings":{}});
+    let sources = json!([other]);
+    let hooks = json!({"disableAllHooks":false});
+    vec![
+        ("/sources", json!("flags"), sources, [M, M, C, C]),
+        ("/sources/0", json!("flags"), other.clone(), [C, C, C, C]),
+        ("/sources/0/source", json!(1), json!("userSettings"), [C, C, C, C]),
+        ("/sources/0/settings", json!("all"), hooks.clone(), [M, M, C, C]),
+        // Without the managed record the flag settings stand alone.
+        ("/sources/1", json!("policy"), other, [S, C, C, C]),
+        ("/sources/1/source", json!(1), json!("userSettings"), [C, C, C, C]),
+        ("/sources/1/settings", json!("all"), json!({"hooks":{}}), [M, M, C, C]),
+        ("/effective", json!("all"), hooks, [M, M, C, C]),
+        ("/effective/disableAllHooks", json!("yes"), json!(false), [C, C, C, C]),
+        // Additions that no managed source may make, also with incomplete sources.
+        ("/effective/hooks", json!({}), json!({"Stop":[]}), [S, C, C, C]),
+        ("/effective/env/ANTHROPIC_BASE_URL", json!(1), json!("http://127.0.0.1"), [S, C, C, C]),
+        ("/remote_control_policy_lock_reason", json!(1), json!(""), [M, M, C, C]),
+        ("/served_settings_state", json!(1), json!("pending"), [M, M, C, C]),
+    ]
+}
+
+/// What a compaction adds to `initialize`: every command is the CLI's own and
+/// `compact` is listed once. The other rows are those of a run.
+fn compact_members() -> Vec<Member> {
+    let mut members = vec![
+        ("/commands", json!({}), json!([{"name":"own"}]), [M, M, C, C]),
+        ("/commands/0", json!("compact"), json!({"name":"compact"}), [C, C, C, C]),
+        ("/commands/0/name", json!(1), json!("other"), [C, C, C, C]),
+        ("/commands/0/builtin", json!("yes"), json!(false), [C, C, C, C]),
+        ("/commands/1/aliases", json!("reset"), json!(["compact"]), [S, S, S, C]),
+    ];
+    let shared = ["/skills", "/agents", "/agents/0/source"];
+    members.extend(initialize_members().into_iter().filter(|member| shared.contains(&member.0)));
+    members
+}
+
+/// The rows of `initialize` that only the mode asks for.
+fn mode_members() -> Vec<Member> {
+    let mut members = initialize_members();
+    members.retain(|member| member.0.starts_with("/account") || member.0 == "/remote_control_available");
+    members
+}
+
+/// `get_settings` without the mode: the flag settings and nothing else.
+fn flags_members() -> Vec<Member> {
+    let other = json!([{"source":"userSettings","settings":{}}]);
+    let hooks = json!({"disableAllHooks":false});
+    vec![
+        ("/sources", json!("flags"), other, [M, M, C, C]),
+        ("/sources/0", json!("flags"), json!({}), [C, C, C, C]),
+        ("/sources/0/source", json!(1), json!("userSettings"), [C, C, C, C]),
+        ("/sources/0/settings", json!("all"), hooks.clone(), [M, M, C, C]),
+        ("/effective", json!("all"), hooks, [M, M, C, C]),
+        // No managed source may add anything here.
+        ("/effective/channelsEnabled", json!("no"), json!(false), [S, C, C, C]),
+    ]
+}
+
+fn servers() -> Vec<Member> {
+    vec![("/mcpServers", json!("none"), json!([{}]), [M, M, C, C])]
+}
+
+const FLAGS: &str = r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false}"#;
+
+/// Set the member at `pointer`, or remove it.
+fn change(reply: &mut Value, pointer: &str, value: Option<&Value>) {
+    let (parent, name) = pointer.rsplit_once('/').unwrap();
+    match reply.pointer_mut(parent).unwrap() {
+        Value::Array(list) => {
+            let at: usize = name.parse().unwrap();
+            match value {
+                Some(value) => list[at] = value.clone(),
+                None => drop(list.remove(at)),
+            }
+        }
+        parent => {
+            let members = parent.as_object_mut().unwrap();
+            match value {
+                Some(value) => drop(members.insert(name.to_owned(), value.clone())),
+                None => drop(members.remove(name)),
+            }
+        }
+    }
+}
+
+fn class(result: Result<(), Failure>) -> Class {
+    match result {
+        Ok(()) => S,
+        Err(failure) if failure.contradicts_the_proof() => C,
+        Err(_) => M,
+    }
+}
+
+/// Every member absent, null, of a wrong type and with a wrong value, alone and
+/// beside a wrong value of every later member.
+#[test]
+fn every_member_of_every_reply_has_its_class() {
+    let mut managed = settings_reply();
+    managed["sources"].as_array_mut().unwrap().push(json!({"source":"policySettings","settings":{}}));
+    let mut initialize = initialize_reply();
+    initialize["skills"] = json!([]);
+    type Check = fn(&Proof, &Value) -> Result<(), Failure>;
+    type Reply = (fn() -> Proof, Value, Vec<Member>, Check);
+    // A compaction holds one proof for one reply to `initialize`.
+    let run: fn() -> Proof = || Proof::local_only(&argv());
+    let in_mode: fn() -> Proof = || Proof::compact(&argv(), true);
+    let without: fn() -> Proof = || Proof::compact(&argv(), false);
+    let mut compaction = initialize.clone();
+    compaction["commands"] = compact_reply()["commands"].clone();
+    let mut without_mode = compaction.clone();
+    without_mode.as_object_mut().unwrap().remove("account");
+    without_mode.as_object_mut().unwrap().remove("remote_control_available");
+    let flags: Value = serde_json::from_str(FLAGS).unwrap();
+    let flags_alone = json!({"effective":flags.clone(),"sources":[{"source":"flagSettings","settings":flags}]});
+    let nothing = || json!({"mcpServers":[]});
+    let replies: [Reply; 8] = [
+        (run, initialize, initialize_members(), Proof::initialized),
+        (run, managed.clone(), settings_members(), Proof::settings),
+        (run, nothing(), servers(), Proof::no_servers),
+        (in_mode, compaction, [compact_members(), mode_members()].concat(), Proof::initialized),
+        (in_mode, managed, settings_members(), Proof::settings),
+        (without, without_mode, compact_members(), Proof::initialized),
+        (without, flags_alone, flags_members(), Proof::settings),
+        (without, nothing(), servers(), Proof::no_servers),
+    ];
+    let mut wrong = Vec::new();
+    for (proof, base, members, check) in replies {
+        assert_eq!(class(check(&proof(), &base)), S, "{base}");
+        for (at, (pointer, wrong_type, wrong_value, expected)) in members.iter().enumerate() {
+            let variants = [None, Some(&Value::Null), Some(wrong_type), Some(wrong_value)];
+            for (variant, expected) in variants.into_iter().zip(expected) {
+                let mut reply = base.clone();
+                change(&mut reply, pointer, variant);
+                let found = class(check(&proof(), &reply));
+                if found != *expected {
+                    wrong.push(format!("{pointer} {variant:?}: {found:?}, not {expected:?}"));
+                }
+                for (later, _, contradiction, _) in &members[at + 1..] {
+                    if later.starts_with(&format!("{pointer}/")) {
+                        continue;
+                    }
+                    // The later member first: removing a list entry moves the ones after it.
+                    let mut reply = base.clone();
+                    change(&mut reply, later, Some(contradiction));
+                    change(&mut reply, pointer, variant);
+                    if class(check(&proof(), &reply)) != C {
+                        wrong.push(format!("{pointer} {variant:?} beside {later}: no contradiction"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn incomplete_sources_leave_only_what_a_managed_source_may_add_open() {
+    let proof = Proof::local_only(&argv());
+    let mut reply = settings_reply();
+    reply.as_object_mut().unwrap().remove("sources");
+    reply["effective"]["channelsEnabled"] = json!(false);
+    reply["effective"]["env"]["DISABLE_UPDATES"] = json!("1");
+    assert_eq!(class(proof.settings(&reply)), M);
+    reply["effective"].as_object_mut().unwrap().remove("fastMode");
+    assert_eq!(class(proof.settings(&reply)), C);
+}
+
 fn compact_reply() -> Value {
     let mut reply = initialize_reply();
     reply["commands"] = json!([{"name":"compact","builtin":true},
@@ -438,7 +637,7 @@ fn a_skill_named_compact_is_refused_beside_the_bundled_ones() {
 
 #[test]
 fn a_compaction_without_the_mode_takes_the_flag_settings_alone() {
-    let flags: Value = serde_json::from_str(r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false}"#).unwrap();
+    let flags: Value = serde_json::from_str(FLAGS).unwrap();
     let flag = json!({"source":"flagSettings","settings":flags});
     let proof = Proof::compact(&argv(), false);
     proof.settings(&json!({"effective":flags,"sources":[flag]})).unwrap();

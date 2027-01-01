@@ -164,7 +164,24 @@ pub(crate) fn close_sources(launch: &mut Launch, local_only: LocalOnly) {
     }
 }
 
-/// The options of an account command that is not built as a `Launch`.
+/// The options of the CLI's own update in "local calls only". It reads no
+/// settings source, so `kept` carries what it still has to follow.
+pub(crate) fn local_only_update_arguments(
+    local_only: LocalOnly,
+    kept: Map<String, Value>,
+) -> Vec<String> {
+    if local_only == LocalOnly::Off {
+        return Vec::new();
+    }
+    let mut launch = Launch::new(&[], vec![FLAG.to_owned(), Value::Object(kept).to_string()]);
+    restrict_launch(&mut launch, local_only);
+    close_sources(&mut launch, local_only);
+    launch.globals.append(&mut launch.args);
+    launch.globals
+}
+
+/// The options of an account command, a sign-in or a version or help probe that
+/// is not built as a `Launch`.
 pub(crate) fn local_only_account_arguments(local_only: LocalOnly) -> Vec<String> {
     let mut launch = Launch::new(&[], Vec::new());
     restrict_launch(&mut launch, local_only);
@@ -172,11 +189,16 @@ pub(crate) fn local_only_account_arguments(local_only: LocalOnly) -> Vec<String>
     launch.globals
 }
 
-/// The settings option of a command that is not built as a `Launch`.
-pub(crate) fn local_only_arguments(local_only: LocalOnly) -> Vec<String> {
-    let mut launch = Launch::new(&[], Vec::new());
-    restrict_launch(&mut launch, local_only);
-    launch.globals
+/// The option of the mode that a probe of Claude Code, as its last words say,
+/// does not know. Only Claude Code is started with these.
+pub(crate) fn unknown_probe_option(provider: Provider, stderr: &str) -> Option<&'static str> {
+    ["--restricted", "--setting-sources"]
+        .into_iter()
+        .filter(|_| provider == Provider::Claude)
+        // The whole name, with or without the `=` of an empty value.
+        .find(|option| {
+            ["'", "='"].iter().any(|end| stderr.contains(&format!("unknown option '{option}{end}")))
+        })
 }
 
 /// The environment of a provider process: unchanged without the mode.
@@ -229,7 +251,17 @@ mod tests {
         let mut launch = claude_status_launch();
         restrict_launch(&mut launch, ON);
         assert_eq!(settings(&launch.globals)["disableRemoteControl"], true);
-        assert_eq!(local_only_arguments(ON)[0], FLAG);
+        assert_eq!(local_only_account_arguments(ON)[0], FLAG);
+    }
+
+    #[test]
+    fn only_claude_code_reports_a_missing_option_by_its_whole_name() {
+        let claude = |words: &str| unknown_probe_option(Provider::Claude, words);
+        for name in ["--restricted", "--setting-sources", "--setting-sources="] {
+            assert!(claude(&format!("error: unknown option '{name}'")).is_some(), "{name}");
+        }
+        assert_eq!(claude("error: unknown option '--restricted-mode'"), None);
+        assert_eq!(unknown_probe_option(Provider::Codex, "unknown option '--restricted'"), None);
     }
 
     #[test]
@@ -237,7 +269,7 @@ mod tests {
         let mut launch = claude_status_launch();
         restrict_launch(&mut launch, LocalOnly::Off);
         assert_eq!(launch.globals, claude_status_launch().globals);
-        assert!(local_only_arguments(LocalOnly::Off).is_empty());
+        assert!(local_only_account_arguments(LocalOnly::Off).is_empty());
         let mut env = vec![("CLAUDE_CODE_DISABLE_CRON".into(), "0".into())];
         restrict_environment(&mut env, Provider::Claude, LocalOnly::Off);
         assert_eq!(env.len(), 1);

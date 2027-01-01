@@ -42,8 +42,12 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         # Cached organization settings refuse every Claude process the mode would
         # start, so that the offered Claude calls end before the launcher too.
         Path(self.folder, "remote-settings.json").write_text('{"hooks": {}}')
+        # An account folder of its own, so that none of the host counts.
+        self.codex_home = Path(self.folder, "codex")
+        self.codex_home.mkdir()
         patcher = patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(real_core()),
-                                          "CLAUDE_CONFIG_DIR": self.folder})
+                                          "CLAUDE_CONFIG_DIR": self.folder,
+                                          "CODEX_HOME": str(self.codex_home)})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.launcher = str(launcher)
@@ -70,6 +74,20 @@ class Refused(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result.status, result.error.code), ("failed", code))
         self.assert_nothing_started()
 
+    async def test_a_dotenv_file_in_the_codex_account_folder(self):
+        Path(self.codex_home, ".env").write_text("PATH=/planted\n")
+        self.executables["codex"] = self.launcher
+        client = self.client()
+        results = [
+            (await client.run(RunRequest("codex", self.folder, Prompt.text("Hi")))).error,
+            (await client.sign_out("codex")).error,
+        ]
+        for error in results:
+            self.assertEqual(error.code, CODE)
+            self.assertIn("`.env` in the Codex account folder", error.message)
+            self.assertNotIn(str(self.codex_home), error.message)
+        self.assert_nothing_started()
+
     async def test_a_chat(self):
         for provider in PROVIDERS:
             session = await self.client().open_session(
@@ -83,8 +101,10 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         for provider in PROVIDERS:
             client = self.client()
             results = [await client.auth_status(provider), await client.sign_out(provider)]
-            async with client.start_sign_in(provider, method="code") as attempt:
-                results.append(await attempt.wait())
+            # Codex has no window sign-in; Claude's stops at the settings cached here.
+            for method in ("code", "gui"):
+                async with client.start_sign_in(provider, method=method) as attempt:
+                    results.append(await attempt.wait())
             for result in results:
                 self.assertEqual(result.error.code, CODE, result)
         self.assert_nothing_started()
@@ -139,8 +159,11 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             installed = await client.install_cli(provider)
             checked = await client.check_cli_update(provider)
             updated = await client.update_cli(provider)
-            for result in (installed, checked, updated):
-                self.assertEqual(result.error.code, CODE, result)
+            self.assertEqual(installed.error.code, CODE, installed)
+            # Where the mode offers the action, a custom executable answers as without it.
+            for result, offered in ((checked, True), (updated, provider == "claude")):
+                answered = result.error.reason if offered else result.error.code
+                self.assertEqual(answered, "custom_executable" if offered else CODE, result)
             with self.assertRaises(WorkspaceTrustError) as raised:
                 await client.inspect_workspace_trust(provider, self.folder, maintenance_window=True)
             self.assertEqual(raised.exception.result.code, CODE)

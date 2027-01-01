@@ -44,6 +44,9 @@ The Claude channel is `autoUpdatesChannel` from managed settings, then from `set
 An empty, dangling or unreadable source, or disagreeing managed sources, give
 `update_channel_unknown`. All sources together have one limit of 256 files and 8 MB.
 
+With [local calls only](local-only.md#updates), a set `DISABLE_UPDATES` gives
+`updates_disabled` in `reason`, next to the available version.
+
 A missing file sets nothing. WSL also gives it, because Windows policy
 cannot be read there. `update_cli` still works.
 
@@ -81,6 +84,37 @@ The vendor's own updaters do not take the library's claim.
 
 One claim covers both CLIs: per home on Linux and macOS, per account on Windows. A second install
 or update gets `installer_busy`, so run Claude Code and Codex updates one after the other.
+With [local calls only](local-only.md#updates), an update also gets `auth_busy` beside a sign-in.
+
+### Check of the new version
+
+After every update that the vendor's updater finished, `result.check` says whether the new
+version starts and declares every option the library needs. No prompt is sent.
+
+It is a check
+before the first prompt and no proof that a run succeeds. The sign-in is not part of it.
+
+| `check.status` | Meaning | What to do |
+| --- | --- | --- |
+| `ok` | It starts and fits | Go on |
+| `unfit` | It does not start, reports no version, is gone or lacks a needed option | Leave this provider out and tell the user |
+| `unproven` | It could not be checked, for example because the deadline or a probe ran out | Call `list_providers` later |
+
+- `check.code` and `check.message` say why the status is not `ok`.
+- With [local calls only](local-only.md#updates), Claude also shows without a prompt that it is
+  closed. A contradiction is `unfit`, an account that cannot show it is `unproven`.
+- `unfit` means a missing option, a contradiction of that proof, a launcher that is gone, or two
+  starts that ended without a version while the version before had started.
+- Where the old file is still there, it is asked again. If it is silent too, the status is `unproven`.
+- The account, the network, a full disk, a missing permission or a stop never give `unfit`.
+- A version probe that hangs gives `unproven`.
+- A new version that the system refuses to start, or that the deadline cut off, has no
+  version to report. The call then fails as it did before, without `check`.
+- `after` is `None` when there is no version to name. `outcome` is still `updated`, or `unchanged` for the same file.
+- `check` looks at the file that `after` names. A file that changes during the check, or a launcher
+  that comes back while it is judged gone, gives `installer_verification_failed`.
+- The library restores nothing. `before` names the version from before the update. The vendor may remove that file later.
+- The check gets at most half of the time the call has left. A deadline that ends earlier gives `timeout`, as before.
 
 ### Interrupted update
 

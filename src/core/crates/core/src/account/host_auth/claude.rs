@@ -1,6 +1,5 @@
 //! Claude authentication delegates sign-in to the native CLI.
 
-use crate::system::process::StartGate;
 use super::{Action, Codes, Event, Identity, Method, Progress, Request, Snapshot, Status};
 use crate::account::auth::{self, ClaudeAccount};
 use crate::account::local_only::admit_start;
@@ -431,8 +430,9 @@ impl Bound<'_> {
             events.emit(Progress::Gui, deadline)
         };
         let report_unsafe = |error| events.finish(Snapshot::default(), None, Some(error));
-        // The mode offers sign-in by code only.
-        let gate = StartGate::never_in_local_only(self.context.local_only, "This sign-in");
+        let (local_only, directory) = (self.context.local_only, self.context.directory.path());
+        let function = function_of(Action::SignIn);
+        let gate = admit_start(local_only, function, directory, events.stop, deadline).await?;
         let result = process::run_auth_command(
             (self.command(Action::SignIn, true), gate),
             events.stop,

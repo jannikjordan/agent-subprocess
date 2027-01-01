@@ -39,6 +39,7 @@ pub const FEATURES: &[&str] = &[
     "operation_facts_v1",
     "install_cli",
     "cli_update",
+    "cli_version_check",
     "windows_install",
     "run_user_cli",
     RUN_USAGE,

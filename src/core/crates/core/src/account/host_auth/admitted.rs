@@ -1,7 +1,7 @@
 //! What the admission of "local calls only" reads from an auth request, and how
 //! it answers one that it refuses.
 
-use super::{Action, Identity, Method, Request, set_outcome};
+use super::{Action, Identity, Request, set_outcome};
 use crate::base::failure::Failure;
 use crate::providers::Provider;
 use crate::rules::local_only::Operation;
@@ -18,7 +18,7 @@ impl Identity {
         match self.action {
             Action::Status => Operation::Probe { extra_arguments },
             Action::SignIn => Operation::SignIn {
-                by_code: request.method == Some(Method::by_code(self.provider)),
+                method: request.method,
                 extra_arguments,
             },
             Action::SignOut => Operation::SignOut { extra_arguments },
