@@ -2,6 +2,8 @@
 //! before the first prompt: nothing is sent to a model.
 
 use crate::base::failure::{Error, Failure, os_failure};
+use crate::install::host_install::bounded;
+use crate::system::claims::Store;
 use crate::install::compat::{HelpCache, Installation};
 use crate::providers::claude_session::closed_check;
 use crate::providers::codex_app_server;
@@ -11,6 +13,7 @@ use crate::run::operation::{base_launches, probe_directory};
 use crate::system::policy::LocalOnly;
 use crate::system::process::Stop;
 use serde::Serialize;
+use std::io;
 use std::path::Path;
 use tokio::time::Instant;
 
@@ -23,6 +26,8 @@ pub(crate) enum Status {
     /// Nothing speaks against the version, but it could not be checked.
     Unproven,
 }
+
+const UNCLAIMED: &str = "The account folder of the proof was not claimed.";
 
 /// The limit of `message` in the result schemas.
 const MAX_MESSAGE: usize = 256;
@@ -81,12 +86,16 @@ pub(crate) async fn fits(
     provider: Provider,
     binary: &Path,
     local_only: LocalOnly,
+    claimed: Option<&Store>,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Check, Failure> {
-    let folder = match probe_directory(provider) {
+    let made = bounded("qualify-folder", stop, deadline, move || {
+        probe_directory(provider).map_err(|error| os_failure(&error))
+    });
+    let folder = match made.await {
         Ok(folder) => folder,
-        Err(error) => return Ok(Check::unproven(&os_failure(&error))),
+        Err(failure) => return Ok(Check::unproven(&failure)),
     };
     let cwd = folder.path();
     let probed = async {
@@ -105,13 +114,27 @@ pub(crate) async fn fits(
                     closed_check::shows_closed(binary, &argv, cwd, local_only, stop, deadline).await?;
                 }
                 Provider::Codex => {
-                    codex_app_server::closed_check::shows_closed(binary, cwd, local_only, stop, deadline).await?;
+                    let store = claimed.ok_or_else(|| Failure::new("core_error", UNCLAIMED))?;
+                    codex_app_server::closed_check::shows_closed(binary, cwd, local_only, store, stop, deadline)
+                        .await?;
                 }
             }
         }
         Ok::<_, Error>(None)
     };
-    Ok(match probed.await.map_err(Error::into_failure) {
+    let outcome = probed.await.map_err(Error::into_failure);
+    let removed = bounded("qualify-removal", stop, deadline, move || {
+        let path = folder.path().to_owned();
+        drop(folder);
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Failure::new("core_error", "The probe folder could not be removed.")),
+        }
+    })
+    .await;
+    // An earlier refusal keeps precedence over a removal that failed.
+    let outcome = outcome.and_then(|value| removed.map(|()| value));
+    Ok(match outcome {
         Ok(None) => Check::ok(),
         Ok(Some((problem, false))) => Check::new(Status::Unfit, "unsupported_setting", problem),
         Ok(Some((problem, true))) => Check::new(Status::Unproven, "provider_error", problem),

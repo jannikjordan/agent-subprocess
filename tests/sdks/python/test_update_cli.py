@@ -994,6 +994,97 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
         self.assertEqual(result.before.version, VERSIONS["codex"].format("1.0.0"), result)
         self.assertEqual(self.servers(), [])
 
+    async def test_programs_of_the_path_and_the_working_folder_stay_out_of_the_updater(self):
+        planted = self.root / "planted"
+        planted.mkdir()
+        for name in ("sh", "curl"):
+            (planted / name).write_text(f"#!/bin/sh\n: > '{planted / 'ran'}'\nexit 1\n")
+            (planted / name).chmod(0o700)
+        self.offer(self.proof())
+        with contextlib.chdir(planted):
+            result = await self.updated(self.launchers, planted)
+        self.assertEqual((result.outcome, result.check), ("updated", VersionCheck("ok")), result)
+        self.assertEqual(self.updater()["env"]["PATH"], f"/usr/bin:/bin:{self.launchers}")
+        self.assertFalse((planted / "ran").exists())
+
+    @skipUnless(sys.platform == "darwin", "macOS preferences are property lists")
+    async def test_a_managed_preference_refuses_before_any_start(self):
+        user = self.root / "preferences/someone"
+        user.mkdir(parents=True)
+        (user / "com.openai.codex.plist").write_bytes(b"")
+        result = await self.updated()
+        self.assertEqual(result.error.code, "local_only_refused", result)
+        self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+
+    async def test_no_update_runs_beside_a_sign_out_of_the_library(self):
+        # The CLI as it is now, before any update, holds the sign-out in its dialogue.
+        self.cli.stage("1.0.0", session=[{"expect": {"method": "initialize"}}, {"touch": "signing"},
+                                         {"wait_for_file": "never", "timeout_ms": 30000}])
+        os.replace(self.cli.directory / "next.json", self.cli.sidecar)
+        with self.on_path(self.launchers):
+            task = asyncio.create_task(self.closed.sign_out("codex"))
+            try:
+                signing = self.cli.directory / "signing"
+                self.assertTrue(await wait_until(lambda: signing.exists() or task.done(), 30))
+                self.assertTrue(signing.exists(), task.done() and task.result())
+                refused = await self.closed.update_cli("codex")
+                self.assertEqual(refused.error.code, "auth_busy", refused)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self.assertNotIn(["update"], [call["argv"] for call in self.starts()])
+
+    async def test_the_same_version_is_proven_too(self):
+        # The updater changes no version: only what the dialogue answers is new.
+        self.cli.script("1.0.0", self.cli.stage("1.0.0", session=self.proof()))
+        result = await self.updated()
+        self.assertEqual((result.outcome, result.check), ("unchanged", VersionCheck("ok")), result)
+        self.assertEqual(len(self.servers()), 1)
+
+    async def test_a_launcher_replaced_by_something_else_is_not_proven(self):
+        other = FakeInstall(self.root / "other", "codex", "9.0.0")
+        self.offer(self.proof())
+        with self.on_path(self.launchers), self.held("update-verify") as gate:
+            task = asyncio.create_task(self.closed.update_cli("codex"))
+            await self.reach(gate)
+            (self.launchers / "codex").unlink()
+            (self.launchers / "codex").symlink_to(other.binary)
+            (gate / "resume").touch()
+            result = await task
+        self.assertEqual(result.error.code, "installer_verification_failed", result)
+        self.assertEqual(self.servers(), [])
+        self.assertFalse((other.directory / "cli.jsonl").exists())
+
+    async def test_the_proof_honors_the_deadline_and_a_stop(self):
+        hanging = [{"expect": {"method": "initialize"}}, {"touch": "proving"},
+                   {"wait_for_file": "never", "timeout_ms": 60000}]
+        self.offer(hanging)
+        with self.on_path(self.launchers):
+            result = await asyncio.wait_for(self.closed.update_cli("codex", deadline_seconds=20), 60)
+        self.assertEqual((result.outcome, result.error), ("updated", None), result)
+        self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+        self.offer(hanging)
+        proving = self.cli.directory / "proving"
+        proving.unlink()
+        with self.on_path(self.launchers):
+            task = asyncio.create_task(self.closed.update_cli("codex"))
+            self.assertTrue(await wait_until(lambda: proving.exists() or task.done(), 30))
+            self.assertTrue(proving.exists(), task.done() and task.result())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 15)
+        self.offer(self.proof())
+        again = await self.updated()
+        self.assertEqual((again.outcome, again.error), ("updated", None), again)
+
+    async def test_a_probe_folder_that_is_not_removed_in_time_leaves_the_version_unproven(self):
+        self.offer(self.proof())
+        with self.on_path(self.launchers), self.held("qualify-removal") as gate:
+            result = await asyncio.wait_for(self.closed.update_cli("codex", deadline_seconds=20), 60)
+            self.assertTrue((gate / "exited").exists())
+        self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+
     async def test_the_new_version_is_judged_by_what_it_shows(self):
         on = [{**row, "enabled": True} for row in self.echo[1]]
         for name, session, status in (

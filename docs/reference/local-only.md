@@ -122,13 +122,17 @@ The browser that a sign-in opens is your own program. The library neither checks
   managed Codex configuration and a `.env` file as a run. A Codex that is too old for a run can be
   checked and updated.
 - The update needs the official launcher `~/.local/bin/codex`. Another one is refused before the updater.
+- The update is refused before the updater where `sh` or `curl` is missing from `/usr/bin` and
+  `/bin`, or where the launcher folder's path holds a colon.
 - The updater gets no `CODEX_` variable of the installer, such as `CODEX_RELEASE` or `CODEX_INSTALL_DIR`. Its `PATH` holds the system's program folders and the launcher's folder.
 - The `curl` of the installer reads an empty `.curlrc` of a private folder, not yours.
 - `codex update` reads no configuration, so no switch of the mode reaches it. It leaves a running Codex daemon alone.
 - The proof starts the App Server of the new version and reads what a run reads before its prompt: configuration, requirements, the thread, its features and MCP servers.
-- Signed out is allowed. No account and no model list is read. The proof still contacts the vendor, as a start of the App Server does, and writes Codex's databases in the account folder.
+- Signed out is allowed. No account and no model list is read. The proof still contacts the vendor, as a start of the App Server does, and writes Codex's databases where your Codex settings put them.
 - `unproven` also covers a requirement, a configuration layer or a feature of your computer or account.
 - A program of the same user can put a file in the account folder between the check and the start.
+- No real Codex update has run in the mode yet. What is said here about the updater comes from
+  tests with a stand-in CLI and from measuring `codex update` outside the library.
 
 ### Claude
 

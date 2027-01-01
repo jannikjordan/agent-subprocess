@@ -430,7 +430,8 @@ impl<R: Route> HeldTurn<R> {
                 let params = self.route.config_params();
                 Ok(self.advance(Stage::Config, "config/read", params))
             }
-            Stage::Config if first_party_config(result) => {
+            // A promptless proof judges the routing with the rest of the report.
+            Stage::Config if self.route.promptless() || first_party_config(result) => {
                 self.route.config(result)?;
                 Ok(match self.route.screen() {
                     Some(Call(method, params)) => self.advance(Stage::Screen, method, params),

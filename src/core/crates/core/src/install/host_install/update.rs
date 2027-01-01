@@ -149,6 +149,8 @@ struct Operation<'a> {
 struct Account {
     home: PathBuf,
     store: PathBuf,
+    /// The account folder under the sign-in claim, which only the mode takes.
+    claimed: Option<Store>,
 }
 
 impl Operation<'_> {
@@ -227,10 +229,11 @@ impl Operation<'_> {
         let _claim = self.bounded("update-claim", move || claim(&home)).await?;
         // In the mode, held from the plan check through the updater and the
         // proof, so that no sign-in by the library changes the account.
-        let _sign_ins = match self.local_only.is_on() {
-            true => Some(self.hold_sign_ins(&account.store).await?),
-            false => None,
+        let (claimed, _sign_ins) = match self.local_only.is_on() {
+            true => Some(self.hold_sign_ins(&account.store).await?).unzip(),
+            false => (None, None),
         };
+        let account = Account { claimed, ..account };
         let selected = self.select("update-discovery").await?;
         if self.local_only.is_on() && self.provider == Provider::Codex {
             self.require_official_launcher(&account, &selected).await?;
@@ -286,10 +289,11 @@ impl Operation<'_> {
             return Err(destination_failure());
         }
         self.launch(account, &bound.binary, folder).await?;
-        self.verify(destination, &ctx, (&bound, &before), result).await
+        self.verify(destination, &ctx, account, (&bound, &before), result).await
     }
 
-    async fn hold_sign_ins(&self, store: &Path) -> Result<Vec<LockedFile>, Failure> {
+    /// The claimed store is the one the updater and the proof go on with.
+    async fn hold_sign_ins(&self, store: &Path) -> Result<(Store, Vec<LockedFile>), Failure> {
         let store = Store::new(self.provider, Some(store.to_owned()));
         // The claim of a Codex account is taken on the folder's identity.
         if self.provider == Provider::Codex {
@@ -299,13 +303,14 @@ impl Operation<'_> {
             })
             .await?;
         }
-        claims::auth_mutation(&store, self.stop, self.deadline).await.map_err(|error| {
+        let held = claims::auth_mutation(&store, self.stop, self.deadline).await.map_err(|error| {
             let error = error.into_failure();
             match error.code {
                 "auth_busy" => error,
                 _ => stage_failure(error, destination_failure()),
             }
-        })
+        })?;
+        Ok((store, held))
     }
 
     async fn bounded<T: Send + 'static>(
@@ -332,7 +337,7 @@ impl Operation<'_> {
             let store = provider
                 .store(&variables, &cwd)
                 .ok_or_else(destination_failure)?;
-            Ok(Account { home, store })
+            Ok(Account { home, store, claimed: None })
         })
         .await
     }

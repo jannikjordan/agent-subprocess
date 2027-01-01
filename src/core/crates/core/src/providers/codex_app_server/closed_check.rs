@@ -5,8 +5,9 @@ use super::held::{HeldTurn, Route};
 use super::local_only::{LocalText, launch, qualification};
 use crate::account::local_only::codex_start;
 use crate::base::failure::{Failure, Result};
-use crate::providers::{Provider, config_path, unknown_required_switch};
-use crate::rules::local_only::{refused, unknown_switch};
+use crate::providers::{codex_local_only_settings, config_path, unknown_launch_pin};
+use crate::rules::local_only::{refused, unknown_pin};
+use crate::system::claims::Store;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{
     Invocation, RecordMode, Stop, command, restricted_environment, run_child,
@@ -18,22 +19,24 @@ use tokio::time::Instant;
 const FUNCTION: &str = "This run";
 
 /// Start the App Server of `binary` in the private folder `cwd`, with the
-/// account folder of this call, and let it show its thread. Only a complete
+/// claimed account folder of this call, and let it show its thread. Only a complete
 /// proof and a clean end count. A failure that contradicts the proof says that
 /// this version is not closed, every other failure says nothing.
 pub(crate) async fn shows_closed(
     binary: &Path,
     cwd: &Path,
     local_only: LocalOnly,
+    store: &Store,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
     let unproven = || refused(FUNCTION, "Codex did not prove that everything is closed");
+    // Whatever replaced the claimed folder is never started on.
+    store.verify_launch_path()?;
     let private = config_path(cwd)?;
     let argv: Vec<OsString> = command(&[binary.as_os_str().into()], launch(private).argv());
     let environment = restricted_environment();
-    let account_folder = Provider::Codex.store(&environment, cwd).ok_or_else(unproven)?;
-    let mut held = qualification(private, account_folder, environment);
+    let mut held = qualification(private, store.clone(), environment)?;
     let invocation = Invocation {
         argv: &argv,
         cwd,
@@ -46,8 +49,8 @@ pub(crate) async fn shows_closed(
     let exit = run_child((invocation, codex_start(local_only)), &mut on_record, stop, deadline, None)
         .await?
         .complete()?;
-    if let Some(switch) = unknown_required_switch(&exit.stderr) {
-        return Err(unknown_switch(FUNCTION, switch).contradicting().into());
+    if let Some(pin) = unknown_launch_pin(&exit.stderr, &codex_local_only_settings(private)) {
+        return Err(unknown_pin(FUNCTION, pin).contradicting().into());
     }
     if !held.attested() || exit.code != 0 {
         return Err(unproven().into());

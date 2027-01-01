@@ -85,6 +85,15 @@ pub(crate) fn unknown_required_switch(stderr: &str) -> Option<&str> {
         .filter(|name| codex_required_features().any(|known| known == *name))
 }
 
+/// The pin among `settings` that the CLI, as its last words say, does not know.
+pub(crate) fn unknown_launch_pin<'a>(stderr: &str, settings: &'a [String]) -> Option<&'a str> {
+    let (_, rest) = stderr.split_once("unknown configuration field `")?;
+    let (unknown, _) = rest.split_once('`')?;
+    settings.iter()
+        .filter_map(|setting| setting.split_once('=').map(|(key, _)| key))
+        .find(|key| *key == unknown)
+}
+
 /// The settings every Codex launch of the mode has on its command line.
 fn codex_mode_settings() -> impl Iterator<Item = String> {
     // Its feature pin is one of the table's.

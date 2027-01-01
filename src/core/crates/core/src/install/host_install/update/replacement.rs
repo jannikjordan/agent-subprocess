@@ -2,8 +2,9 @@
 
 use super::super::super::qualify::{self, Check};
 use super::super::verify::{Artifact, Context, Destination, destination_failure, failure, stage_failure};
-use super::{Operation, artifact};
+use super::{Account, Operation, artifact};
 use crate::base::failure::Failure;
+use crate::system::claims::Store;
 use crate::system::process;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -16,6 +17,7 @@ impl Operation<'_> {
         &self,
         destination: &Destination,
         ctx: &Context<'_>,
+        account: &Account,
         (bound, before): (&Artifact, &str),
         result: &mut Value,
     ) -> Result<(), Failure> {
@@ -51,7 +53,7 @@ impl Operation<'_> {
             Err(error) => return Err(error),
         };
         let check = match self.version_check {
-            true => Some(self.fits(&after.binary).await?),
+            true => Some(self.fits(&after.binary, account.claimed.as_ref()).await?),
             false => None,
         };
         let selection = match self.select("update-reselect").await {
@@ -155,10 +157,11 @@ impl Operation<'_> {
 
     /// The options check gets half of the time that is left, so that the
     /// selection can still be read when it does not finish.
-    async fn fits(&self, binary: &Path) -> Result<Check, Failure> {
+    async fn fits(&self, binary: &Path, claimed: Option<&Store>) -> Result<Check, Failure> {
         let now = Instant::now();
         let deadline = now + self.deadline.saturating_duration_since(now) / 2;
-        let check = qualify::fits(self.provider, binary, self.local_only, self.stop, deadline).await?;
+        let check =
+            qualify::fits(self.provider, binary, self.local_only, claimed, self.stop, deadline).await?;
         process::settle_orphans(self.deadline).await?;
         Ok(check)
     }

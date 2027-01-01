@@ -1,6 +1,6 @@
 //! What differs between the providers before and while their updater runs.
 
-use super::super::verify::{self, destination_failure, stage_failure};
+use super::super::verify::{self, LAUNCHERS, destination_failure, stage_failure};
 use super::super::{channel, refusal};
 use super::{Account, Operation, Selected};
 use crate::account::local_only::{admit_start, codex_start};
@@ -12,11 +12,6 @@ use crate::system::platform::{self, Environment};
 use crate::system::process::{self, Spec, restricted_environment};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
-
-/// Where the official installer of Codex puts its launcher, below the home.
-const CODEX_LAUNCHERS: &str = ".local/bin";
 
 impl Operation<'_> {
     /// With local calls only, nobody or a plan the mode offers may be signed in
@@ -43,7 +38,7 @@ impl Operation<'_> {
         account: &Account,
         selected: &Selected,
     ) -> Result<(), Failure> {
-        let official = account.home.join(CODEX_LAUNCHERS).join(self.provider.name());
+        let official = account.home.join(LAUNCHERS).join(self.provider.name());
         let launcher = selected.launcher.clone();
         self.bounded("update-launcher", move || {
             let place = |path: &Path| {
@@ -59,6 +54,9 @@ impl Operation<'_> {
     pub(super) async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
         let (base, options) = self.updater_setup(account, cwd).await?;
+        if let Some(claimed) = account.claimed.clone() {
+            self.bounded("update-claimed", move || claimed.verify_launch_path()).await?;
+        }
         let mut argv = vec![binary.as_os_str().into()];
         argv.extend(options.into_iter().map(OsString::from));
         argv.push("update".into());
@@ -120,31 +118,44 @@ impl Operation<'_> {
         home: &Path,
         private: &Path,
     ) -> Result<(), Failure> {
+        let launchers = home.join(LAUNCHERS);
         let settings = private.join(".curlrc");
-        self.bounded("update-curlrc", move || {
-            std::fs::File::create_new(settings)
-                .map(drop)
-                .map_err(|_| destination_failure())
-        })
-        .await?;
+        let path = self
+            .bounded("update-curlrc", move || {
+                let path = updater_path(SYSTEM, &launchers)?;
+                std::fs::File::create_new(settings).map_err(|_| destination_failure())?;
+                Ok(path)
+            })
+            .await?;
         env.insert("CURL_HOME".into(), private.into());
-        env.insert("PATH".into(), updater_path(&home.join(CODEX_LAUNCHERS)));
+        env.insert("PATH".into(), path);
         Ok(())
     }
 }
 
 #[cfg(unix)]
-fn updater_path(launchers: &Path) -> OsString {
-    let mut path = OsString::from(verify::SYSTEM_PATH);
-    path.push(":");
-    path.push(launchers);
-    path
-}
-
+const SYSTEM: &str = verify::SYSTEM_PATH;
 /// "Local calls only" is refused on Windows before any update.
 #[cfg(windows)]
-fn updater_path(launchers: &Path) -> OsString {
-    PathBuf::from(launchers).into_os_string()
+const SYSTEM: &str = "";
+
+/// The `PATH` of the installer of Codex: the folders of `system`, then the
+/// launcher's. It is refused where the installer could run a program from the
+/// launcher's folder: a program it needs is not in the system's folders, or the
+/// folder cannot stand in a `PATH`.
+pub(super) fn updater_path(system: &str, launchers: &Path) -> Result<OsString, Failure> {
+    let refused = |rule| local_only::refused("Updating a CLI", rule);
+    let found = |name| system.split(':').any(|folder| Path::new(folder).join(name).is_file());
+    if !["sh", "curl"].into_iter().all(found) {
+        return Err(refused("the system's program folders lack `sh` or `curl`"));
+    }
+    if launchers.as_os_str().to_string_lossy().contains(':') {
+        return Err(refused("the path of the launcher folder holds a colon"));
+    }
+    let mut path = OsString::from(system);
+    path.push(":");
+    path.push(launchers);
+    Ok(path)
 }
 
 /// The core's environment, with the settings that apply to an update only.

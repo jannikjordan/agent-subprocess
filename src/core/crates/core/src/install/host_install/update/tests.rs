@@ -1,5 +1,5 @@
 use super::*;
-use super::updater::update_environment;
+use super::updater::{update_environment, updater_path};
 use crate::system::platform::Environment;
 use crate::wire::protocol::Inbound;
 
@@ -326,4 +326,24 @@ async fn an_unreadable_request_names_no_action_and_no_reason() {
     assert_eq!(result["error"]["code"], "invalid_request");
     assert!(result.get("action").is_none() && result["error"].get("reason").is_none());
     assert!(validator.is_valid(&json!({"type": "finished", "cli_update": result})));
+}
+
+/// The installer must not be able to run a program from the launcher's folder.
+#[cfg(unix)]
+#[test]
+fn the_updater_path_needs_the_system_programs_and_a_folder_it_can_hold() {
+    let root = TemporaryDirectory::for_test();
+    let (first, second) = (root.path().join("usr"), root.path().join("bin"));
+    for folder in [&first, &second] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let system = format!("{}:{}", first.display(), second.display());
+    let launchers = root.path().join("launchers");
+    let refusal = |system: &str, launchers: &Path| updater_path(system, launchers).unwrap_err().message;
+    std::fs::write(first.join("sh"), "").unwrap();
+    assert!(refusal(&system, &launchers).contains("`sh` or `curl`"));
+    std::fs::write(second.join("curl"), "").unwrap();
+    let path = updater_path(&system, &launchers).unwrap();
+    assert_eq!(path.to_str().unwrap(), format!("{system}:{}", launchers.display()));
+    assert!(refusal(&system, &root.path().join("a:b")).contains("colon"));
 }
