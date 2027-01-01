@@ -22,14 +22,19 @@ _HANDSHAKE_FAILED = "The core did not complete the protocol handshake."
 _LOG = logging.getLogger("agent_subprocess")
 # The `hello` feature of a run with an API key.
 API_KEY_FEATURE = "api_key_auth"
+# The `hello` feature of a run that compacts a chat.
+COMPACT_FEATURE = "run_compact"
 
 
 def missing_for(operation: object, hello: Hello) -> RunError | None:
     """The refusal of a core that would pass over what the request names. An
-    older core ignores an unknown member, so it would run on the plan."""
+    older core ignores an unknown member, so it would run on the plan, and it
+    refuses a frame without a prompt with no word of why."""
     if isinstance(operation, RunOperation) and isinstance(operation.request.auth, ApiKeyAuth) \
             and API_KEY_FEATURE not in hello.features:
         return RunError("unsupported_setting", INPUT_MESSAGES["old_core_api_key"])
+    if isinstance(operation, RunOperation) and operation.compact and COMPACT_FEATURE not in hello.features:
+        return RunError("unsupported_setting", INPUT_MESSAGES["old_core_compact"])
     return None
 
 

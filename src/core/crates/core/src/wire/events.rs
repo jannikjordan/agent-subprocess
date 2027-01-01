@@ -118,6 +118,8 @@ pub(crate) struct RunResult {
     pub(crate) partial_text: Option<String>,
     pub(crate) usage_readings: Vec<crate::account::auth::Window>,
     pub(crate) image_cleanup_error: Option<&'static str>,
+    /// The CLI's own sentence for a compaction that failed.
+    pub(crate) compact_message: Option<String>,
     pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
@@ -130,6 +132,9 @@ impl Serialize for RunResult {
         result.serialize_entry("actual_model", &self.actual_model)?;
         if !self.artifacts.is_empty() {
             result.serialize_entry("artifacts", &self.artifacts)?;
+        }
+        if let Some(message) = &self.compact_message {
+            result.serialize_entry("compact_message", message)?;
         }
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
         if let Some(source) = crate::account::auth::result_source(self.auth_source, error_code) {
@@ -217,5 +222,6 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         artifacts: Vec::new(),
         usage_readings: Vec::new(),
         image_cleanup_error: None,
+        compact_message: None,
     }
 }

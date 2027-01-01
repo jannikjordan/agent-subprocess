@@ -143,7 +143,10 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
     expected = (
         "succeeded" if error is None else _status_of(error["code"])
     )
-    if raw["status"] != expected or (error is None) != (raw["text"] is not None):
+    # Nor does a success carry the sentence of a failed compaction.
+    if raw["status"] != expected or (error is None) != (raw["text"] is not None) or (
+        error is None and "compact_message" in raw
+    ):
         raise _bad_frame("The core sent a result that contradicts its status.")
     cleanup = raw.get("image_cleanup_error")
     if (cleanup is not None and error is None) or (

@@ -2,6 +2,7 @@
 
 pub(crate) mod api_key;
 pub(crate) mod check;
+pub(crate) mod compact;
 pub(crate) mod evidence;
 pub(crate) mod local_only;
 pub(crate) mod model_catalog;

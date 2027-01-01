@@ -22,6 +22,7 @@
 //! `{"$template": name, ...}` (a recorded shape; the other keys are a JSON
 //! merge patch, RFC 7396, so `null` removes a key).
 
+mod command;
 mod features;
 
 use crate::scenario::Observer;
@@ -264,6 +265,9 @@ fn optional(frame: &Value) -> bool {
 impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
+        if command::skips(step, &self.vars) {
+            return Ok(None);
+        }
         if let Some(frame) = step.get("send") {
             let frame = resolve(frame, &self.vars)?;
             self.send(step, &frame.to_string())?;
@@ -447,22 +451,6 @@ impl Session<'_> {
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
         }
-    }
-
-    /// Store the values `capture` names, by JSON pointer into the frame.
-    fn capture(&mut self, step: &Map<String, Value>, frame: &Value) -> Result<(), String> {
-        let Some(captures) = step.get("capture").and_then(Value::as_object) else {
-            return Ok(());
-        };
-        for (name, pointer) in captures {
-            let pointer = pointer.as_str().ok_or("capture pointers must be strings")?;
-            let value = frame
-                .pointer(pointer)
-                .ok_or_else(|| format!("frame {frame} has no {pointer}"))?;
-            self.vars.insert(name.clone(), value.clone());
-        }
-        self.observer
-            .record(json!({ "captured": step.get("capture") }))
     }
 }
 

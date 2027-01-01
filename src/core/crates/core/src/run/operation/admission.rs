@@ -248,6 +248,10 @@ impl Admitted<'_> {
                 };
                 name_model(run, prepared, &argv, &mut command, state).await?;
                 let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
+                // The gate confirms the entry of a resumed chat, so it must see it gone.
+                if request.compact {
+                    super::compact::suspend(state)?;
+                }
                 let chat = state.chat.clone();
                 Usage::Open(Settled { command, gate, chat, readings })
             }

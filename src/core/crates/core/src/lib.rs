@@ -315,6 +315,8 @@ async fn dispatch(
     }
     if let Inbound::Run(request) = &first
         && request.permissions == "user_cli"
+        // The restricted operation refuses it: it never runs in the person's setup.
+        && !request.compact
         && request.usage_guard.is_none()
         && request.images.is_empty()
         // A run that names `auth` is refused by the restricted operation.

@@ -49,7 +49,7 @@ pub(super) struct Requested {
 }
 
 impl Requested {
-    fn record(&mut self, frame: &Value) {
+    pub(super) fn record(&mut self, frame: &Value) {
         let boundary = frame["subtype"] == "compact_boundary";
         self.step = match (self.step, frame["compact_result"].as_str()) {
             (Step::Succeeded, _) if boundary && frame["compact_metadata"]["trigger"] == "manual" => Step::Bounded,
@@ -95,7 +95,7 @@ pub(super) struct Records {
 
 impl Records {
     /// Whether the record is new.
-    fn admit(&mut self, frame: &Value) -> bool {
+    pub(super) fn admit(&mut self, frame: &Value) -> bool {
         let Some(id) = frame["uuid"].as_str() else {
             return true;
         };
@@ -133,7 +133,7 @@ impl Records {
 
 /// Whether a record can speak for the turn: the main agent's, and naming no
 /// other prompt.
-fn of_prompt(frame: &Value, prompt: &str) -> bool {
+pub(super) fn of_prompt(frame: &Value, prompt: &str) -> bool {
     frame.as_object().is_some_and(claude_top_level) && codec::prompt_match(frame, prompt) != Some(false)
 }
 

@@ -29,6 +29,9 @@ impl GuardedTurn {
         {
             return Ok(Reply::Nothing);
         }
+        if let Some(compaction) = &mut self.compaction {
+            compaction.record(&message, &self.prompt_id);
+        }
         if !super::codec::is_activity(&message) {
             return if self.stage == Stage::Finished { Ok(Reply::Nothing) } else { provider_record(record) };
         }

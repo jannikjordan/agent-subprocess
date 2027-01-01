@@ -232,7 +232,7 @@ impl RunState<'_> {
     /// so that neither a stop nor a crash can keep it.
     pub(super) fn retract_if_contradicted(&mut self, failure: Option<&Failure>) {
         let contradicted = failure.or(self.decoder.error.as_ref()).is_some_and(Failure::contradicts_the_proof);
-        if contradicted && let (Some(chat), Some(claim)) = (&self.chat, &self.claim) {
+        if contradicted && let (Some(chat), Some(claim)) = (&mut self.chat, &self.claim) {
             // The result reports a failed removal, which finish tries again.
             let _ = chat.forget_contradicted(claim);
         }
