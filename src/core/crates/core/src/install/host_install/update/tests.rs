@@ -340,9 +340,16 @@ fn the_updater_path_needs_the_system_programs_and_a_folder_it_can_hold() {
     let system = format!("{}:{}", first.display(), second.display());
     let launchers = root.path().join("launchers");
     let refusal = |system: &str, launchers: &Path| updater_path(system, launchers).unwrap_err().message;
-    std::fs::write(first.join("sh"), "").unwrap();
+    let program = |file: PathBuf, mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    program(first.join("sh"), 0o700);
     assert!(refusal(&system, &launchers).contains("`sh` or `curl`"));
-    std::fs::write(second.join("curl"), "").unwrap();
+    program(second.join("curl"), 0o600);
+    assert!(refusal(&system, &launchers).contains("`sh` or `curl`"));
+    program(second.join("curl"), 0o700);
     let path = updater_path(&system, &launchers).unwrap();
     assert_eq!(path.to_str().unwrap(), format!("{system}:{}", launchers.display()));
     assert!(refusal(&system, &root.path().join("a:b")).contains("colon"));

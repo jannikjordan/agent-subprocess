@@ -3,14 +3,15 @@
 
 use super::held::{HeldTurn, Route};
 use super::local_only::{LocalText, launch, qualification};
-use crate::account::local_only::codex_start;
+use crate::account::local_only::claimed_codex_start;
 use crate::base::failure::{Failure, Result};
 use crate::providers::{codex_local_only_settings, config_path, unknown_launch_pin};
 use crate::rules::local_only::{refused, unknown_pin};
 use crate::system::claims::Store;
+use crate::system::platform::Environment;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{
-    Invocation, RecordMode, Stop, command, restricted_environment, run_child,
+    Invocation, RecordMode, Stop, command, restricted_environment, run_child_in,
 };
 use std::ffi::OsString;
 use std::path::Path;
@@ -31,12 +32,13 @@ pub(crate) async fn shows_closed(
     deadline: Instant,
 ) -> Result<()> {
     let unproven = || refused(FUNCTION, "Codex did not prove that everything is closed");
-    // Whatever replaced the claimed folder is never started on.
-    store.verify_launch_path()?;
     let private = config_path(cwd)?;
     let argv: Vec<OsString> = command(&[binary.as_os_str().into()], launch(private).argv());
-    let environment = restricted_environment();
-    let mut held = qualification(private, store.clone(), environment)?;
+    let mut environment: Environment = restricted_environment().into_iter().collect();
+    // Whatever replaced the claimed folder is never started on.
+    let gate = claimed_codex_start(local_only, store.clone(), &mut environment);
+    let environment: Vec<_> = environment.into_iter().collect();
+    let mut held = qualification(private, store.clone(), environment.clone())?;
     let invocation = Invocation {
         argv: &argv,
         cwd,
@@ -46,7 +48,9 @@ pub(crate) async fn shows_closed(
         label: hook_label!("update-proof"),
     };
     let mut on_record = |line: &[u8]| held.record(line, stop, deadline, || Ok::<_, Failure>(()), |_| Ok(()));
-    let exit = run_child((invocation, codex_start(local_only)), &mut on_record, stop, deadline, None)
+    let started = None::<&mut fn()>;
+    let child = (invocation, gate);
+    let exit = run_child_in(child, &mut on_record, stop, deadline, started, environment, std::convert::identity)
         .await?
         .complete()?;
     if let Some(pin) = unknown_launch_pin(&exit.stderr, &codex_local_only_settings(private)) {

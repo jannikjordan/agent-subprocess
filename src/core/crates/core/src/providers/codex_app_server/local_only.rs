@@ -276,9 +276,12 @@ impl LocalText {
         let complete = reply.get("nextCursor").is_none_or(Value::is_null);
         let mut failures: Vec<_> = (!complete).then(unproven).into_iter().collect();
         let mut listed = BTreeMap::new();
+        // Whether every row was read: what the account turned on is listed too.
+        let mut read = complete;
         for row in rows {
             let (Some(name), Some(enabled)) = (row["name"].as_str(), row["enabled"].as_bool()) else {
                 failures.push(unproven());
+                read = false;
                 continue;
             };
             match self.pinned.get(name) {
@@ -297,7 +300,7 @@ impl LocalText {
         if let Some(name) = codex_required_features().find(|name| !listed.contains_key(name)) {
             let missing = refused(FUNCTION, &format!("Codex does not report the switch features.{name}"));
             // A complete list without the switch is a version that lacks it.
-            let lacks = self.qualifies && complete && failures.is_empty();
+            let lacks = self.qualifies && read;
             failures.push(if lacks { missing.contradicting() } else { missing });
         }
         self.decide(failures)

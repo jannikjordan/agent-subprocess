@@ -486,10 +486,10 @@ pub(super) fn holds(root: &Path, binary: &Path) -> bool {
     platform::canonical_lenient(binary).starts_with(root)
 }
 
-/// Where the official installer of `provider` keeps its binaries.
 /// Where the official Unix installers put their launcher, below the home.
 pub(super) const LAUNCHERS: &str = ".local/bin";
 
+/// Where the official installer of `provider` keeps its binaries.
 pub(super) fn official_root(provider: Provider, home: &Path, codex_home: &Path) -> PathBuf {
     match provider {
         // The native Windows launcher is the binary itself.

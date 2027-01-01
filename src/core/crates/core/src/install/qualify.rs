@@ -132,8 +132,11 @@ pub(crate) async fn fits(
         }
     })
     .await;
-    // An earlier refusal keeps precedence over a removal that failed.
-    let outcome = outcome.and_then(|value| removed.map(|()| value));
+    // A removal that failed takes an `ok` away and nothing that was found.
+    let outcome = match outcome {
+        Ok(None) => removed.map(|()| None),
+        found => found,
+    };
     Ok(match outcome {
         Ok(None) => Check::ok(),
         Ok(Some((problem, false))) => Check::new(Status::Unfit, "unsupported_setting", problem),

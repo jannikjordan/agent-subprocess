@@ -3,15 +3,17 @@
 use super::super::verify::{self, LAUNCHERS, destination_failure, stage_failure};
 use super::super::{channel, refusal};
 use super::{Account, Operation, Selected};
-use crate::account::local_only::{admit_start, codex_start};
+use crate::account::local_only::{admit_start, claimed_codex_start, codex_start};
 use crate::base::failure::{Error, Failure};
+use crate::install::discovery;
 use crate::providers::claude_session::closed_check;
 use crate::providers::{CODEX_NO_ENVIRONMENT, Provider, local_only_update_arguments};
 use crate::rules::local_only;
+use crate::system::claims::Store;
 use crate::system::platform::{self, Environment};
 use crate::system::process::{self, Spec, restricted_environment};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Operation<'_> {
     /// With local calls only, nobody or a plan the mode offers may be signed in
@@ -53,26 +55,27 @@ impl Operation<'_> {
 
     pub(super) async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
-        let (base, options) = self.updater_setup(account, cwd).await?;
-        if let Some(claimed) = account.claimed.clone() {
-            self.bounded("update-claimed", move || claimed.verify_launch_path()).await?;
-        }
+        let (mut base, options) = self.updater_setup(account, cwd).await?;
         let mut argv = vec![binary.as_os_str().into()];
         argv.extend(options.into_iter().map(OsString::from));
         argv.push("update".into());
-        let spec = Spec {
-            argv,
-            cwd: cwd.into(),
-            env: update_environment(self.provider, base, &account.store),
-            label: hook_label!("update-command"),
-        };
         let gate = match self.provider {
             Provider::Claude => {
                 admit_start(self.local_only, "Updating a CLI", cwd, self.stop, self.deadline)
                     .await
                     .map_err(Error::into_failure)?
             }
-            Provider::Codex => codex_start(self.local_only),
+            Provider::Codex => match &account.claimed {
+                Some(claimed) => claimed_codex_start(self.local_only, claimed.clone(), &mut base),
+                None => codex_start(self.local_only),
+            },
+        };
+        let claimed = account.claimed.as_ref().and_then(Store::bound_path);
+        let spec = Spec {
+            argv,
+            cwd: cwd.into(),
+            env: update_environment(self.provider, base, claimed.unwrap_or(&account.store)),
+            label: hook_label!("update-command"),
         };
         verify::vendor_command(spec, gate, (self.stop, self.deadline)).await
     }
@@ -141,11 +144,12 @@ const SYSTEM: &str = "";
 
 /// The `PATH` of the installer of Codex: the folders of `system`, then the
 /// launcher's. It is refused where the installer could run a program from the
-/// launcher's folder: a program it needs is not in the system's folders, or the
+/// launcher's folder: the system's folders cannot run a program it needs, or the
 /// folder cannot stand in a `PATH`.
 pub(super) fn updater_path(system: &str, launchers: &Path) -> Result<OsString, Failure> {
     let refused = |rule| local_only::refused("Updating a CLI", rule);
-    let found = |name| system.split(':').any(|folder| Path::new(folder).join(name).is_file());
+    let runs = |file: PathBuf| file.is_file() && discovery::executable(&file);
+    let found = |name| system.split(':').any(|folder| runs(Path::new(folder).join(name)));
     if !["sh", "curl"].into_iter().all(found) {
         return Err(refused("the system's program folders lack `sh` or `curl`"));
     }

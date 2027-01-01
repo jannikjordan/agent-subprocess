@@ -1000,7 +1000,8 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
         for name in ("sh", "curl"):
             (planted / name).write_text(f"#!/bin/sh\n: > '{planted / 'ran'}'\nexit 1\n")
             (planted / name).chmod(0o700)
-        self.offer(self.proof())
+        # The stand-in starts both as the installer does, through its `PATH`.
+        self.offer(self.proof(), {"run_program": ["sh", "-c", ":"]}, {"run_program": ["curl", "--version"]})
         with contextlib.chdir(planted):
             result = await self.updated(self.launchers, planted)
         self.assertEqual((result.outcome, result.check), ("updated", VersionCheck("ok")), result)
@@ -1084,6 +1085,37 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
             result = await asyncio.wait_for(self.closed.update_cli("codex", deadline_seconds=20), 60)
             self.assertTrue((gate / "exited").exists())
         self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+
+    async def test_updater_and_proof_are_given_the_claimed_account_folder(self):
+        (self.home / ".codex").symlink_to(self.account)
+        self.offer(self.proof())
+        with patch.dict(os.environ):
+            del os.environ["CODEX_HOME"]
+            result = await self.updated()
+        self.assertEqual((result.outcome, result.check), ("updated", VersionCheck("ok")), result)
+        for call in (self.updater(), *self.servers()):
+            self.assertEqual(call["env"]["CODEX_HOME"], str(self.account))
+
+    async def test_an_account_folder_replaced_before_the_updater_is_not_started_on(self):
+        claimed = self.root / "claimed"
+        with self.on_path(self.launchers), self.held("update-curlrc") as gate:
+            task = asyncio.create_task(self.closed.update_cli("codex"))
+            await self.reach(gate)
+            # The CLI stays where it was: only the folder around it is another one.
+            self.account.rename(claimed)
+            self.account.mkdir()
+            (claimed / "packages").rename(self.account / "packages")
+            (gate / "resume").touch()
+            result = await task
+        self.assertIsNotNone(result.error, result)
+        self.assertNotIn(["update"], [call["argv"] for call in self.starts()])
+
+    async def test_a_probe_folder_that_stays_does_not_hide_a_missing_option(self):
+        self.cli.script("1.0.0", self.cli.stage({"unknown_option": "--config"}))
+        with self.on_path(self.launchers), self.held("qualify-removal") as gate:
+            result = await asyncio.wait_for(self.closed.update_cli("codex", deadline_seconds=20), 60)
+            self.assertTrue((gate / "exited").exists())
+        self.assertEqual(result.check.status, "unfit", result)
 
     async def test_the_new_version_is_judged_by_what_it_shows(self):
         on = [{**row, "enabled": True} for row in self.echo[1]]

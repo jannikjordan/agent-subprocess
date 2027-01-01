@@ -113,31 +113,38 @@ impl Servers {
         }))
     }
 
-    /// One page of the list.
+    /// One page of the list. A server that reports another state than
+    /// disabled counts before anything else the page does not show.
     pub(super) fn page(&mut self, result: &Value, names: &[String]) -> Page {
-        let running = result["data"].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| row["runtimeStatus"].as_str().is_some_and(|status| status != "disabled"))
-        });
-        match self.confirmed(result, names) {
-            Some(next) => Page::Disabled(next),
-            None if running => Page::Running,
-            None => Page::Unconfirmed,
+        let Some(rows) = result["data"].as_array() else {
+            return Page::Unconfirmed;
+        };
+        let mut confirmed = true;
+        for row in rows {
+            if row["runtimeStatus"].as_str().is_some_and(|status| status != "disabled") {
+                return Page::Running;
+            }
+            confirmed &= row["runtimeStatus"] == "disabled" && self.list(row).is_some();
+        }
+        match self.next(result, names) {
+            Some(next) if confirmed => Page::Disabled(next),
+            _ => Page::Unconfirmed,
         }
     }
 
-    /// Some(next) while more follow, Some(None) after the last page, None if a
-    /// server is not confirmed as disabled.
-    fn confirmed(&mut self, result: &Value, names: &[String]) -> Option<Option<String>> {
-        for row in result["data"].as_array()? {
-            let environment = match row.get("environmentId") {
-                None | Some(Value::Null) => None,
-                Some(id) => Some(id.as_str()?.to_owned()),
-            };
-            let name = row["name"].as_str()?.to_owned();
-            if row["runtimeStatus"] != "disabled" || !self.listed.insert((name, environment)) {
-                return None;
-            }
-        }
+    /// Count one server. None if the row does not name it, or names it again.
+    fn list(&mut self, row: &Value) -> Option<()> {
+        let environment = match row.get("environmentId") {
+            None | Some(Value::Null) => None,
+            Some(id) => Some(id.as_str()?.to_owned()),
+        };
+        let name = row["name"].as_str()?.to_owned();
+        self.listed.insert((name, environment)).then_some(())
+    }
+
+    /// The cursor of the next page, which is None after the last one. None if
+    /// the cursor is not usable or a configured server was never named.
+    fn next(&mut self, result: &Value, names: &[String]) -> Option<Option<String>> {
         match result.get("nextCursor")? {
             Value::Null => {
                 // A configured server that no page names was not confirmed.
@@ -210,5 +217,7 @@ mod tests {
         assert!(matches!(page(json!([{"name":"a", "runtimeStatus":"ready"}])), Page::Running));
         assert!(matches!(page(json!([{"name":"a"}])), Page::Unconfirmed));
         assert!(matches!(page(json!({})), Page::Unconfirmed));
+        let mixed = json!([{"name":7, "runtimeStatus":"disabled"}, {"name":"b", "runtimeStatus":"ready"}]);
+        assert!(matches!(page(mixed), Page::Running));
     }
 }

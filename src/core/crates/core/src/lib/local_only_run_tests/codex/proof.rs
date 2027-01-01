@@ -121,6 +121,11 @@ async fn what_the_version_shows_makes_it_unfit() {
         ("a required switch is not listed", |server| {
             server.features["data"].as_array_mut().unwrap().retain(|row| row["name"] != "shell_tool");
         }),
+        ("a required switch is not listed beside a feature of the account", |server| {
+            let rows = server.features["data"].as_array_mut().unwrap();
+            rows.retain(|row| row["name"] != "shell_tool");
+            rows.push(json!({"name":"own_feature", "enabled":true, "defaultEnabled":false}));
+        }),
         ("a setting is not effective", |server| server.config["agents"]["enabled"] = json!(true)),
         ("the thread keeps an environment", |server| {
             server.opened["thread"]["environments"] = json!([{"id":"local"}]);

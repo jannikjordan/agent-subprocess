@@ -28,7 +28,7 @@ const CHANGED: &str = "a settings source or the account folder changed before th
 
 mod codex;
 
-pub(crate) use codex::codex_start;
+pub(crate) use codex::{claimed_codex_start, codex_start};
 pub(crate) use crate::rules::local_only::check_plan;
 
 /// Check every managed source before one Claude process of `function` starts.
