@@ -2,6 +2,7 @@
 
 use crate::base::failure::{Failure, Result};
 use std::future::Future;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
@@ -20,7 +21,10 @@ pub enum StopReason {
 
 /// The receiving side of an operation's stop request.
 #[derive(Clone)]
-pub struct Stop(watch::Receiver<Option<StopReason>>);
+pub struct Stop(watch::Receiver<Option<StopReason>>, Option<StartCheck>);
+
+/// What every process start of one operation has to pass besides its own gate.
+pub(crate) type StartCheck = Arc<dyn Fn() -> std::result::Result<(), Failure> + Send + Sync>;
 
 /// Sets the stop request. A later request only replaces a cancellation
 /// with [`StopReason::Invalid`].
@@ -29,7 +33,7 @@ pub struct StopHandle(watch::Sender<Option<StopReason>>);
 
 pub fn stop_channel() -> (StopHandle, Stop) {
     let (sender, receiver) = watch::channel(None);
-    (StopHandle(sender), Stop(receiver))
+    (StopHandle(sender), Stop(receiver, None))
 }
 
 impl StopHandle {
@@ -49,6 +53,22 @@ impl StopHandle {
 }
 
 impl Stop {
+    /// This stop for an operation whose starts all have to pass `check`.
+    pub(crate) fn holding(&self, check: StartCheck) -> Stop {
+        Stop(self.0.clone(), Some(check))
+    }
+
+    /// A stop of its own for one process of this operation, with its start check.
+    pub(crate) fn own_channel(&self) -> (StopHandle, Stop) {
+        let (handle, mut stop) = stop_channel();
+        stop.1 = self.1.clone();
+        (handle, stop)
+    }
+
+    pub(super) fn start_check(&self) -> Option<StartCheck> {
+        self.1.clone()
+    }
+
     pub fn is_set(&self) -> bool {
         self.0.borrow().is_some()
     }
@@ -111,4 +131,17 @@ pub(crate) async fn bounded_fs<T: Send + 'static>(
         .map_err(|_| Failure::timeout())?
         .map_err(|_| Failure::new("core_error", failure_message))?
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod start_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_process_of_its_own_keeps_the_check_of_the_operation() {
+        let (_handle, stop) = stop_channel();
+        let refusing = stop.holding(Arc::new(|| Err(Failure::cancelled())));
+        assert!(stop.own_channel().1.start_check().is_none());
+        assert!(refusing.own_channel().1.start_check().is_some_and(|check| check().is_err()));
+    }
 }

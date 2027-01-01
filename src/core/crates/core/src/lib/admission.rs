@@ -51,6 +51,9 @@ fn operation(first: &Inbound) -> Option<(Provider, Operation)> {
         Inbound::CliUpdate(id, request) => {
             request.as_ref().map(|_| (id.provider, Operation::Update))
         }
+        Inbound::SelfTest(id, request) => {
+            request.as_ref().map(|request| (id.provider, request.operation()))
+        }
         Inbound::Inventory(_)
         | Inbound::InvalidRun { .. }
         | Inbound::InvalidInventory
@@ -93,6 +96,9 @@ fn refuse(first: &Inbound, failure: &Failure, writer: &Writer) {
         Inbound::InstallCli(id, _) => writer.finish_install(install_refusal(id, failure)),
         Inbound::CliUpdate(id, Some(request)) => {
             writer.finish_update(request.refused(id, failure));
+        }
+        Inbound::SelfTest(id, request) => {
+            writer.finish_self_test(run::self_test::refused(id, request.as_ref(), failure));
         }
         _ => writer.close(),
     }

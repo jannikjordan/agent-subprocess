@@ -208,6 +208,8 @@ mod tests {
         assert!(!same_settings(&notice("gpt-large"), &asked));
         assert!(!same_settings(&notice("gpt-small"), &Value::Null));
         assert!(!same_settings(&notice("gpt-small"), &json!({"model":"gpt-small"})));
+        let no_model = json!({"config":{"model_reasoning_effort":"high"}});
+        assert!(!same_settings(&notice("gpt-small"), &no_model));
     }
 
     #[test]

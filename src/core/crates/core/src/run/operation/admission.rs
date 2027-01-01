@@ -221,7 +221,7 @@ impl Admitted<'_> {
         prepared: &mut Prepared<'_>,
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
-        let Run { request, stop, deadline, cleanup, local_only } = run;
+        let Run { request, stop, deadline, cleanup, local_only, .. } = run;
         let Admitted { argv, mut plan, guard } = self;
         let mut command = command_line(run, checked, prepared, &argv, state).await?;
         let probe = prepared.probe.path();

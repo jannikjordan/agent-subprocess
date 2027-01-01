@@ -1,6 +1,9 @@
 {
   "all": [
     "CompactResult",
+    "SelfTestFeature",
+    "SelfTestReport",
+    "SelfTestResult",
     "AuthAction",
     "AuthBrowserChallenge",
     "AuthCancellation",
@@ -125,6 +128,145 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          }
+        ]
+      }
+    },
+    "SelfTestFeature": {
+      "kind": "literal",
+      "values": [
+        "prompt_only",
+        "output_schema",
+        "persistent",
+        "app_tools",
+        "image_input"
+      ]
+    },
+    "SelfTestReport": {
+      "kind": "class",
+      "doc": "A snapshot of one host and account.\n\n`planned_prompts` is what the features need and `sent_prompts` how many the\ncore began to write to the CLI, `None` when no result says so. The CLI can\nturn one prompt into more requests to the model. `outcome` is `error` when\nthe test did not run to its end, and `error` says why.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, results: tuple[agent_subprocess.SelfTestResult, ...] = (), planned_prompts: int = 0, sent_prompts: int | None = None, local_only: bool = False, system: str | None = None, version: str | None = None, model: str | None = None, check: agent_subprocess.VersionCheck | None = None, error: agent_subprocess.RunError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "results",
+            "type": "tuple[agent_subprocess.SelfTestResult, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "planned_prompts",
+            "type": "int",
+            "default": "0",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sent_prompts",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "local_only",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "system",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "version",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "model",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "check",
+            "type": "agent_subprocess.VersionCheck | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SelfTestResult": {
+      "kind": "class",
+      "doc": "What was found about one feature: `works`, `broken` or `not_tested`.\n\n`code` and `message` say why it does not work or was not tested.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(feature: str, status: str, code: str | None = None, message: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "feature",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "code",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -1039,6 +1181,11 @@
           "kind": "coroutine",
           "signature": "(self, request: agent_subprocess.RunRequest) -> agent_subprocess.RunResult",
           "doc": "Run one request, fresh or resumed, and wait for its terminal result."
+        },
+        "self_test": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, features: collections.abc.Iterable[Literal['prompt_only', 'output_schema', 'persistent', 'app_tools', 'image_input']], max_prompts: int, model: str | None = None, model_literal: bool = False, effort: str | None = None, deadline_seconds: float = 180) -> agent_subprocess.SelfTestReport",
+          "doc": "Test with short fixed prompts whether `features` work here. They cost usage of\nthe plan; none is sent if more than `max_prompts` are needed."
         },
         "sign_out": {
           "kind": "coroutine",

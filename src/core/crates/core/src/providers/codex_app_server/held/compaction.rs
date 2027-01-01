@@ -37,7 +37,7 @@ impl<R: Route> HeldTurn<R> {
         &mut self,
         method: &str,
         params: &Value,
-        publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
+        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
     ) -> Result<Reply, Failure> {
         let in_thread = params["threadId"] == self.thread;
         let in_turn = in_thread && self.turn.as_ref().is_some_and(|turn| params["turnId"] == *turn);
@@ -50,9 +50,12 @@ impl<R: Route> HeldTurn<R> {
             }
             "item/started" | "item/completed" if in_turn => self.compaction_item(method, params)?,
             method if method.starts_with("item/") => return Err(failed()),
-            "error" if in_turn && params["willRetry"] == false => {
-                let failure = self.route.turn_error(&params["error"]).unwrap_or_else(failed);
-                self.turn_error.get_or_insert(failure);
+            "error" if in_turn => {
+                publish(TurnUpdate::ApiStatus(http_status(&params["error"])))?;
+                if params["willRetry"] == false {
+                    let failure = self.route.turn_error(&params["error"]).unwrap_or_else(failed);
+                    self.turn_error.get_or_insert(failure);
+                }
             }
             "turn/completed" => return self.compaction_completed(params, publish),
             _ => {}
@@ -69,8 +72,13 @@ impl<R: Route> HeldTurn<R> {
             "item/started" => seen.item.is_none(),
             _ => seen.item.as_deref() == Some(id) && !seen.completed,
         };
-        if !expected || item["type"] != "contextCompaction" {
-            return Err(failed());
+        match item["type"].as_str() {
+            Some("contextCompaction") if expected => {}
+            Some("contextCompaction" | "userMessage" | "reasoning" | "agentMessage" | "hookPrompt") => {
+                return Err(failed());
+            }
+            // Anything else is a tool, which the mode has none of.
+            _ => return Err(foreign_tool()),
         }
         seen.item = Some(id.to_owned());
         seen.completed = method == "item/completed";
@@ -82,8 +90,12 @@ impl<R: Route> HeldTurn<R> {
         params: &Value,
         mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
     ) -> Result<Reply, Failure> {
-        let bound = params["threadId"] == self.thread
-            && self.turn.as_deref().is_some_and(|turn| turn_id(params).is_ok_and(|id| id == turn));
+        if params["threadId"] != self.thread {
+            // A result of another thread is a shown mismatch, a missing ID is not.
+            let reported = params["threadId"].as_str();
+            return Err(failed().differing_chat(reported, Some(&self.thread)));
+        }
+        let bound = self.turn.as_deref().is_some_and(|turn| turn_id(params).is_ok_and(|id| id == turn));
         if self.stage == Stage::Finished || !bound || !self.delivered.load(Ordering::Acquire) {
             return Err(failed());
         }
@@ -92,6 +104,7 @@ impl<R: Route> HeldTurn<R> {
         let known = self.turn_error.take();
         self.stage = Stage::Finished;
         if outcome != "completed" || known.is_some() || !error.is_null() {
+            publish(TurnUpdate::ApiStatus(http_status(error)))?;
             let failure = self.route.turn_error(error).or(known).unwrap_or_else(failed);
             publish(TurnUpdate::Failed(failure))?;
         } else if self.compaction.completed {

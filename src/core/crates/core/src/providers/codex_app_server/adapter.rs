@@ -17,7 +17,7 @@ mod turn;
 use crate::system::policy::LocalOnly;
 pub(super) use account::{account_changed, account_drift};
 pub(super) use failures::{
-    remote_failure, turn_failure, turn_outcome, typed_turn_failure, unexpected_response,
+    http_status, remote_failure, turn_failure, turn_outcome, typed_turn_failure, unexpected_response,
 };
 pub(super) use turn::turn_id;
 

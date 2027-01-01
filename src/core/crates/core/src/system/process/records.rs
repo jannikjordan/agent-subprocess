@@ -3,7 +3,7 @@
 use crate::base::failure::{Error, Failure, Result};
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
@@ -19,6 +19,7 @@ pub(super) enum Input {
     /// The flag is set once the bytes are written completely.
     Announced(Vec<u8>, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Guarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Prompt(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Prepared(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Close,
 }
@@ -148,11 +149,31 @@ impl<R: AsyncRead + Unpin> AsyncRead for CompletionRead<R> {
     }
 }
 
-pub(super) async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) -> Result<()> {
+/// Whether the bytes of the prompt were about to reach the CLI.
+#[derive(Clone)]
+pub(crate) struct PromptWrite {
+    pub(crate) sent: Arc<AtomicBool>,
+    /// The process gets the prompt as its whole input, not as a held frame.
+    pub(crate) whole_input: bool,
+}
+
+/// Note a write of the prompt: the one place for both routes.
+fn writing_prompt(prompt: Option<&PromptWrite>, as_input: bool) {
+    if let Some(prompt) = prompt.filter(|prompt| !as_input || prompt.whole_input) {
+        prompt.sent.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(super) async fn write_input(
+    stdin: Option<ChildInput>,
+    mut receiver: mpsc::UnboundedReceiver<Input>,
+    prompt: Option<PromptWrite>,
+) -> Result<()> {
     let Some(mut stdin) = stdin else { return Ok(()) };
     while let Some(input) = receiver.recv().await {
         match input {
             Input::Data(data) => {
+                writing_prompt(prompt.as_ref(), true);
                 // A startup failure may close stdin before the CLI reports its cause.
                 if stdin.write_all(&data).await.is_err() || stdin.flush().await.is_err() {
                     break;
@@ -168,12 +189,16 @@ pub(super) async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::U
                 written.store(true, std::sync::atomic::Ordering::Release);
             }
             Input::Guarded(data, mut gate, delivered) => {
-                write_guarded(&mut stdin, &data, &mut gate).await?;
+                write_guarded(&mut stdin, &data, &mut gate, None).await?;
+                delivered.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Input::Prompt(data, mut gate, delivered) => {
+                write_guarded(&mut stdin, &data, &mut gate, prompt.as_ref()).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
             }
             Input::Prepared(prepared, delivered) => {
                 let mut frame = prepared.await?;
-                write_guarded(&mut stdin, &frame.data, &mut frame.gate).await?;
+                write_guarded(&mut stdin, &frame.data, &mut frame.gate, prompt.as_ref()).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
                 (frame.delivered)();
             }
@@ -188,6 +213,7 @@ pub(super) async fn write_guarded(
     stdin: &mut (impl AsyncWrite + Unpin),
     frame: &[u8],
     gate: &mut impl FnMut() -> std::result::Result<(), Failure>,
+    prompt: Option<&PromptWrite>,
 ) -> Result<()> {
     let boundary = frame.len().checked_sub(2).filter(|&offset| &frame[offset..] == b"}\n")
         .ok_or_else(|| Failure::protocol("The held prompt is not a complete JSON frame."))?;
@@ -196,6 +222,7 @@ pub(super) async fn write_guarded(
         while offset < end {
             let count = std::future::poll_fn(|cx| {
                 gate()?;
+                writing_prompt(prompt, false);
                 Pin::new(&mut *stdin).poll_write(cx, &frame[offset..end]).map_err(Error::from)
             }).await?;
             if count == 0 || (end == frame.len() && count != end - offset) {
@@ -313,6 +340,10 @@ fn handle_record(
                 replies.send(Input::Guarded(data, gate, delivered))
                     .map_err(|_| pipe_closed())?;
             }
+            Reply::SendPrompt(data, gate, delivered) => {
+                replies.send(Input::Prompt(data, gate, delivered))
+                    .map_err(|_| pipe_closed())?;
+            }
             Reply::Prepare(prepared, delivered) => {
                 replies.send(Input::Prepared(prepared, delivered))
                     .map_err(|_| pipe_closed())?;
@@ -352,5 +383,59 @@ pub(super) async fn read_stderr(
         if let Some(progress) = progress {
             progress.mark();
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_write_tests {
+    use super::*;
+
+    fn prompt(whole_input: bool) -> PromptWrite {
+        PromptWrite { sent: Arc::default(), whole_input }
+    }
+
+    fn sent(prompt: &PromptWrite) -> bool {
+        prompt.sent.load(Ordering::SeqCst)
+    }
+
+    async fn held(open: bool) -> bool {
+        let prompt = prompt(false);
+        let mut gate = move || if open { Ok(()) } else { Err(Failure::cancelled()) };
+        let _ = write_guarded(&mut tokio::io::sink(), b"{}\n", &mut gate, Some(&prompt)).await;
+        sent(&prompt)
+    }
+
+    #[tokio::test]
+    async fn a_held_prompt_counts_once_its_gate_lets_it_be_written() {
+        assert!(!held(false).await, "stopped between admission and writing");
+        assert!(held(true).await);
+    }
+
+    #[test]
+    fn the_input_counts_only_where_it_is_the_prompt() {
+        let (handshake, whole) = (prompt(false), prompt(true));
+        writing_prompt(Some(&handshake), true);
+        writing_prompt(Some(&whole), true);
+        assert!(!sent(&handshake), "the handshake of a held run");
+        assert!(sent(&whole));
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_does_not_start_was_sent_nothing() {
+        crate::system::process::start_test_spawner();
+        let folder = std::env::temp_dir();
+        let argv = [folder.join("no-such-cli").into_os_string()];
+        let (_handle, stop) = crate::system::process::stop_channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let invocation = crate::system::process::Invocation {
+            argv: &argv, cwd: &folder, input: b"prompt".to_vec(), interactive: false,
+            records: RecordMode::Json, label: "run",
+        };
+        let prompt = prompt(true);
+        let gate = crate::system::process::StartGate::off().counting(prompt.clone());
+        let mut record = |_: &[u8]| Ok(Reply::Nothing);
+        let run = crate::system::process::run_child((invocation, gate), &mut record, &stop, deadline, None);
+        assert!(run.await.is_err());
+        assert!(!sent(&prompt));
     }
 }

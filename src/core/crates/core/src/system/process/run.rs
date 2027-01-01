@@ -115,7 +115,7 @@ pub(crate) async fn run_child_in<T>(
 }
 
 async fn run_child_observed<T>(
-    (invocation, gate, opened): (Invocation<'_>, StartGate, Option<Arc<AtomicBool>>),
+    (invocation, mut gate, opened): (Invocation<'_>, StartGate, Option<Arc<AtomicBool>>),
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
@@ -130,6 +130,7 @@ async fn run_child_observed<T>(
         env,
         label: invocation.label,
     };
+    let prompt = gate.take_prompt();
     let mut child = match start(spec, stop, deadline, StdioMode::Pipes, notice, gate).await.map_err(|failure| failure.error) {
         Ok(child) => child,
         Err(error) => {
@@ -152,7 +153,7 @@ async fn run_child_observed<T>(
     let delayed_cleanup = TEST_UNCONFIRMED_CLEANUP.try_with(|(label, permit)| {
         (*label == invocation.label).then(|| permit.clone())
     }).ok().flatten();
-    let result = interact(&mut child, (invocation, opened), on_record, stop, deadline).await;
+    let result = interact(&mut child, (invocation, opened, prompt), on_record, stop, deadline).await;
     let primary = result.as_ref().err().map(|error| match error {
         Error::Fail(failure) => failure.clone(),
         Error::Os(error) => crate::base::failure::os_failure(error),

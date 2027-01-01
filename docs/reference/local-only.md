@@ -56,6 +56,7 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Claude and Codex status, usage and model reading, sign-out | Offered |
 | Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
 | Claude and Codex update check and update | Offered, see [Updates](#updates) |
+| [Self test](self-test.md) | Offered, for the features that the runs above offer |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install, other sign-in methods | Refused |
@@ -131,8 +132,9 @@ The browser that a sign-in opens is your own program. The library neither checks
 - Signed out is allowed. No account and no model list is read. The proof still contacts the vendor, as a start of the App Server does, and writes Codex's databases where your Codex settings put them.
 - `unproven` also covers a requirement, a configuration layer or a feature of your computer or account.
 - A program of the same user can put a file in the account folder between the check and the start.
-- No real Codex update has run in the mode yet. What is said here about the updater comes from
-  tests with a stand-in CLI and from measuring `codex update` outside the library.
+- A real update ran closed on Linux and macOS, signed out: planted programs, `curl` settings and
+  installer variables had no effect, and a running daemon kept its process. An update with a
+  signed-in account has not been shown.
 
 ### Claude
 

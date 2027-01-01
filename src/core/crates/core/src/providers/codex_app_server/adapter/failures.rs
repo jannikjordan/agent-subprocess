@@ -9,13 +9,18 @@ pub(in crate::providers::codex_app_server) fn turn_failure(error: &Value) -> Opt
         .or_else(|| error["message"].as_str().and_then(crate::providers::recognized_error))
 }
 
+/// The API status a turn error carries, if it carries one.
+pub(in crate::providers::codex_app_server) fn http_status(error: &Value) -> Option<u64> {
+    error["codexErrorInfo"]
+        .as_object()
+        .and_then(|kinds| kinds.values().next())
+        .and_then(|kind| kind["httpStatusCode"].as_u64())
+}
+
 /// The half of a turn error that Codex types, without reading its prose.
 pub(in crate::providers::codex_app_server) fn typed_turn_failure(error: &Value) -> Option<Failure> {
     let info = &error["codexErrorInfo"];
-    let status = info
-        .as_object()
-        .and_then(|kinds| kinds.values().next())
-        .and_then(|kind| kind["httpStatusCode"].as_u64());
+    let status = http_status(error);
     let phrase = match (info.as_str(), status) {
         (
             Some(

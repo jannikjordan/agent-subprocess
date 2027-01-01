@@ -4,7 +4,7 @@
 
 use super::super::codex_image_tests::{THREAD, TURN, answer, notify, respond, turn_ended};
 use super::super::codex_quota_replies;
-use super::routes::{claims, dispatch, dispatch_heard, launcher, run_frame};
+use super::routes::{claims, dispatch, dispatch_heard, launcher, run_frame, scoped};
 use super::*;
 use crate::providers::codex_local_only_settings;
 use crate::run::operation::TEST_KILLED_BEFORE_FINISH;
@@ -1051,4 +1051,109 @@ async fn a_probe_of_the_mode_keeps_its_own_refusal() {
     let result = dispatch(&fake, run_frame(&fake, &frame), true).await;
     assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains("managed requirements"), "{result}");
+}
+
+/// The run as the self test drives it, and what its end says.
+async fn ended_in_mode(server: &Server, fake: &Fake, extra: Value) -> (crate::run::operation::Ended, Value) {
+    server.install(fake);
+    let mut frame = json!({"provider":"codex"});
+    frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let frame = run_frame(fake, &frame).to_string();
+    scoped(fake, async {
+        let first = crate::wire::protocol::parse_frame(frame.as_bytes(), true);
+        let Inbound::Run(request) = first else { panic!("no run frame") };
+        let (_handle, stop) = process::stop_channel();
+        super::ended(fake, request, &stop).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn what_a_held_codex_run_ends_with_says_why() {
+    let fake = host();
+    let (run, result) = ended_in_mode(&Server::new(), &fake, json!({})).await;
+    assert!(run.prompt_sent && !run.defect && !run.api_refused, "{result}");
+
+    // The proof fails after its own guarded requests were written.
+    let mut server = Server::new();
+    server.servers = json!({"data":[{"name":"other", "runtimeStatus":"ready"}], "nextCursor":null});
+    let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(!run.prompt_sent && run.defect, "{result}");
+
+    let mut server = Server::new();
+    server.turn.truncate(1);
+    server.turn.push(turn_ended("failed", json!({"message":"Something went wrong.",
+        "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}})));
+    let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+    assert!(run.prompt_sent && run.api_refused && !run.defect, "{result}");
+
+    // The status of the error Codex reported before the end still counts.
+    let mut server = Server::new();
+    server.turn.truncate(1);
+    server.turn.push(notify("error", json!({"threadId":THREAD, "turnId":TURN, "willRetry":false,
+        "error":{"message":"Something went wrong.",
+            "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":429}}}})));
+    server.turn.push(turn_ended("failed", Value::Null));
+    let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+    assert!(run.api_refused, "{result}");
+
+    // A refusal of the account stays, whichever error comes later.
+    let refusal = |status: u16| json!({"message":"Something went wrong.",
+        "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}});
+    let refused = notify("error", json!({"threadId":THREAD, "turnId":TURN, "willRetry":true,
+        "error":refusal(403)}));
+    let later = [
+        turn_ended("failed", refusal(500)),
+        notify("item/started", json!({"threadId":THREAD, "turnId":TURN,
+            "item":{"type":"commandExecution", "id":"item"}})),
+    ];
+    for after in later {
+        let mut server = Server::new();
+        server.turn.truncate(1);
+        server.turn.extend([refused.clone(), after]);
+        let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+        assert!(run.api_refused, "{result}");
+    }
+
+    // A result of another thread is a defect, one without a thread is not.
+    for (thread, defect) in [(json!("other"), true), (Value::Null, false)] {
+        let mut server = Server::new();
+        server.turn.truncate(1);
+        let mut ended = turn_ended("completed", Value::Null);
+        ended["send"]["params"]["threadId"] = thread;
+        server.turn.push(ended);
+        let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+        assert_eq!((result["status"].as_str(), run.defect), (Some("failed"), defect), "{result}");
+    }
+
+    // A request to approve a tool is a tool about to be used.
+    let mut server = Server::new();
+    server.turn.truncate(1);
+    server.turn.push(json!({"send":{"id":99, "method":"item/commandExecution/requestApproval",
+        "params":{"threadId":THREAD, "turnId":TURN, "itemId":"item"}}}));
+    let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+    assert!(run.defect, "{result}");
+
+    let mut server = Server::new();
+    server.turn.truncate(1);
+    server.turn.push(notify("item/started", json!({"threadId":THREAD, "turnId":TURN,
+        "item":{"type":"commandExecution", "id":"item"}})));
+    let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+    assert!(run.defect, "{result}");
+}
+
+#[tokio::test]
+async fn a_resume_that_opens_another_codex_chat_is_a_defect() {
+    for (opened, defect) in [(json!("00000000-0000-4000-8000-0000000000cc"), true), (Value::Null, false)] {
+        let fake = host();
+        let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+        assert_eq!(first["status"], "succeeded", "{first}");
+        let mut server = Server::resumed();
+        server.opened["thread"]["id"] = opened;
+        let extra = json!({"session":"persistent", "resume_session_id":THREAD});
+        let (run, result) = ended_in_mode(&server, &fake, extra).await;
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!((run.prompt_sent, run.defect), (false, defect), "{result}");
+    }
 }

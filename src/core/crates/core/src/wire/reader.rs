@@ -234,7 +234,7 @@ pub(crate) fn read_frames(
         }
         trust = matches!(
             frame,
-            Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..)
+            Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..) | Inbound::SelfTest(..)
         );
         first = false;
         if let Inbound::Auth(id, request) = &frame {

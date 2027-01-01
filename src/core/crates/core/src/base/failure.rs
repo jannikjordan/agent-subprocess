@@ -17,6 +17,8 @@ pub struct Failure {
     resets_at: Option<Box<str>>,
     /// The CLI reported something that contradicts the proof of "local calls only".
     contradiction: bool,
+    /// The CLI itself showed the defect this failure is about.
+    defect: bool,
     /// The refusal holds for every CLI of the account, whichever is tried.
     account_wide: bool,
 }
@@ -30,6 +32,7 @@ impl Failure {
             setting: None,
             resets_at: None,
             contradiction: false,
+            defect: false,
             account_wide: false,
         }
     }
@@ -43,6 +46,33 @@ impl Failure {
     pub(crate) fn not_contradicting(mut self) -> Self {
         self.contradiction = false;
         self
+    }
+
+    /// Set where the defect is established: a tool the run must not have, a
+    /// record that is none, another chat than the one asked for. A failure
+    /// that the account, the network or missing evidence can cause has no mark.
+    pub(crate) fn defect(mut self) -> Self {
+        self.defect = true;
+        self
+    }
+
+    /// Take the mark back where the evidence is not complete.
+    pub(crate) fn without_defect(mut self) -> Self {
+        self.defect = false;
+        self
+    }
+
+    /// The failure of another chat than the one asked for. A missing ID shows nothing.
+    pub(crate) fn differing_chat(self, reported: Option<&str>, asked: Option<&str>) -> Self {
+        let differs = reported
+            .filter(|reported| !reported.is_empty())
+            .zip(asked)
+            .is_some_and(|(reported, asked)| reported != asked);
+        if differs { self.defect() } else { self }
+    }
+
+    pub(crate) fn shows_a_defect(&self) -> bool {
+        self.defect
     }
 
     pub(crate) fn contradicts_the_proof(&self) -> bool {
@@ -237,3 +267,18 @@ pub fn os_failure(error: &io::Error) -> Failure {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_differing_chat_is_a_defect() {
+        let cases = [(Some("b"), Some("a"), true), (Some("a"), Some("a"), false), (Some(""), Some("a"), false),
+            (None, Some("a"), false), (Some("b"), None, false)];
+        for (reported, asked, defect) in cases {
+            let failure = Failure::protocol("Other.").differing_chat(reported, asked);
+            assert_eq!(failure.shows_a_defect(), defect, "{reported:?} {asked:?}");
+        }
+    }
+}
