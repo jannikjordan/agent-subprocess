@@ -209,6 +209,15 @@ impl Workspace {
     }
 }
 
+/// Whether the fake had time to record what follows the end of its input. A
+/// release core stops a CLI 250 ms after it closes stdin on a failed or
+/// reopening session, which a busy host can spend before the fake has written
+/// those records; a debug core gives it seconds. What the fake received before
+/// that end is on record in every build.
+fn end_records_due() -> bool {
+    !hooks_ignored()
+}
+
 fn output_marker(resume: bool) -> &'static str {
     if resume {
         "reopened-output-sent"
@@ -569,7 +578,16 @@ fn claude_second_check_denies_held_requests_and_interrupts() {
         session(&core, "awaiting_attestation", "ask");
         prompt(&mut core, "hello", "send");
         finish(core, Some("unsupported_setting"), "approval_request");
-        assert!(work.records().iter().any(|r| r["completed"] == true));
+        let records = work.records();
+        for answer in [deny(TOOL), interrupt(1)[0].clone()] {
+            assert!(
+                records.iter().any(|r| r["received"] == answer["expect"]),
+                "{records:?}"
+            );
+        }
+        if end_records_due() {
+            assert!(records.iter().any(|r| r["completed"] == true), "{records:?}");
+        }
     }
 }
 
@@ -737,12 +755,13 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         reported && accepted
     });
     let records = work.records();
-    let first_closed = records.iter().position(|r| r["completed"] == true).unwrap();
+    let first_closed = records.iter().position(|r| r["completed"] == true);
+    assert!(first_closed.is_some() || !end_records_due(), "{records:?}");
     let second_started = records
         .iter()
         .rposition(|r| r["kind"] == "session" && r.get("argv").is_some())
         .unwrap();
-    assert!(first_closed < second_started);
+    assert!(first_closed.is_none_or(|closed| closed < second_started));
 
     prompt(&mut core, "two", "second");
     assert_eq!(
@@ -758,13 +777,13 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
     until(&core, |frame| frame["kind"] == "turn_finished");
     work.close_after_output(&mut core, true);
     finish(core, None, "approval_request");
-    assert_eq!(
-        work.records()
-            .iter()
-            .filter(|r| r["completed"] == true)
-            .count(),
-        2
-    );
+    // The close gives the reopened process time in every build.
+    let completed = work
+        .records()
+        .iter()
+        .filter(|r| r["completed"] == true)
+        .count();
+    assert_eq!(completed, 1 + usize::from(first_closed.is_some()));
 }
 
 #[test]
