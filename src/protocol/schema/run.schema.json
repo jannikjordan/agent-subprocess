@@ -160,7 +160,6 @@
     "run_id",
     "provider",
     "cwd",
-    "prompt",
     "permissions",
     "deadline_seconds"
   ],
@@ -229,6 +228,7 @@
       "description": "The caller's working directory. The core checks that it exists.",
       "type": "string"
     },
+    "compact": {"const": true, "description": "Shorten the resumed chat instead of answering a prompt. The frame names no prompt: the core writes the command itself. Requires run_compact in hello.features: an older core refuses a frame without a prompt."},
     "prompt": {
       "description": "Prompt text, at most 1 MiB as UTF-8. The SDK reads prompt files; the core never opens them.",
       "type": "string"
@@ -304,6 +304,15 @@
   },
   "not": {"required": ["host_policy_attested"]},
   "allOf": [
+    {
+      "if": {"required": ["compact"]},
+      "then": {
+        "required": ["session", "resume_session_id"],
+        "properties": {"session": {"const": "persistent"}, "permissions": {"const": "prompt_only"}, "provider": {"const": "claude"}},
+        "not": {"anyOf": [{"required": ["prompt"]}, {"required": ["images"]}, {"required": ["app_tools"]}, {"required": ["output_schema"]}, {"required": ["reports"]}, {"required": ["max_turns"]}, {"required": ["auth"]}]}
+      },
+      "else": {"required": ["prompt"]}
+    },
     {
       "if": {"required": ["model_selector"]},
       "then": {"properties": {"provider": {"const": "codex"}}, "not": {"required": ["model"]}}

@@ -30,11 +30,13 @@ use std::time::{Duration, UNIX_EPOCH};
 use tokio::time::Instant;
 
 mod account;
+mod compact;
 mod held;
 mod policy;
 mod released;
 
 use account::{Login, State};
+pub(crate) use compact::Verdict;
 pub(crate) use policy::Policy;
 
 /// Claude writes the record after it sent the reply, usually within 0.1 s.
@@ -88,6 +90,8 @@ pub(crate) struct GuardedTurn {
     /// None once the gate was taken for the release.
     hold: Option<Hold>,
     proof: Option<Proof>,
+    /// Set where the prompt is the command of `compact()`.
+    compaction: Option<Verdict>,
     prompt: Vec<u8>,
     prompt_id: String,
     stage: Stage,
@@ -109,6 +113,7 @@ impl GuardedTurn {
         Self {
             hold: Some(hold),
             proof,
+            compaction: None,
             prompt: line(&user(&id, true, &json!([{"type":"text","text":prompt}]))),
             prompt_id: id,
             stage: Stage::Initialize,
@@ -119,6 +124,20 @@ impl GuardedTurn {
             delivered: Arc::default(),
             asked,
         }
+    }
+
+    /// Watch for the compaction of the resumed `session`.
+    pub(crate) fn compacting(mut self, session: &str) -> Self {
+        // The CLI runs a command only from plain text; as a content block the
+        // same words go to the model, which is why an ordinary prompt is one.
+        let command = crate::rules::compact::COMMAND.to_owned();
+        self.prompt = line(&super::codec::user(command, Some(session), &self.prompt_id));
+        self.compaction = Some(Verdict::new(session));
+        self
+    }
+
+    pub(crate) fn compaction(&self) -> Option<&Verdict> {
+        self.compaction.as_ref()
     }
 
     pub(crate) fn start() -> Vec<u8> {

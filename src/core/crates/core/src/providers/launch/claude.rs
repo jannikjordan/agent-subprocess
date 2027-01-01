@@ -3,6 +3,9 @@
 use super::{CLAUDE_READ_TOOLS, Launch};
 use crate::providers::{Permission, Session};
 
+/// Blocks the CLI's own commands, `/compact` among them.
+const NO_COMMANDS: &str = "--disable-slash-commands";
+
 /// Build the Claude Code launch that reads account status.
 pub fn claude_status_launch() -> Launch {
     Launch {
@@ -31,7 +34,7 @@ pub fn claude_launch(
         "--safe-mode",
         "--restricted",
         "--no-chrome",
-        "--disable-slash-commands",
+        NO_COMMANDS,
         "--strict-mcp-config",
         "--mcp-config",
         r#"{"mcpServers":{}}"#,
@@ -72,4 +75,10 @@ pub fn claude_launch(
         args.extend(["--effort".to_owned(), effort.to_owned()]);
     }
     Launch::new(&[], args)
+}
+
+/// Let this one launch take `/compact`. The proof before the command then has
+/// to show that the CLI offers nothing but its own commands.
+pub(crate) fn allow_compact_command(launch: &mut Launch) {
+    launch.args.retain(|arg| arg != NO_COMMANDS);
 }

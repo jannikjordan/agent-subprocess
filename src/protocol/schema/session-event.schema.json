@@ -259,7 +259,7 @@
       "properties": {
         "status": {"enum": ["started", "completed", "failed", "interrupted"]},
         "trigger": {"oneOf": [{"type": "null"}, {"type": "string", "enum": ["requested", "automatic"]}]},
-        "message": {"$ref": "common.schema.json#/$defs/optional_string", "x-limit-bytes": 4096, "description": "At most 4096 bytes of UTF-8."}
+        "message": {"$ref": "common.schema.json#/$defs/optional_string", "x-max-bytes": "compaction_message_bytes", "description": "At most 4096 bytes of UTF-8."}
       }
     },
     "approval_request_id": {

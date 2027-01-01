@@ -56,6 +56,8 @@ pub struct Decoder {
     pub text: Option<String>,
     pub native_session_id: Option<String>,
     pub actual_model: Option<String>,
+    /// The CLI's sentence for a failed `compact()`.
+    pub(crate) compact_message: Option<String>,
     pub usage: Option<Map<String, Value>>,
     pub error: Option<Failure>,
     pub hint: Option<Failure>,
@@ -83,6 +85,9 @@ pub struct Decoder {
     resume: Option<String>,
     /// Every record has to name the session of the start.
     one_session: bool,
+    /// A compaction has no answer and no usage: what the CLI says in one is
+    /// not published, and its result's usage is not read.
+    compaction: bool,
 }
 
 /// A member that counts only as text. Missing, null and any other type all
@@ -158,6 +163,7 @@ impl Decoder {
             text: None,
             native_session_id: None,
             actual_model: None,
+            compact_message: None,
             usage: None,
             error: None,
             hint: None,
@@ -180,6 +186,7 @@ impl Decoder {
             persistent: false,
             resume: None,
             one_session: false,
+            compaction: false,
         }
     }
 
@@ -196,6 +203,11 @@ impl Decoder {
     /// In "local calls only" the ID of the proven start is the only one.
     pub(crate) fn one_session(mut self, enabled: bool) -> Self {
         self.one_session = enabled;
+        self
+    }
+
+    pub(crate) fn compaction(mut self, enabled: bool) -> Self {
+        self.compaction = enabled;
         self
     }
 
@@ -396,7 +408,9 @@ impl Decoder {
             self.report_record = ReportRecord::default();
             return Ok(None);
         }
-        Ok(decoded)
+        Ok(decoded.filter(|(kind, _)| {
+            !(self.compaction && matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta))
+        }))
     }
 
     fn complete(&mut self) -> Result<(), Failure> {

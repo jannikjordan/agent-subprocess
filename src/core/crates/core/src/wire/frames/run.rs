@@ -51,6 +51,8 @@ pub struct RunFrame {
     /// Where an image generation run publishes its files.
     pub(crate) artifact_dir: Option<String>,
     pub(crate) auth: RunAuth,
+    /// `compact()`: `prompt` then holds the core's own command.
+    pub(crate) compact: bool,
 }
 
 impl RunFrame {
@@ -97,6 +99,7 @@ const RUN: &[Field] = &[
     raw_payload("app_tools"),
     consent("system_prompt"),
     raw_payload("auth"),
+    payload(crate::rules::compact::MEMBER),
     payload(REMOVED_ATTESTATION),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
@@ -109,7 +112,8 @@ const RUN: &[Field] = &[
 ];
 
 /// A run that names one of these keeps its identity when it is refused.
-const SCOPED_MEMBERS: [&str; 10] = [
+const SCOPED_MEMBERS: [&str; 11] = [
+    crate::rules::compact::MEMBER,
     "app_tools",
     "auth",
     "system_prompt",
@@ -261,11 +265,13 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     // Placeholder selector values cannot reach launch when selector_failure is set.
     let parsed = (|| {
         let (selection, model_family) = model_choice(frame, provider)?;
+        let compact = fields.bool_flag(crate::rules::compact::MEMBER)?;
         Ok::<_, ()>(RunFrame {
             run_id: run_id.clone(),
             provider,
             cwd: fields.string("cwd").ok_or(())?,
-            prompt: fields.string("prompt").ok_or(())?,
+            prompt: crate::rules::compact::prompt(frame, compact).ok_or(())?,
+            compact,
             selection,
             model_family,
             permissions: if scoped {

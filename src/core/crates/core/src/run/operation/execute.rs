@@ -119,9 +119,13 @@ async fn prepare<'a>(
     } else {
         run_launch(settings, checked.cwd(), selection)?
     };
+    if request.compact {
+        crate::providers::allow_compact_command(&mut launch);
+    }
     if request.provider == Provider::Claude {
         restrict_launch(&mut launch, local_only);
-        if local_only != LocalOnly::Off {
+        // A compaction rewrites a stored chat: nothing unexpected may pass.
+        if local_only != LocalOnly::Off || request.compact {
             state.decoder.require_closed();
         }
     }
@@ -171,7 +175,7 @@ fn set_up_opt_in(
 /// Whether a Claude process has to prove its setup before it gets the prompt.
 fn holds_for_proof(run: Run<'_>) -> bool {
     run.request.provider == Provider::Claude
-        && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some())
+        && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some() || run.request.compact)
 }
 
 /// Whether a Codex run takes the isolated thread of "local calls only".

@@ -232,6 +232,7 @@ internal static class Frames
         ["result"] = new(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
             ["auth_source"] = new(new("one_of", "subscription", "api_key"), Required: false, Unique: true),
+            ["compact_message"] = new(new("content", 4096m), Required: false),
             ["usage_readings"] = new(new("array", null, 1m, 2m, false), Required: false, Inner: new Items(new Table(new Dictionary<string, Field>
             {
                 ["kind"] = new(new("one_of", "session", "weekly"), Unique: true),
@@ -313,7 +314,7 @@ internal static class Frames
             new Rule("if", new Rule("member", "error", new Rule("all", new Rule("is", "object"), new Rule("member", "code", new Rule("in", "image_cleanup_failed")))), new Rule("requires", "image_cleanup_error"), new Rule("all")),
             new Rule("if", new Rule("member", "error", new Rule("all", new Rule("is", "object"), new Rule("member", "code", new Rule("in", "limit_turns")))), new Rule("all", new Rule("requires", "limits_hit", "partial_text"), new Rule("member", "status", new Rule("in", "failed")), new Rule("member", "provider", new Rule("in", "claude"))), new Rule("not", new Rule("any", new Rule("requires", "limits_hit"), new Rule("requires", "partial_text")))),
             new Rule("if", new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "error", new Rule("not", new Rule("all", new Rule("is", "object"), new Rule("requires", "reason"), new Rule("not", new Rule("requires", "tool")), new Rule("member", "reason", new Rule("in", "workspace_untrusted"))))), new Rule("all")),
-            new Rule("if", new Rule("member", "status", new Rule("in", "succeeded")), new Rule("all", new Rule("member", "text", new Rule("is", "string")), new Rule("member", "error", new Rule("is", "null"))), new Rule("all", new Rule("not", new Rule("any", new Rule("requires", "structured_output"), new Rule("requires", "artifacts"))), new Rule("member", "text", new Rule("is", "null")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
+            new Rule("if", new Rule("member", "status", new Rule("in", "succeeded")), new Rule("all", new Rule("not", new Rule("requires", "compact_message")), new Rule("member", "text", new Rule("is", "string")), new Rule("member", "error", new Rule("is", "null"))), new Rule("all", new Rule("not", new Rule("any", new Rule("requires", "structured_output"), new Rule("requires", "artifacts"))), new Rule("member", "text", new Rule("is", "null")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
             ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "local_only_required", "local_only_refused", "policy_invalid", "auth_mismatch", "credentials_refused", "credit_exhausted", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
             ["tool"] = new(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}"), Required: false),
@@ -1018,7 +1019,7 @@ internal static class Frames
         {
             ["status"] = new(new("one_of", "started", "completed", "failed", "interrupted")),
             ["trigger"] = new(new("optional", new Check("one_of", "requested", "automatic"))),
-            ["message"] = new(new("is_optional_str")),
+            ["message"] = new(new("optional", new Check("content", 4096m))),
         }),
     });
 
