@@ -17,6 +17,7 @@ const MODE_PIN: &str = "agents.enabled=false";
 const ANSWERED: &str = "Synthetic Codex answer.";
 
 mod dotenv;
+mod proof;
 
 /// One scripted App Server of a run, part by part.
 struct Server {

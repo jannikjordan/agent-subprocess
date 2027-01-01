@@ -111,6 +111,8 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
         std::env::current_exe()
             .and_then(fs::remove_file)
             .map_err(|error| format!("remove_executable: {error}"))?;
+    } else if let Some(command) = step.get("run_program") {
+        run_program(command)?;
     } else if let Some(spawn) = step.get("spawn") {
         let steps = spawn.get("steps").cloned().unwrap_or(json!([]));
         spawn_grandchild(&context.base, &steps)?;
@@ -132,6 +134,19 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
     Ok(None)
+}
+
+/// Run a program that `PATH` resolves, as an installer does. It has to succeed.
+fn run_program(command: &Value) -> Result<(), String> {
+    let words: Vec<_> = command.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let (program, arguments) = words.split_first().ok_or("run_program needs a program")?;
+    let status = std::process::Command::new(program)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("run {program}: {error}"))?;
+    status.success().then_some(()).ok_or_else(|| format!("{program} failed"))
 }
 
 /// The Claude profile directory a run must see: an empty override under

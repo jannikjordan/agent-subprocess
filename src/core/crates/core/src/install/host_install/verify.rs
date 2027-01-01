@@ -150,7 +150,7 @@ pub(super) fn stage_failure(error: Failure, fallback: Failure) -> Failure {
 
 /// Filesystem work of one stage, off the runtime, that a cancel or the
 /// deadline leaves behind.
-pub(super) async fn bounded<T: Send + 'static>(
+pub(in crate::install) async fn bounded<T: Send + 'static>(
     stage: &'static str,
     stop: &Stop,
     deadline: Instant,
@@ -486,6 +486,9 @@ pub(super) fn holds(root: &Path, binary: &Path) -> bool {
     platform::canonical_lenient(binary).starts_with(root)
 }
 
+/// Where the official Unix installers put their launcher, below the home.
+pub(super) const LAUNCHERS: &str = ".local/bin";
+
 /// Where the official installer of `provider` keeps its binaries.
 pub(super) fn official_root(provider: Provider, home: &Path, codex_home: &Path) -> PathBuf {
     match provider {
@@ -500,7 +503,7 @@ impl Destination {
     #[cfg(unix)]
     pub(super) fn new(home: &Path, provider: Provider) -> Self {
         Self {
-            launcher: home.join(".local/bin").join(provider.name()),
+            launcher: home.join(LAUNCHERS).join(provider.name()),
             root: official_root(provider, home, &home.join(".codex")),
         }
     }

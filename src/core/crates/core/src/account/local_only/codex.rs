@@ -8,6 +8,8 @@ use crate::account::trust::managed_fixture;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
 use crate::rules::local_only::refused;
+use crate::system::claims::Store;
+use crate::system::platform::Environment;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{Spec, StartGate};
 use std::io;
@@ -27,6 +29,16 @@ pub(crate) fn codex_start(local_only: LocalOnly) -> StartGate {
     start
         .and(Box::new(|| unmanaged(managed_fixture().as_deref())))
         .and_launch(Box::new(no_dotenv))
+}
+
+/// A start of an update on the claimed account folder: the launch names that
+/// folder, and it is still the claimed one when the process starts. A folder
+/// that was missing at the claim is left to Codex.
+pub(crate) fn claimed_codex_start(local_only: LocalOnly, claimed: Store, env: &mut Environment) -> StartGate {
+    if let Some(folder) = claimed.bound_path() {
+        env.insert(Provider::Codex.store_variable().into(), folder.into());
+    }
+    codex_start(local_only).and(Box::new(move || claimed.verify_launch_path()))
 }
 
 /// No `.env` in the account folder of this launch. The file is never read, and

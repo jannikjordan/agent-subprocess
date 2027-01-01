@@ -27,13 +27,12 @@ fn parsed(line: &str) -> Inbound {
 
 #[test]
 fn a_wish_refuses_what_the_table_does_not_offer_in_its_own_shape() {
-    // The run, status and update check of both providers and the Claude update;
-    // all of it is refused on Windows.
+    // The run, status, update check and update of both providers; all of it is
+    // refused on Windows.
     for (index, line) in REQUESTS.iter().enumerate() {
         for provider in ["claude", "codex"] {
             let line = line.replace("claude", provider);
-            let claude_update = provider == "claude" && index == 7;
-            let offered = cfg!(unix) && ([0, 2, 6].contains(&index) || claude_update);
+            let offered = cfg!(unix) && [0, 2, 6, 7].contains(&index);
             let writer = Writer::new();
             let admitted = admit(&parsed(&line), WISHED, &writer);
             assert_eq!(admitted.is_some(), offered, "{line}");
@@ -42,6 +41,20 @@ fn a_wish_refuses_what_the_table_does_not_offer_in_its_own_shape() {
                 assert!(finished.contains("local_only_refused"), "{finished}");
             }
         }
+    }
+}
+
+#[test]
+fn an_update_without_one_known_action_is_admitted_as_nothing() {
+    let update = REQUESTS[7].replace("claude", "codex");
+    for action in ["", r#""action":"remove","#, r#""action":7,"#, r#""action":"check","action":"update","#] {
+        let line = update.replace(r#""action":"update","#, action);
+        let frame = parse_frame(line.as_bytes(), true);
+        let writer = Writer::new();
+        // The core reads no request from it, so it names no action to run.
+        assert!(matches!(frame, Inbound::CliUpdate(_, None) | Inbound::Invalid), "{line}");
+        assert!(operation(&frame).is_none(), "{line}");
+        assert!(writer.take_finished_for_test().is_none(), "{line}");
     }
 }
 

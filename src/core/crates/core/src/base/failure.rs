@@ -39,6 +39,12 @@ impl Failure {
         self
     }
 
+    /// The same refusal, for a reason that says nothing about the version.
+    pub(crate) fn not_contradicting(mut self) -> Self {
+        self.contradiction = false;
+        self
+    }
+
     pub(crate) fn contradicts_the_proof(&self) -> bool {
         self.contradiction
     }

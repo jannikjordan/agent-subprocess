@@ -38,7 +38,12 @@ pub(crate) fn is_refusal(code: &str) -> bool {
 
 /// A CLI that does not know a switch the mode relies on.
 pub(crate) fn unknown_switch(function: &str, switch: &str) -> Failure {
-    refused(function, &format!("Codex does not know the switch features.{switch}"))
+    unknown_pin(function, &format!("features.{switch}"))
+}
+
+/// The same for any setting the mode pins.
+pub(crate) fn unknown_pin(function: &str, setting: &str) -> Failure {
+    refused(function, &format!("Codex does not know the switch {setting}"))
 }
 
 /// A CLI without an option that keeps the mode's probes closed. It contradicts

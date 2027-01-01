@@ -19,14 +19,13 @@ use tokio::sync::mpsc;
 /// One refused request of every kind that can start a process: a run and a
 /// chat that need more than the mode offers, a browser sign-in and host
 /// maintenance.
-const REQUESTS: [&str; 7] = [
+const REQUESTS: [&str; 6] = [
     r#"{"type":"run","run_id":"r","provider":"codex","cwd":"/","prompt":"Hi","permissions":"workspace_read","deadline_seconds":30.0}"#,
     r#"{"type":"open_session","session_ref":"s","provider":"codex","cwd":"/"}"#,
     r#"{"type":"auth","auth_id":"a","provider":"codex","action":"sign_in","method":"browser","deadline_seconds":30.0}"#,
     r#"{"type":"auth","auth_id":"a","provider":"claude","action":"sign_in","method":"browser","deadline_seconds":30.0}"#,
     r#"{"type":"workspace_trust","operation_id":"o","provider":"claude","folder":"/","action":"inspect","deadline_seconds":30.0,"maintenance_window":false}"#,
     r#"{"type":"install_cli","operation_id":"o","provider":"claude","deadline_seconds":30.0}"#,
-    r#"{"type":"cli_update","operation_id":"o","provider":"codex","action":"update","deadline_seconds":30.0}"#,
 ];
 
 /// A listing with every launch an SDK can ask for. Both programs are named with

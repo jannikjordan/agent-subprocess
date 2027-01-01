@@ -55,8 +55,7 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Codex `workspace_read` and app tools, reports, answer deltas, turn limits, `compact()` | Refused |
 | Claude and Codex status, usage and model reading, sign-out | Offered |
 | Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
-| Claude update check and update, Codex update check | Offered, see [Updates](#updates) |
-| Codex update | Refused: the Codex update is not qualified for the mode yet |
+| Claude and Codex update check and update | Offered, see [Updates](#updates) |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install, other sign-in methods | Refused |
@@ -109,26 +108,40 @@ The browser that a sign-in opens is your own program. The library neither checks
 
 ## Updates
 
-`check_cli_update("claude")` and `update_cli("claude")` work in the mode, and so does
-`check_cli_update("codex")`. `update_cli("codex")` is refused.
+`check_cli_update` and `update_cli` work in the mode for Claude and Codex. For both:
 
-### Codex check
+- The updater, every probe and the reading of the release source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
+- From before the updater to the end of the proof, the update holds the account's sign-in claim. A sign-in or sign-out of this library gets `auth_busy` then, and an update gets it during one.
+- An app whose SDK cannot read [the check of the new version](installers.md#check-of-the-new-version) is refused for an update.
+- After an update the new version has to show that it is closed, without a prompt and without a model call. A contradiction gives `check.status` `unfit`, anything else that stops the proof gives `unproven`.
+- The vendor's installer is trusted code. The mode closes what it starts with, not what it does.
 
-- It starts no updater. The only start of the CLI is `--version`, after the same look for a
-  managed Codex configuration and a `.env` in the account folder as a run.
-- No switch of the mode is asked of the CLI, so a Codex that is too old for a run can be checked.
-- The release source is read as for every check, with the host's proxy variables.
+### Codex
+
+- The check starts no updater. The only start of the CLI is `--version`, after the same look for a
+  managed Codex configuration and a `.env` file as a run. A Codex that is too old for a run can be
+  checked and updated.
+- The update needs the official launcher `~/.local/bin/codex`. Another one is refused before the updater.
+- The update is refused before the updater where neither `/usr/bin` nor `/bin` can run `sh` or
+  `curl`, or where the launcher folder's path holds a colon.
+- The updater gets no `CODEX_` variable of the installer, such as `CODEX_RELEASE` or `CODEX_INSTALL_DIR`. Its `PATH` holds the system's program folders and the launcher's folder.
+- The `curl` of the installer reads an empty `.curlrc` of a private folder, not yours.
+- `codex update` reads no configuration, so no switch of the mode reaches it. It leaves a running Codex daemon alone.
+- The proof starts the App Server of the new version and reads what a run reads before its prompt: configuration, requirements, the thread, its features and MCP servers.
+- Signed out is allowed. No account and no model list is read. The proof still contacts the vendor, as a start of the App Server does, and writes Codex's databases where your Codex settings put them.
+- `unproven` also covers a requirement, a configuration layer or a feature of your computer or account.
+- A program of the same user can put a file in the account folder between the check and the start.
+- A real update ran closed on Linux and macOS, signed out: planted programs, `curl` settings and
+  installer variables had no effect, and a running daemon kept its process. An update with a
+  signed-in account has not been shown.
 
 ### Claude
 
 The rest of this section is about Claude.
 
-- The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
 - Every start of the CLI uses an empty Anthropic profile, as runs do.
 - The version and help probes of the mode read no settings source either. A version that does not
   know that option is refused, and after an update it is `unfit`.
-- From the plan check to the end of the proof, the update holds the account's sign-in claim. A
-  sign-in or sign-out of this library gets `auth_busy` then, and an update gets it during one.
 - The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
 - Before the updater starts, the account and plan are read as for a run. A plan the mode does not
   offer, or one that cannot be told, gives `local_only_refused`. Signed out is allowed.
@@ -143,12 +156,11 @@ The rest of this section is about Claude.
 - The person's `DISABLE_AUTOUPDATER` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` are not
   inherited. The closed environment sets the second itself. Both stop only background updates.
 - The person's settings are not changed.
-- An app whose SDK cannot read [the check of the new version](installers.md#check-of-the-new-version) is refused for an update.
-- After an update the new version has to show, without a prompt, that it is closed: its setup, its settings and its MCP servers. A contradiction gives `check.status` `unfit`, anything else that stops the proof gives `unproven`. No model is called.
+- The proof reads the new version's setup, its settings and its MCP servers.
 - That proof starts a process only where a Pro or Max plan is signed in. Otherwise, signed out included, the status is `unproven`.
 - A refusal that comes after the updater ran names the version from before in `before`.
 
-This has not been shown with a signed-in account: that the updater and the processes it starts stay closed during a real update.
+This has not been shown with a signed-in account, for either provider: that the updater and the processes it starts stay closed during a real update.
 
 ## Resume
 

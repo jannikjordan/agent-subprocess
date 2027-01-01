@@ -86,6 +86,11 @@ fn take_string(fields: &mut Map<String, Value>, key: &str) -> Option<String> {
 }
 
 impl RemoteError {
+    /// The reply of a CLI that does not know the method.
+    pub(crate) fn is_unknown_method(&self) -> bool {
+        self.code == -32601 || self.code == -32600 && self.message.contains("unknown variant")
+    }
+
     fn decode(value: Value) -> Option<Self> {
         let Value::Object(mut fields) = value else {
             return None;
