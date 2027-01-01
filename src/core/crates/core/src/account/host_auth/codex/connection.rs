@@ -109,7 +109,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             .request_without_params("configRequirements/read")
             .map_err(|_| failed())?;
         let reply = self.reply(&id, ReplyFor::Other).await?;
-        crate::providers::codex_app_server::proof::no_requirements(&reply, "This Codex account call")
+        crate::providers::codex_app_server::proof::no_requirements(&reply, crate::account::auth::ACCOUNT_CALL)
             .map_err(Into::into)
     }
 
