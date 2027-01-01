@@ -9,6 +9,7 @@ use super::*;
 use crate::providers::codex_local_only_settings;
 use crate::run::operation::TEST_KILLED_BEFORE_FINISH;
 use crate::system::claims::TEST_REMOVAL_FAILS;
+use crate::system::policy::{LocalOnly, Source};
 use std::path::{Path, PathBuf};
 
 /// An argument every App Server of the mode takes.
@@ -887,6 +888,10 @@ async fn a_thread_pin_that_the_report_contradicts_refuses() {
         let result = run(&fake, &server, extra).await;
         assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
         assert!(sent(&fake, "turn/start").len() == usize::from(resumed), "{result}");
+        let open = if resumed { "thread/resume" } else { "thread/start" };
+        let config = &sent(&fake, open).pop().unwrap()["config"];
+        assert_eq!(config["features.tool_suggest"], false, "{config}");
+        assert!(config.get("features").is_none(), "{config}");
     }
 }
 
@@ -940,4 +945,90 @@ async fn a_codex_listing_with_managed_requirements_reads_no_account() {
         .find(|entry| entry["provider"] == "codex").unwrap();
     assert!(codex.to_string().contains("managed requirements"), "{codex}");
     assert!(codex["plan"].is_null() && codex["limits"].as_array().is_none_or(Vec::is_empty), "{codex}");
+}
+
+#[tokio::test]
+async fn a_switch_missing_from_the_report_is_named() {
+    let fake = host();
+    let mut server = Server::new();
+    server.features["data"].as_array_mut().unwrap().retain(|row| row["name"] != "plugins");
+    let result = run(&fake, &server, json!({})).await;
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("switch features.plugins"), "{result}");
+}
+
+/// A resumed chat whose proof `server` contradicts before the turn is gone.
+async fn assert_contradiction_takes_the_entry(name: &str, change: impl FnOnce(&mut Vec<Value>)) {
+    let fake = host();
+    let first = run(&fake, &Server::new().kept(), json!({"session":"persistent"})).await;
+    assert_eq!(first["status"], "succeeded", "{name}: {first}");
+    let mut script = Server::resumed().script();
+    change(&mut script);
+    install_script(&fake, script);
+    let frame = run_frame(&fake, &json!({"provider":"codex", "session":"persistent",
+        "resume_session_id":THREAD}));
+    let result = dispatch(&fake, frame, true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{name}: {result}");
+    assert!(entries(&fake).is_empty(), "{name}: {result}");
+}
+
+#[tokio::test]
+async fn a_turn_reported_before_the_checks_contradicts() {
+    let turn = json!({"threadId":THREAD, "turnId":TURN, "turn":{"id":TURN, "status":"completed"}});
+    let item = json!({"threadId":THREAD, "turnId":TURN, "item":{"type":"agentMessage", "id":"a", "text":""}});
+    for (method, params) in [("turn/completed", turn), ("item/started", item)] {
+        assert_contradiction_takes_the_entry(method, |script| {
+            script.insert(script.len() - Server::resumed().turn.len() - 3, notify(method, params));
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn an_error_for_the_turn_ahead_of_the_prompt_contradicts() {
+    assert_contradiction_takes_the_entry("error answer", |script| {
+        let reply = script.len() - Server::resumed().turn.len() - 1;
+        script.remove(reply);
+        let servers = script.remove(reply - 2)["send"].to_string();
+        let error = json!({"id":9, "error":{"code":-32600, "message":"no"}});
+        script.insert(reply - 2, json!({"stdout":format!("{servers}\n{error}\n")}));
+    }).await;
+}
+
+/// The refusal of the mode reaches the application as it is.
+#[tokio::test]
+async fn a_probe_of_the_mode_keeps_its_own_refusal() {
+    let fake = host();
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["account"]["requirements"] = json!({"allowedSandboxModes":["read-only"]});
+    fs::write(&path, scenario.to_string()).unwrap();
+    // The model read that gives a family name its ID.
+    crate::system::process::start_test_spawner();
+    let (_handle, stop) = crate::system::process::stop_channel();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let bound = (&stop, deadline, LocalOnly::On(Source::Client));
+    let argv = [launcher(&fake).into_os_string()];
+    let resolve = crate::account::auth::codex_family_id(&argv, &fake.workspace, ("gpt", None), bound);
+    let refusal = resolve.await.unwrap_err().into_failure();
+    assert_eq!(refusal.code, "local_only_refused", "{}", refusal.message);
+
+    // The usage check before a guarded run.
+    let fake = host();
+    Server::new().install(&fake);
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut probe = vec![
+        json!({"expect":{"id":1, "method":"initialize"}}),
+        json!({"emit":{"id":1, "result":{"codexHome":account_folder(&fake)}}}),
+        json!({"expect":{"method":"initialized"}}),
+        json!({"expect":{"id":"local-only-requirements", "method":"configRequirements/read"}}),
+    ];
+    probe.push(json!({"emit":{"id":"local-only-requirements",
+        "result":{"requirements":{"allowedSandboxModes":["read-only"]}}}}));
+    scenario["session"]["first"] = json!([probe]);
+    fs::write(&path, scenario.to_string()).unwrap();
+    let frame = json!({"provider":"codex", "max_used_percent":{"weekly":80}});
+    let result = dispatch(&fake, run_frame(&fake, &frame), true).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(result["error"]["message"].as_str().unwrap().contains("managed requirements"), "{result}");
 }

@@ -60,7 +60,9 @@ It has one row per function: closed by a switch, closed because no call starts i
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
-A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` gives the same first reason.
+A refusal has the code `local_only_refused` and names the function and the rule. A function or option that the mode does not offer is refused before any process starts, with the first reason that `feature_status` gives.
+
+What only the CLI or the account can tell is refused by the proof, after a process has started. A run then sends no prompt, or fails if the report comes later.
 
 A run row also refuses a listed plan that the mode refuses. An open row lists `local_only` in `deferred_checks`, because the start still checks what the question does not tell: the plan and extra `executable` arguments.
 
