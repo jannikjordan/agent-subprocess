@@ -423,6 +423,49 @@ fn settings_members() -> Vec<Member> {
     ]
 }
 
+/// What a compaction adds to `initialize`: every command is the CLI's own and
+/// `compact` is listed once. The other rows are those of a run.
+fn compact_members() -> Vec<Member> {
+    let mut members = vec![
+        ("/commands", json!({}), json!([{"name":"own"}]), [M, M, C, C]),
+        ("/commands/0", json!("compact"), json!({"name":"compact"}), [C, C, C, C]),
+        ("/commands/0/name", json!(1), json!("other"), [C, C, C, C]),
+        ("/commands/0/builtin", json!("yes"), json!(false), [C, C, C, C]),
+        ("/commands/1/aliases", json!("reset"), json!(["compact"]), [S, S, S, C]),
+    ];
+    let shared = ["/skills", "/agents", "/agents/0/source"];
+    members.extend(initialize_members().into_iter().filter(|member| shared.contains(&member.0)));
+    members
+}
+
+/// The rows of `initialize` that only the mode asks for.
+fn mode_members() -> Vec<Member> {
+    let mut members = initialize_members();
+    members.retain(|member| member.0.starts_with("/account") || member.0 == "/remote_control_available");
+    members
+}
+
+/// `get_settings` without the mode: the flag settings and nothing else.
+fn flags_members() -> Vec<Member> {
+    let other = json!([{"source":"userSettings","settings":{}}]);
+    let hooks = json!({"disableAllHooks":false});
+    vec![
+        ("/sources", json!("flags"), other, [M, M, C, C]),
+        ("/sources/0", json!("flags"), json!({}), [C, C, C, C]),
+        ("/sources/0/source", json!(1), json!("userSettings"), [C, C, C, C]),
+        ("/sources/0/settings", json!("all"), hooks.clone(), [M, M, C, C]),
+        ("/effective", json!("all"), hooks, [M, M, C, C]),
+        // No managed source may add anything here.
+        ("/effective/channelsEnabled", json!("no"), json!(false), [S, C, C, C]),
+    ]
+}
+
+fn servers() -> Vec<Member> {
+    vec![("/mcpServers", json!("none"), json!([{}]), [M, M, C, C])]
+}
+
+const FLAGS: &str = r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false}"#;
+
 /// Set the member at `pointer`, or remove it.
 fn change(reply: &mut Value, pointer: &str, value: Option<&Value>) {
     let (parent, name) = pointer.rsplit_once('/').unwrap();
@@ -456,27 +499,43 @@ fn class(result: Result<(), Failure>) -> Class {
 /// beside a wrong value of every later member.
 #[test]
 fn every_member_of_every_reply_has_its_class() {
-    let proof = Proof::local_only(&argv());
     let mut managed = settings_reply();
     managed["sources"].as_array_mut().unwrap().push(json!({"source":"policySettings","settings":{}}));
     let mut initialize = initialize_reply();
     initialize["skills"] = json!([]);
-    let servers = vec![("/mcpServers", json!("none"), json!([{}]), [M, M, C, C])];
     type Check = fn(&Proof, &Value) -> Result<(), Failure>;
-    let replies: [(Value, Vec<Member>, Check); 3] = [
-        (initialize, initialize_members(), Proof::initialized),
-        (managed, settings_members(), Proof::settings),
-        (json!({"mcpServers":[]}), servers, Proof::no_servers),
+    type Reply = (fn() -> Proof, Value, Vec<Member>, Check);
+    // A compaction holds one proof for one reply to `initialize`.
+    let run: fn() -> Proof = || Proof::local_only(&argv());
+    let in_mode: fn() -> Proof = || Proof::compact(&argv(), true);
+    let without: fn() -> Proof = || Proof::compact(&argv(), false);
+    let mut compaction = initialize.clone();
+    compaction["commands"] = compact_reply()["commands"].clone();
+    let mut without_mode = compaction.clone();
+    without_mode.as_object_mut().unwrap().remove("account");
+    without_mode.as_object_mut().unwrap().remove("remote_control_available");
+    let flags: Value = serde_json::from_str(FLAGS).unwrap();
+    let flags_alone = json!({"effective":flags.clone(),"sources":[{"source":"flagSettings","settings":flags}]});
+    let nothing = || json!({"mcpServers":[]});
+    let replies: [Reply; 8] = [
+        (run, initialize, initialize_members(), Proof::initialized),
+        (run, managed.clone(), settings_members(), Proof::settings),
+        (run, nothing(), servers(), Proof::no_servers),
+        (in_mode, compaction, [compact_members(), mode_members()].concat(), Proof::initialized),
+        (in_mode, managed, settings_members(), Proof::settings),
+        (without, without_mode, compact_members(), Proof::initialized),
+        (without, flags_alone, flags_members(), Proof::settings),
+        (without, nothing(), servers(), Proof::no_servers),
     ];
     let mut wrong = Vec::new();
-    for (base, members, check) in replies {
-        assert_eq!(class(check(&proof, &base)), S);
+    for (proof, base, members, check) in replies {
+        assert_eq!(class(check(&proof(), &base)), S, "{base}");
         for (at, (pointer, wrong_type, wrong_value, expected)) in members.iter().enumerate() {
             let variants = [None, Some(&Value::Null), Some(wrong_type), Some(wrong_value)];
             for (variant, expected) in variants.into_iter().zip(expected) {
                 let mut reply = base.clone();
                 change(&mut reply, pointer, variant);
-                let found = class(check(&proof, &reply));
+                let found = class(check(&proof(), &reply));
                 if found != *expected {
                     wrong.push(format!("{pointer} {variant:?}: {found:?}, not {expected:?}"));
                 }
@@ -488,7 +547,7 @@ fn every_member_of_every_reply_has_its_class() {
                     let mut reply = base.clone();
                     change(&mut reply, later, Some(contradiction));
                     change(&mut reply, pointer, variant);
-                    if class(check(&proof, &reply)) != C {
+                    if class(check(&proof(), &reply)) != C {
                         wrong.push(format!("{pointer} {variant:?} beside {later}: no contradiction"));
                     }
                 }
@@ -508,4 +567,86 @@ fn incomplete_sources_leave_only_what_a_managed_source_may_add_open() {
     assert_eq!(class(proof.settings(&reply)), M);
     reply["effective"].as_object_mut().unwrap().remove("fastMode");
     assert_eq!(class(proof.settings(&reply)), C);
+}
+
+fn compact_reply() -> Value {
+    let mut reply = initialize_reply();
+    reply["commands"] = json!([{"name":"compact","builtin":true},
+        {"name":"clear","aliases":["reset"],"builtin":true}]);
+    reply
+}
+
+#[test]
+fn a_compaction_takes_only_the_commands_of_the_cli() {
+    for mode in [false, true] {
+        let proof = || Proof::compact(&argv(), mode);
+        proof().initialized(&compact_reply()).unwrap();
+        let foreign = [json!({"name":"own"}), json!({"name":"own","builtin":false}),
+            json!({"name":"own","builtin":"yes"}), json!({"name":"other","aliases":["compact"],"builtin":true})];
+        for command in foreign {
+            let mut reply = compact_reply();
+            reply["commands"].as_array_mut().unwrap().push(command.clone());
+            assert!(proof().initialized(&reply).is_err(), "{mode} {command}");
+        }
+        for commands in [json!([]), json!([{"name":"clear","builtin":true}]), json!([{"name":"compact"}]),
+            Value::Null] {
+            let mut reply = compact_reply();
+            reply["commands"] = commands.clone();
+            assert!(proof().initialized(&reply).is_err(), "{mode} {commands}");
+        }
+        // An ordinary run takes no command at all.
+        assert!(Proof::local_only(&argv()).initialized(&compact_reply()).is_err());
+    }
+}
+
+#[test]
+fn the_report_after_the_command_names_only_what_was_listed() {
+    let proof = Proof::compact(&argv(), false);
+    let mut report = json!({"slash_commands":["compact","reset"],"skills":[],"agents":["general-purpose"],
+        "plugins":[],"tools":[],"mcp_servers":[],"permissionMode":"dontAsk","apiKeySource":"none"});
+    assert!(proof.report(&report).is_err(), "nothing was listed yet");
+    proof.initialized(&compact_reply()).unwrap();
+    proof.report(&report).unwrap();
+    for name in ["slash_commands", "skills"] {
+        let listed = report[name].clone();
+        report[name] = json!(["own"]);
+        assert!(proof.report(&report).is_err(), "{name}");
+        report[name] = listed;
+    }
+}
+
+/// Bundled skills carry the names of built-in commands and pass. A skill named
+/// `compact`, or the command not listed exactly once, leaves it open what runs.
+#[test]
+fn a_skill_named_compact_is_refused_beside_the_bundled_ones() {
+    let proof = Proof::compact(&argv(), false);
+    let mut reply = compact_reply();
+    reply["commands"].as_array_mut().unwrap().push(json!({"name":"batch","builtin":true}));
+    proof.initialized(&reply).unwrap();
+    let report = json!({"slash_commands":["batch","compact"],"skills":["batch"],"agents":[],
+        "plugins":[],"tools":[],"mcp_servers":[],"permissionMode":"dontAsk","apiKeySource":"none"});
+    proof.report(&report).unwrap();
+    for (name, value) in [("skills", json!(["batch", "compact"])), ("slash_commands", json!(["batch"])),
+        ("slash_commands", json!(["compact", "batch", "compact"]))] {
+        let mut report = report.clone();
+        report[name] = value.clone();
+        assert!(proof.report(&report).is_err(), "{name} {value}");
+    }
+}
+
+#[test]
+fn a_compaction_without_the_mode_takes_the_flag_settings_alone() {
+    let flags: Value = serde_json::from_str(FLAGS).unwrap();
+    let flag = json!({"source":"flagSettings","settings":flags});
+    let proof = Proof::compact(&argv(), false);
+    proof.settings(&json!({"effective":flags,"sources":[flag]})).unwrap();
+    for sources in [json!([]), json!([flag, {"source":"policySettings","settings":{}}]),
+        json!([{"source":"userSettings","settings":flags}])] {
+        let reply = json!({"effective":flags,"sources":sources.clone()});
+        assert_eq!(refusal(proof.settings(&reply)), "unsupported_setting", "{sources}");
+    }
+    // With the mode, every switch of it is asked for.
+    let in_mode = Proof::compact(&argv(), true);
+    assert!(in_mode.settings(&json!({"effective":flags,"sources":[flag]})).is_err());
+    in_mode.settings(&settings_reply()).unwrap();
 }

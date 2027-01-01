@@ -117,7 +117,7 @@ impl RunOutcome {
     /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
     pub fn finish(
-        self,
+        mut self,
         writer: &Writer,
         stop: &Stop,
         cleanup: Option<Failure>,
@@ -130,7 +130,7 @@ impl RunOutcome {
         #[cfg(test)]
         let retry = retry && TEST_KILLED_BEFORE_FINISH.try_with(|_| ()).is_err();
         if retry
-            && let (Some(chat), Some(claim), Some(refusal)) = (&self.chat, &self.claim, &mut failure)
+            && let (Some(chat), Some(claim), Some(refusal)) = (&mut self.chat, &self.claim, &mut failure)
             && let Err(kept) = chat.forget_contradicted(claim)
         {
             refusal.message = format!("{} {}", refusal.message, kept.message);
@@ -138,7 +138,7 @@ impl RunOutcome {
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
-        let release_error = Claim::release(self.claim).err();
+        let release_error = release_claim(self.chat.as_ref(), self.claim, cleanup.is_none());
         if self.early_reported {
             return;
         }
@@ -176,7 +176,7 @@ impl RunOutcome {
         }
         // Nothing can fail the run from here on, so only now is its chat kept.
         if error.is_none()
-            && let Some(chat) = &self.chat
+            && let Some(chat) = self.chat.as_ref().filter(|chat| !chat.suspended())
         {
             chat.keep_new(self.decoder.native_session_id.as_deref(), stop, deadline);
         }
@@ -212,9 +212,22 @@ impl RunOutcome {
                 self.usage_readings
             },
             image_cleanup_error,
+            compact_message: decoder.compact_message,
             auth_source: self.auth_source,
         });
     }
+}
+
+/// Release the writer claim before any return and before the result, so that
+/// the next call finds no writer. A compacted chat gets its entry back under it
+/// first, unless a process that did not end can still rewrite it.
+pub(super) fn release_claim(chat: Option<&StartedChat>, claim: Option<Claim>, ended: bool) -> Option<Failure> {
+    let suspended = chat.filter(|chat| ended && chat.suspended());
+    if let (Some(chat), Some(claim)) = (suspended, &claim) {
+        // A failed write is logged and takes no answer away.
+        let _ = chat.restore(claim);
+    }
+    Claim::release(claim).err()
 }
 
 /// Publish while no new stop request can arrive.

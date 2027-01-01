@@ -57,6 +57,11 @@ pub(super) async fn scoped<T>(fake: &Fake, operation: impl Future<Output = T>) -
 
 /// Send one frame to the dispatcher and give what it finished with.
 pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Value {
+    dispatch_heard(fake, frame, local_only).await.0
+}
+
+/// The result of a dispatch and the events that went out before it.
+pub(super) async fn dispatch_heard(fake: &Fake, frame: Value, local_only: bool) -> (Value, Vec<Value>) {
     process::start_test_spawner();
     let writer = Writer::new();
     let asked = Asked { local_only, require: false };
@@ -83,7 +88,9 @@ pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Val
         assert_eq!(checked, kinds(fake).len() - before, "{:?}", kinds(fake));
     }
     let frame = writer.take_finished_for_test().expect("expected terminal frame");
-    ["result", "auth"].iter().find_map(|name| frame.get(name).cloned()).unwrap_or(frame)
+    let events = std::iter::from_fn(|| writer.take_event_for_one_turn_test()).collect();
+    let result = ["result", "auth"].iter().find_map(|name| frame.get(name).cloned()).unwrap_or(frame);
+    (result, events)
 }
 
 fn routes() -> Vec<RunRoute> {

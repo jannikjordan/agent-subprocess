@@ -11,6 +11,8 @@ mod closed;
 #[cfg(unix)]
 mod codex;
 #[cfg(unix)]
+mod compact;
+#[cfg(unix)]
 mod gates;
 #[cfg(unix)]
 mod resume;

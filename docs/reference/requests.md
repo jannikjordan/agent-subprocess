@@ -86,3 +86,34 @@ A core without the `session` feature (added in 0.5.0) fails a
 persistent request, or one with a `resume_session_id`, with `core_error`
 before it starts a provider. An explicit `session="ephemeral"` is the
 default and is not sent, so it works with such a core.
+
+## Compact a restricted chat
+
+`await client.compact("claude", session_id, cwd=workspace)` shortens the stored history of a persistent `prompt_only` chat. `model` and `deadline_seconds` (default 300) are optional. A later run with the same `resume_session_id` goes on with the shortened chat.
+
+It returns a `CompactResult`:
+
+| Field | Meaning |
+| --- | --- |
+| `provider` | `claude` |
+| `status` | `succeeded`, `failed` or `timed_out` from this method; a cancel raises instead |
+| `error` | The `RunError` of anything but success |
+| `message` | The CLI's sentence for a failure, at most 4096 bytes. It can quote your content: hidden from `repr`, keep it out of logs |
+
+There is no answer and no usage. It costs at least one model request of your plan.
+
+- Claude only. Codex is refused with `unsupported_setting`: not offered yet. An older core is refused the same way and is sent nothing.
+- The CLI runs in a fresh process with every protection of a `prompt_only` run, except that this one launch takes the CLI's own commands. The core writes `/compact` itself. In every other run, `/compact` as a prompt stays blocked.
+- Before the command goes out, the CLI has to show that every command it offers is its own and that exactly one answers to `compact`.
+- It also has to show that only the library's flag settings are in force and no MCP server is connected. Without local calls only, a machine with managed settings is therefore refused.
+- A foreign command or skill refuses with `unsupported_setting`, and so does a skill named `compact`.
+- Success needs the CLI's record of a manual compaction of this chat, then the result of this command with no model turn.
+- It also needs a clean end of the process and no stop. Replayed records and records after the result do not count. Context usage is never used.
+- The run is checked as strictly as one with local calls only: an event of an unknown kind, progress of a tool or another session ends it.
+- Should a CLI answer the command as a prompt, the result fails. It says that this cost a model request and that the text now stands in the chat.
+- While another run holds the chat, it returns `session_busy`, and the other way round.
+- Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
+- The deadline ends the process and gives `timed_out`.
+- Cancelling the task that awaits `compact()` ends the process, then raises `asyncio.CancelledError`.
+- A second cancel stops that wait and raises at once. The core still ends the process; until it has, the chat answers `session_busy`.
+- After a stop or a failure it is open whether the chat was shortened. It can be continued; see [local calls only](local-only.md#resume) for the mode.

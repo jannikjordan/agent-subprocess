@@ -28,6 +28,7 @@ from ._transport.core_transport import WATCHDOG_SECONDS, CoreTransport
 from ._transport.locate import CoreLocation, configured_core
 from ._transport.handshake import missing_for
 from ._api_key import ApiKeyAuth
+from ._compact import CompactOperation, CompactResult, compact_request, settle_compact
 from ._models import (
     AppToolEvent,
     ToolInventory,
@@ -397,15 +398,25 @@ class Client:
         operation, include_models = model_request(operation, include_models)
         operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation, include_models)
         transport = self._carry(operation)
-        try:
-            finished = await transport.result()
-        except asyncio.CancelledError:
-            # The caller left: stop the core and let it settle before unwinding.
-            transport.cancel()
-            await transport.result()
-            raise
+        finished = await transport.settled_result()
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
+
+    async def compact(
+        self, provider: Provider, session_id: str, *, cwd: str | Path, model: str | None = None,
+        deadline_seconds: float = 300,
+    ) -> CompactResult:
+        """Shorten a persistent `prompt_only` chat, with every protection of such a run.
+
+        Claude only. It costs at least one model request of the plan. After a
+        stop or a failure it is open whether the chat was shortened; it can be
+        continued.
+        """
+        operation = CompactOperation(
+            uuid.uuid4().hex, compact_request(provider, session_id, cwd, model, deadline_seconds),
+            self._executables.get(provider), tags_fit=None,
+        )
+        return await settle_compact(self._carry(operation), operation)
 
     def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float,
               include_identity: bool = False) -> AuthSession:

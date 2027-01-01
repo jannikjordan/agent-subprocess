@@ -705,6 +705,7 @@ fn run_result(request: &mut RunFrame, state: &mut State, failure: Option<Failure
         partial_text: None,
         usage_readings: Vec::new(),
         image_cleanup_error: None,
+        compact_message: None,
     }
 }
 

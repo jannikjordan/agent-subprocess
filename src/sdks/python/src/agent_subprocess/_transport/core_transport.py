@@ -121,6 +121,16 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         """The settled outcome; awaiting it never cancels the operation."""
         return await asyncio.shield(self._settled)
 
+    async def settled_result(self) -> Finished:
+        """The outcome for a caller that owns the operation: one that leaves
+        stops the core and lets it settle before unwinding."""
+        try:
+            return await self.result()
+        except asyncio.CancelledError:
+            self.cancel()
+            await self.result()
+            raise
+
     async def closed(self) -> None:
         """Wait until the core has exited and every handle is closed.
 

@@ -58,6 +58,9 @@ impl<'a> Checked<'a> {
 
 /// Every check that needs no process and writes nothing.
 pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
+    if request.compact {
+        crate::rules::compact::check(request)?;
+    }
     if let Some(failure) = &request.selector_failure
         && (request.max_turns.is_none() || failure.code != "unsupported_setting")
     {

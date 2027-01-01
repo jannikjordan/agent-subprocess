@@ -70,9 +70,9 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
 
 
 def prepare_run(run_id: str, request: RunRequest, executable: object,
-                before_key: Callable[[], None] = lambda: None) -> bytes:
+                before_key: Callable[[], None] = lambda: None, *, compact: bool = False) -> bytes:
     """Encode a run. `before_key` does whatever else has to read the application's
-    objects for this frame."""
+    objects for this frame. A compaction sends no prompt: the core writes its command."""
     schema = request.output_schema
     prompt = request.prompt
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
@@ -96,7 +96,7 @@ def prepare_run(run_id: str, request: RunRequest, executable: object,
         "run_id": run_id,
         "provider": _provider(request.provider, launch=True),
         "cwd": _working_directory(request.cwd),
-        "prompt": prompt.content,
+        **({"compact": True} if compact else {"prompt": prompt.content}),
         **model_fields,
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),

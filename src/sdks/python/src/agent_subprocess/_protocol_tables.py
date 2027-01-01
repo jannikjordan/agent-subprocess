@@ -161,6 +161,7 @@ MAX_REPORT_BYTES = 16384
 MAX_REPORT_STRING_BYTES = 1024
 MAX_CONTENT_BYTES = 262144
 MAX_NOTICE_MESSAGE_BYTES = 4096
+MAX_COMPACTION_MESSAGE_BYTES = 4096
 MAX_QUESTION_TOOLS = 1024
 MAX_RUN_TAGS = 16
 MAX_RUN_TAG_KEY_BYTES = 64
@@ -193,6 +194,7 @@ INPUT_MESSAGES = {
     'api_key': 'ApiKeyAuth takes a str or a callable that returns one.',
     'api_key_pickle': 'ApiKeyAuth holds a secret and cannot be pickled.',
     'old_core_api_key': 'The core is older than this SDK and takes no API key. Update the core or omit auth.',
+    'old_core_compact': 'The core is older than this SDK and offers no compact(). Update the core.',
     'attested_removed': 'App tools no longer run under an attested supervisor. Build the request again.',
     'image_bytes': 'An image must contain between 1 byte and 1 MiB.',
     'image_count': 'Attach at most four images.',

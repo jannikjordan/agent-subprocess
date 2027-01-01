@@ -356,6 +356,7 @@ RUN_FINISHED = {
         _is_object,
         inner={
             'auth_source': Field(_one_of('subscription', 'api_key'), required=False, unique=True),
+            'compact_message': Field(_content(4096), required=False),
             'usage_readings': Field(
                 _array(least=1, most=2),
                 required=False,
@@ -1691,7 +1692,7 @@ SESSION_DATA = {
     'compaction': {
         'status': Field(_one_of('started', 'completed', 'failed', 'interrupted')),
         'trigger': Field(_optional(_one_of('requested', 'automatic'))),
-        'message': Field(_is_optional_str),
+        'message': Field(_optional(_content(4096))),
     },
 }
 COMMANDS_DONE = {

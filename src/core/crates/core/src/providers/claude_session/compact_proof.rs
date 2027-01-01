@@ -32,13 +32,11 @@ impl CompactProof {
     /// The names of a `system/init`. A project command looks like the built-in
     /// here, so they only say whether the session offers the name.
     pub(super) fn observe_init(&mut self, init: &Value) {
-        let Some(names) = init["slash_commands"].as_array() else {
+        let Some(offered) = codec::offers(init, "compact") else {
             return;
         };
-        let skill = init["skills"].as_array().is_some_and(|skills| skills.iter().any(|name| name == "compact"));
-        let listed = names.iter().filter(|name| *name == "compact").count();
         let session = init["session_id"].as_str().map(str::to_owned);
-        self.offered = Some((session, listed == 1 && !skill));
+        self.offered = Some((session, offered));
     }
 
     pub(super) fn session_reset(&mut self) {

@@ -168,3 +168,18 @@ fn an_entry_behind_an_unreachable_folder_is_told() {
     let message = forgotten.unwrap_err().message;
     assert!(message.contains("could not be taken back"), "{message}");
 }
+
+#[test]
+fn an_entry_that_cannot_be_written_again_is_told() {
+    let host = Host::new();
+    let entry = host.keep();
+    let mut chat = host.chat(MODE, Some(ID)).unwrap();
+    let claim = host.claim();
+    chat.suspend(&claim).unwrap();
+    // A folder in its place keeps the entry from being published.
+    fs::create_dir(&entry).unwrap();
+    fs::write(entry.join("content"), "").unwrap();
+    let told = chat.restore(&claim).unwrap_err();
+    assert_eq!((told.code, told.message.as_str()), ("core_error", UNWRITTEN));
+    assert!(!told.message.contains(ID));
+}
