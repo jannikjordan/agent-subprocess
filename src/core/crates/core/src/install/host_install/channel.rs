@@ -4,13 +4,20 @@ use super::verify::bounded;
 #[cfg(target_os = "macos")]
 use super::verify::stage_failure;
 use crate::base::failure::Failure;
+use crate::install::compat;
+use crate::rules::local_only::refused;
 use crate::system::process::Stop;
 use crate::account::trust::{Budget, managed_documents, managed_fixture, managed_sources, read_document};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 const SETTING: &str = "autoUpdatesChannel";
+const MINIMUM: &str = "minimumVersion";
+/// A variable that blocks every update, the manual one too.
+/// `DISABLE_AUTOUPDATER` stops only the CLI's own background checks.
+/// https://code.claude.com/docs/en/env-vars
+pub(crate) const UPDATES_OFF: &str = "DISABLE_UPDATES";
 const CHANNELS: [&str; 2] = ["latest", "stable"];
 
 /// The effective channel of `profile`, or None when a source that could set it
@@ -23,6 +30,93 @@ pub(super) async fn read(
     effective(profile.to_owned(), managed_fixture(), stop, deadline).await
 }
 
+/// What the person's own `settings.json` says about updates. In "local calls
+/// only" the updater reads no settings, so it gets these in its flag settings
+/// and the switch that blocks updates in its environment.
+/// A managed source that sets either is refused before every start of the CLI.
+/// A file or value that cannot be read refuses, so nothing is changed silently.
+pub(super) async fn own(
+    profile: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Own, Failure> {
+    let path = profile.join("settings.json");
+    let document = bounded("update-own-settings", stop, deadline, move || {
+        Ok(read_document(&path, &mut Budget::default()))
+    })
+    .await?;
+    document
+        .ok()
+        .and_then(|document| document.as_deref().map_or(Some(Own::default()), Own::read))
+        .ok_or_else(|| {
+            let rule = "the update channel or minimum version in your settings cannot be read";
+            refused("Updating a CLI", rule)
+        })
+}
+
+/// The update settings of the person, only those that are set.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Own {
+    kept: Map<String, Value>,
+    /// The person's `env` blocks updates.
+    pub(super) updates_off: bool,
+}
+
+impl Own {
+    fn read(document: &[u8]) -> Option<Self> {
+        let settings = crate::screening::user_cli::screen::claude::parse(document).ok()?;
+        let mut own = Map::new();
+        if let Some(channel) = setting(document)? {
+            own.insert(SETTING.to_owned(), channel.into());
+        }
+        if let Some(minimum) = settings.get(MINIMUM) {
+            let release = minimum.as_str().filter(|value| compat::is_release(value))?;
+            own.insert(MINIMUM.to_owned(), release.into());
+        }
+        let updates_off = blocks_updates(&settings)?;
+        Some(Self { kept: own, updates_off })
+    }
+
+    pub(super) fn channel(&self) -> &str {
+        self.kept.get(SETTING).and_then(Value::as_str).unwrap_or(CHANNELS[0])
+    }
+
+    pub(super) fn into_settings(self) -> Map<String, Value> {
+        self.kept
+    }
+}
+
+/// Whether a value of [`UPDATES_OFF`] blocks updates.
+pub(crate) fn is_on(value: &str) -> bool {
+    ["1", "true", "yes", "on"].iter().any(|on| value.eq_ignore_ascii_case(on))
+}
+
+/// Whether the `env` of these settings blocks updates, None when it cannot be
+/// read.
+fn blocks_updates(settings: &Map<String, Value>) -> Option<bool> {
+    let Some(env) = settings.get("env") else { return Some(false) };
+    match env.as_object()?.get(UPDATES_OFF) {
+        None => Some(false),
+        Some(value) => value.as_str().map(is_on),
+    }
+}
+
+/// Whether a managed source blocks updates. The updater reads these itself,
+/// this is for the check.
+pub(super) async fn managed_blocks_updates(
+    profile: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<bool, Failure> {
+    let found = sources(profile.to_owned(), managed_fixture(), stop, deadline).await?;
+    Ok(found.is_some_and(|(_, managed)| {
+        managed.iter().any(|document| {
+            let settings = crate::screening::user_cli::screen::claude::parse(document).ok();
+            settings.as_ref().and_then(blocks_updates) == Some(true)
+        })
+    }))
+}
+
 /// Read every source under one budget, then decide.
 async fn effective(
     profile: PathBuf,
@@ -30,6 +124,20 @@ async fn effective(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Option<&'static str>, Failure> {
+    let found = sources(profile, fixture, stop, deadline).await?;
+    Ok(found.and_then(|(user, managed)| choose(user.as_deref(), &managed)))
+}
+
+/// The person's own settings file and every managed source.
+type Documents = (Option<Vec<u8>>, Vec<Vec<u8>>);
+
+/// None when a source cannot be read.
+async fn sources(
+    profile: PathBuf,
+    fixture: Option<PathBuf>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Option<Documents>, Failure> {
     let found = bounded("update-channel", stop, deadline, move || {
         let mut budget = Budget::default();
         let user = read_document(&profile.join("settings.json"), &mut budget);
@@ -53,7 +161,7 @@ async fn effective(
             };
         }
     };
-    Ok(choose(user.as_deref(), &documents))
+    Ok(Some((user, documents)))
 }
 
 /// A managed value wins over the user's own, and managed values must agree.
@@ -176,6 +284,30 @@ mod tests {
             std::os::unix::fs::symlink(root.path().join("gone"), &fragments).unwrap();
             assert!(!readable());
             fs::remove_file(&fragments).unwrap();
+        }
+    }
+
+    #[test]
+    fn own_settings_keep_channel_and_minimum_and_refuse_what_cannot_be_read() {
+        let read = |text: &str| Own::read(text.as_bytes()).map(Own::into_settings);
+        let both = r#"{"autoUpdatesChannel":"stable","minimumVersion":"1.2.3","hooks":{}}"#;
+        let kept = read(both).unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!((kept[SETTING].as_str(), kept[MINIMUM].as_str()), (Some("stable"), Some("1.2.3")));
+        assert!(read("{}").unwrap().is_empty());
+        assert_eq!(Own::default().channel(), "latest");
+        let off = |text: &str| Own::read(text.as_bytes()).unwrap().updates_off;
+        assert!(off(r#"{"env":{"DISABLE_UPDATES":"1"}}"#));
+        assert!(!off(r#"{"env":{"DISABLE_UPDATES":"0","DISABLE_AUTOUPDATER":"1"}}"#));
+        for invalid in [
+            "",
+            "{",
+            r#"{"autoUpdatesChannel":"nightly"}"#,
+            r#"{"minimumVersion":"latest"}"#,
+            r#"{"minimumVersion":1}"#,
+            r#"{"env":{"DISABLE_UPDATES":1}}"#,
+        ] {
+            assert_eq!(read(invalid), None, "{invalid}");
         }
     }
 

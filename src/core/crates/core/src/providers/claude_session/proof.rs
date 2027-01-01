@@ -10,7 +10,7 @@ use crate::base::failure::Failure;
 use crate::providers::{compaction, local_only_switches};
 use crate::rules::compact;
 use crate::rules::local_only::refused;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::sync::OnceLock;
@@ -25,6 +25,8 @@ const SCHEMA_TOOL: &str = "StructuredOutput";
 /// holds the prompt.
 pub(crate) struct Proof {
     kind: Kind,
+    /// Set where the proof judges a version and no prompt waits for it.
+    version: bool,
     /// The function a refusal names.
     function: &'static str,
     /// The flag settings Claude has to report, with every switch.
@@ -68,7 +70,7 @@ impl Proof {
         if operand(argv, "--json-schema").is_some() {
             tools.push(SCHEMA_TOOL.to_owned());
         }
-        Self { kind: Kind::Mode, function: RUN, settings, tools }
+        Self { kind: Kind::Mode, version: false, function: RUN, settings, tools }
     }
 
     /// The proof that nothing but Claude's own `compact` answers `/compact`.
@@ -85,6 +87,17 @@ impl Proof {
     /// The proof that a run with an API key signs in with it and nothing else.
     pub(crate) fn api_key(argv: &[OsString]) -> Self {
         Self { kind: Kind::Key, ..Self::local_only(argv) }
+    }
+
+    /// The same proof of a version: an account that cannot show being closed
+    /// says nothing about the version, so its parts only count as missing.
+    pub(crate) fn of_a_version(self) -> Self {
+        Self { version: true, ..self }
+    }
+
+    /// A part that depends on the account.
+    fn of_the_account(&self, met: Option<bool>) -> Option<bool> {
+        met.filter(|met| *met || !self.version)
     }
 
     /// Whether the proof is of an API key alone.
@@ -118,16 +131,33 @@ impl Proof {
 
     /// The failure of anything that says the run is not closed.
     pub(crate) fn refuse(&self, rule: &str) -> Failure {
+        self.unmet(rule).contradicting()
+    }
+
+    /// The refusal of a rule, in the words of what is proven.
+    fn unmet(&self, rule: &str) -> Failure {
         match self.kind {
             Kind::Key => api_key::mismatch(),
             Kind::Compact { mode: false, .. } => compact::refused(rule),
             _ => refused(self.function, rule),
         }
-        .contradicting()
     }
 
     fn require(&self, met: bool, rule: &str) -> Result<(), Failure> {
         if met { Ok(()) } else { Err(self.refuse(rule)) }
+    }
+
+    /// Decide a reply after all its parts were read, each one shown, missing
+    /// (`None`) or contradicted: a contradiction wins over whatever is missing.
+    /// A missing part refuses too, but says nothing against being closed.
+    fn verdict(&self, parts: &[(Option<bool>, &str)]) -> Result<(), Failure> {
+        if let Some((_, rule)) = parts.iter().find(|(met, _)| *met == Some(false)) {
+            return Err(self.refuse(rule));
+        }
+        match parts.iter().find(|(met, _)| met.is_none()) {
+            Some((_, rule)) => Err(self.unmet(rule)),
+            None => Ok(()),
+        }
     }
 
     /// Claude reports the life of every queued command. A proven run queues one,
@@ -147,26 +177,34 @@ impl Proof {
         if self.is_of_a_key() {
             return self.require(api_key::account_names_the_key(&reply["account"]), "");
         }
+        let mut parts = Vec::new();
         if self.holds_to_the_mode() {
-            self.require(
-                reply["remote_control_available"] == false,
-                "Claude did not report remote control as unavailable",
-            )?;
-            self.require(
-                personal_subscription(&reply["account"]),
-                "Claude did not report a personal subscription sign-in",
-            )?;
+            parts.extend([
+                (
+                    member(reply, "remote_control_available").map(|available| *available == false),
+                    "Claude did not report remote control as unavailable",
+                ),
+                (
+                    self.of_the_account(personal_account(reply)),
+                    "Claude did not report a personal subscription sign-in",
+                ),
+            ]);
         }
-        let commands = match &self.kind {
-            Kind::Compact { own, .. } => self.only_own_commands(&reply["commands"], own),
-            _ => empty_list(&reply["commands"]),
+        let own_agents = |agents: &Value| {
+            agents.as_array().is_some_and(|agents| agents.iter().all(built_in))
         };
-        self.require(
-            commands
-                && reply.get("skills").is_none_or(empty_list)
-                && reply["agents"].as_array().is_some_and(|agents| agents.iter().all(built_in)),
-            "Claude loaded commands, skills or agents of its own setup",
-        )
+        let commands = member(reply, "commands").map(|commands| match &self.kind {
+            Kind::Compact { own, .. } => self.only_own_commands(commands, own),
+            _ => empty_list(commands),
+        });
+        let own = "Claude loaded commands, skills or agents of its own setup";
+        parts.extend([
+            (commands, own),
+            // Optional: only an absent member or an empty list.
+            (Some(reply.get("skills").is_none_or(empty_list)), own),
+            (member(reply, "agents").map(own_agents), own),
+        ]);
+        self.verdict(&parts)
     }
 
     /// Every command is the CLI's own and one of them alone answers to
@@ -190,36 +228,69 @@ impl Proof {
     /// Check the reply to `get_settings`. A managed source may stand next to
     /// the flag settings if it passes the check made before the start.
     pub(crate) fn settings(&self, reply: &Value) -> Result<(), Failure> {
-        let flags = json!({"source": "flagSettings", "settings": self.settings});
-        let managed = match reply["sources"].as_array().map(Vec::as_slice) {
-            Some([first]) if *first == flags => Map::new(),
-            Some([first, second])
-                if self.holds_to_the_mode() && *first == flags && second["source"] == "policySettings" => {
-                second["settings"].as_object().filter(|settings| judged(settings)).cloned()
-                    .ok_or_else(|| self.refuse("a managed settings source sets more than local calls allow"))?
+        let (mut parts, managed) = self.sources(reply);
+        let effective = member(reply, "effective").and_then(|effective| match managed {
+            Some(managed) => Some(*effective == Value::Object(in_force(&self.settings, managed))),
+            // What a managed source adds is unknown, what it may add is not.
+            // Without the mode it may add nothing.
+            None if self.holds_to_the_mode() => {
+                (!may_be_in_force(&self.settings, effective)).then_some(false)
             }
-            _ => return Err(self.refuse("another settings source is in force")),
-        };
-        self.require(
-            reply["effective"] == Value::Object(in_force(&self.settings, managed)),
-            "a required setting is not in force",
-        )?;
-        if !self.holds_to_the_mode() {
-            return Ok(());
+            None => (effective.as_object() != Some(&self.settings)).then_some(false),
+        });
+        parts.push((effective, "a required setting is not in force"));
+        if self.holds_to_the_mode() {
+            parts.extend([
+                (
+                    member(reply, "remote_control_policy_lock_reason")
+                        .map(|why| why.as_str().is_some_and(|why| !why.is_empty())),
+                    "remote control is not locked",
+                ),
+                (
+                    // Whether an organization serves settings depends on the account.
+                    self.of_the_account(
+                        member(reply, "served_settings_state").map(|state| *state == "ineligible"),
+                    ),
+                    "organization settings may apply to this account",
+                ),
+            ]);
         }
-        self.require(
-            reply["remote_control_policy_lock_reason"].as_str().is_some_and(|why| !why.is_empty()),
-            "remote control is not locked",
-        )?;
-        self.require(
-            reply["served_settings_state"] == "ineligible",
-            "organization settings may apply to this account",
-        )
+        self.verdict(&parts)
+    }
+
+    /// The parts of `sources`, and what a managed source adds if that is known.
+    fn sources(&self, reply: &Value) -> (Vec<(Option<bool>, &'static str)>, Option<Map<String, Value>>) {
+        const OTHER: &str = "another settings source is in force";
+        const MANAGED: &str = "a managed settings source sets more than local calls allow";
+        let Some(sources) = member(reply, "sources") else {
+            return (vec![(None, "Claude did not name its settings sources")], None);
+        };
+        let (flags, policy) = match sources.as_array().map(Vec::as_slice) {
+            Some([flags]) => (flags, None),
+            // A managed record is judged only with the mode.
+            Some([flags, policy]) if self.holds_to_the_mode() => (flags, Some(policy)),
+            _ => return (vec![(Some(false), OTHER)], None),
+        };
+        // The flag record holds its name and the settings, nothing else.
+        let only_ours = flags.as_object().is_some_and(|record| {
+            record.keys().all(|name| name == "source" || name == "settings")
+        });
+        let ours = source(flags, "flagSettings", |settings| settings.as_object() == Some(&self.settings));
+        let mut parts = vec![(if only_ours { ours } else { Some(false) }, OTHER)];
+        let Some(policy) = policy else {
+            let known = parts[0].0 == Some(true);
+            return (parts, known.then(Map::new));
+        };
+        let allowed = |settings: &Value| settings.as_object().is_some_and(judged);
+        let named = policy["source"] == "policySettings";
+        parts.push((source(policy, "policySettings", allowed), if named { MANAGED } else { OTHER }));
+        let managed = policy["settings"].as_object().filter(|_| parts[1].0 == Some(true)).cloned();
+        (parts, managed)
     }
 
     /// Check the reply to `mcp_status` of a run without app servers.
     pub(crate) fn no_servers(&self, reply: &Value) -> Result<(), Failure> {
-        self.require(empty_list(&reply["mcpServers"]), "an MCP server is loaded")
+        self.verdict(&[(member(reply, "mcpServers").map(empty_list), "an MCP server is loaded")])
     }
 
     /// Check a `system/init` record, the first report after the prompt.
@@ -282,16 +353,68 @@ fn flag_settings(argv: &[OsString]) -> Map<String, Value> {
 /// status check before the start admits only Pro and Max by their fixed names.
 /// What protects a run whose account changed in between is the proof's
 /// `served_settings_state == "ineligible"`.
-fn personal_subscription(account: &Value) -> bool {
-    let plan = account["subscriptionType"].as_str().filter(|plan| !plan.is_empty());
+///
+/// None when the reply leaves out what would name the account and says nothing
+/// against a personal one.
+fn personal_account(initialize: &Value) -> Option<bool> {
+    let account = member(initialize, "account")?;
+    if !account.is_object() {
+        return Some(false);
+    }
     let organization = |plan: &str| {
         let plan = plan.to_ascii_lowercase();
         ["team", "enterprise", "business"].iter().any(|kind| plan.contains(kind))
     };
-    account["apiProvider"] == "firstParty"
-        && account.get("apiKeySource").is_none()
-        && account.get("tokenSource").is_none()
-        && plan.is_some_and(|plan| !organization(plan))
+    all_shown([
+        member(account, "apiProvider").map(|provider| *provider == "firstParty"),
+        Some(account.get("apiKeySource").is_none() && account.get("tokenSource").is_none()),
+        member(account, "subscriptionType")
+            .map(|plan| plan.as_str().is_some_and(|plan| !plan.is_empty() && !organization(plan))),
+    ])
+}
+
+/// A member that is there. `null` says no more than a missing one.
+fn member<'a>(reply: &'a Value, name: &str) -> Option<&'a Value> {
+    reply.get(name).filter(|value| !value.is_null())
+}
+
+/// A record of `sources`: one named otherwise contradicts, one without its
+/// settings shows nothing.
+fn source(record: &Value, name: &str, allowed: impl FnOnce(&Value) -> bool) -> Option<bool> {
+    if record["source"] != name {
+        return Some(false);
+    }
+    member(record, "settings").map(allowed)
+}
+
+/// Whether these effective settings can be the flag settings with what some
+/// managed source may add.
+fn may_be_in_force(flags: &Map<String, Value>, effective: &Value) -> bool {
+    let Some(effective) = effective.as_object() else { return false };
+    let added: Map<String, Value> = effective
+        .iter()
+        .filter_map(|(name, value)| {
+            let beyond = match (flags.get(name), value) {
+                (Some(ours), value) if ours == value => return None,
+                (Some(Value::Object(ours)), Value::Object(theirs)) => Value::Object(
+                    theirs.iter().filter(|(name, value)| ours.get(*name) != Some(*value))
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                ),
+                _ => value.clone(),
+            };
+            Some((name.clone(), beyond))
+        })
+        .collect();
+    judged(&added) && in_force(flags, added) == *effective
+}
+
+/// One contradiction decides; otherwise every part has to be there.
+fn all_shown(parts: [Option<bool>; 3]) -> Option<bool> {
+    if parts.contains(&Some(false)) {
+        return Some(false);
+    }
+    parts.into_iter().collect::<Option<Vec<_>>>().map(|_| true)
 }
 
 /// The flag settings with what the judged managed source adds.

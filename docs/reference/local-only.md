@@ -53,10 +53,13 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Claude `prompt_only` and `workspace_read` runs, resume and [`compact()`](requests.md#compact-a-restricted-chat) of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
 | Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, output schema, run usage and usage guard |
 | Codex `workspace_read` and app tools, reports, answer deltas, turn limits, `compact()` | Refused |
-| Claude and Codex status, usage and model reading, sign-out, sign-in by code (`code` for Claude, `device` for Codex) | Offered |
+| Claude and Codex status, usage and model reading, sign-out | Offered |
+| Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
+| Claude update check and update, Codex update check | Offered, see [Updates](#updates) |
+| Codex update | Refused: the Codex update is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
-| Workspace trust changes, CLI install and update, other sign-in methods | Refused |
+| Workspace trust changes, CLI install, other sign-in methods | Refused |
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
@@ -98,6 +101,55 @@ Before the thread opens, Codex reports the account folder it uses, its configura
 - A system proxy of the computer and `HTTPS_PROXY` keep working.
 - The App Server that performs an account call reports first that it has no managed requirements. An account call has no proof of settings and features.
 
+## Sign-in
+
+Every Claude sign-in starts the CLI with the switches of the mode, after the same check of the managed settings and of the cached organization settings.
+
+The browser that a sign-in opens is your own program. The library neither checks it nor what it sends.
+
+## Updates
+
+`check_cli_update("claude")` and `update_cli("claude")` work in the mode, and so does
+`check_cli_update("codex")`. `update_cli("codex")` is refused.
+
+### Codex check
+
+- It starts no updater. The only start of the CLI is `--version`, after the same look for a
+  managed Codex configuration and a `.env` in the account folder as a run.
+- No switch of the mode is asked of the CLI, so a Codex that is too old for a run can be checked.
+- The release source is read as for every check, with the host's proxy variables.
+
+### Claude
+
+The rest of this section is about Claude.
+
+- The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
+- Every start of the CLI uses an empty Anthropic profile, as runs do.
+- The version and help probes of the mode read no settings source either. A version that does not
+  know that option is refused, and after an update it is `unfit`.
+- From the plan check to the end of the proof, the update holds the account's sign-in claim. A
+  sign-in or sign-out of this library gets `auth_busy` then, and an update gets it during one.
+- The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
+- Before the updater starts, the account and plan are read as for a run. A plan the mode does not
+  offer, or one that cannot be told, gives `local_only_refused`. Signed out is allowed.
+- The reason: organization settings may reach a process that starts signed in. Whether the updater
+  fetches them is not measured.
+- The update channel and the minimum version still apply. The library reads them from the person's `settings.json` and passes them on. A value it cannot read refuses the call, and so does a managed source that sets either.
+- `DISABLE_UPDATES` in the person's `env`, in a managed `env` or in the environment of the call
+  reaches the updater, as without the mode, and `check_cli_update` says
+  `updates_disabled` in `reason`.
+- A managed source may set `DISABLE_UPDATES` only to `1`, `true`, `yes` or `on`. Any other value
+  refuses the call.
+- The person's `DISABLE_AUTOUPDATER` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` are not
+  inherited. The closed environment sets the second itself. Both stop only background updates.
+- The person's settings are not changed.
+- An app whose SDK cannot read [the check of the new version](installers.md#check-of-the-new-version) is refused for an update.
+- After an update the new version has to show, without a prompt, that it is closed: its setup, its settings and its MCP servers. A contradiction gives `check.status` `unfit`, anything else that stops the proof gives `unproven`. No model is called.
+- That proof starts a process only where a Pro or Max plan is signed in. Otherwise, signed out included, the status is `unproven`.
+- A refusal that comes after the updater ran names the version from before in `before`.
+
+This has not been shown with a signed-in account: that the updater and the processes it starts stay closed during a real update.
+
 ## Resume
 
 The mode resumes only a chat that it started itself. When a persistent run in the mode succeeds, the core keeps an entry beside its session claims: provider, account folder, workspace, permissions and session ID, never any content.
@@ -131,6 +183,7 @@ The entry keeps foreign sessions out. It is no protection against code that runs
 - A write by the same user between such a check and the CLI's own read is not detected, so a program of that user can still put a `.env` there.
 - Account calls (status, usage, models, sign-out, sign-in) have the check before the start, but not the proof that a run gives before its prompt.
 - A report that contradicts the proof fails the run and keeps no entry. The entry goes the moment the report is read. If it cannot be removed it is emptied and resumes nothing.
+- A reply that only leaves out a part of the proof fails the run too, but says nothing against the chat: its entry stays.
 - If it can be neither removed nor emptied, the run says that it could not be taken back.
 - A run succeeds, and keeps an entry, only when both outputs of the CLI were read to their end.
 - An answer of Codex about the turn before the prompt was written is a contradiction.

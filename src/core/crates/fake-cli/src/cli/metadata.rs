@@ -41,6 +41,11 @@ pub(crate) fn version(scenario: &Value) -> Outcome {
         // Longer than any metadata deadline; cleanup ends the process.
         thread::sleep(Duration::from_secs(60));
     }
+    // A version that does not know an option it is asked with, as the CLI says it.
+    if let Some(option) = scenario.pointer("/version/unknown_option").and_then(Value::as_str) {
+        eprintln!("error: unknown option '{option}'");
+        return Ok(1);
+    }
     match scenario.get("version").and_then(Value::as_str) {
         Some(text) => {
             write_bytes(&mut io::stdout(), format!("{text}\n").as_bytes(), None);
@@ -70,6 +75,9 @@ pub(crate) fn help(context: &Context, scenario: &Value, args: &[String]) -> Outc
     // "Local calls only" puts its settings before the probed command.
     if scope.first() == Some(&"--settings") {
         scope.drain(..scope.len().min(2));
+        while matches!(scope.first(), Some(&("--restricted" | "--setting-sources="))) {
+            scope.remove(0);
+        }
     }
     if scope.len() > 1
         && let Some(before) = field("nested_before")

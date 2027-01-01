@@ -32,10 +32,12 @@ mod request;
 
 use admission::new_admission;
 use execute::execute;
+pub(crate) use probe::base_launches;
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use inventory::provider_info_for;
 pub(crate) use inventory::inventory;
 pub(crate) use inventory::failed_inventory;
+pub(crate) use inventory::probe_environment;
 pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 #[cfg(test)]

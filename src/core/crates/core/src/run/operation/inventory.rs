@@ -1,7 +1,7 @@
 //! The provider inventory: one entry per provider, with what its probes found.
 
 use crate::account::auth::{AuthSource, Window};
-use crate::account::host_auth::probe_routes;
+use crate::account::host_auth::{Method, probe_routes};
 use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::HelpCache;
 use crate::providers::{Provider, claude_session};
@@ -239,7 +239,7 @@ async fn provider_info_with_models(
 }
 
 /// The bound folder's environment, restricted in "local only".
-fn probe_environment(
+pub(crate) fn probe_environment(
     folder: &crate::account::folder::Binding,
     profiles: Option<&ProfileDirectory>,
     provider: Provider,
@@ -344,13 +344,13 @@ async fn admitted_entry(
 ) -> ProviderInfo {
     let extra_arguments = executable.is_some_and(|words| words.len() > 1);
     let offered = |asked| check(local_only, provider, asked);
-    // The sign-in that the facts of this operation would start, by code or not.
-    let by_code = match operation {
-        Some("auth_with_gui") => Some(false),
-        Some("auth_sign_in_probe") => Some(true),
+    // The sign-in that the facts of this operation would start.
+    let sign_in = match operation {
+        Some("auth_with_gui") => Some(Method::Gui),
+        Some("auth_sign_in_probe") => Some(Method::by_code(provider)),
         _ => None,
     };
-    let first = if by_code.is_some() || operation == Some("auth") {
+    let first = if sign_in.is_some() || operation == Some("auth") {
         Operation::Probe { extra_arguments }
     } else {
         Operation::Run(Route {
@@ -360,8 +360,8 @@ async fn admitted_entry(
         })
     };
     let refused = offered(first).err();
-    let no_sign_in = by_code.is_some_and(|by_code| {
-        offered(Operation::SignIn { by_code, extra_arguments }).is_err()
+    let no_sign_in = sign_in.is_some_and(|method| {
+        offered(Operation::SignIn { method: Some(method), extra_arguments }).is_err()
     });
     let mut info = match refused {
         Some(failure) => {

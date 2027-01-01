@@ -174,6 +174,8 @@ def tables() -> dict:
         if turn_id is not None:
             name = "NULL_TURN_KINDS" if turn_id.get("type") == "null" else "REQUIRED_TURN_KINDS"
             result[name] = values(rule["if"]["properties"]["kind"])
+    check = load("cli-update")["$defs"]["version_check"]
+    result["CHECK_DIAGNOSTICS"] = dict.fromkeys(values(check["if"]["properties"]["status"]), check["then"]["required"])
     tool_data = session_event["x-tool-data"]
     result["TOOL_DATA_BYTES"] = tool_data["limit_bytes"]
     result["TOOL_DATA_FIELDS"] = tool_data["fields"]
@@ -185,9 +187,7 @@ def tables() -> dict:
         shape["properties"]["providers"] for shape in load("finished")["oneOf"]
         if "providers" in shape["properties"]
     )
-    result["INVENTORY_PROVIDERS"] = tuple(
-        entry["properties"]["provider"]["const"] for entry in inventory["prefixItems"]
-    )
+    result["INVENTORY_PROVIDERS"] = tuple(entry["properties"]["provider"]["const"] for entry in inventory["prefixItems"])
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
     for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits", "buffered_events", "buffered_usage_events", "watchdog_seconds", "session_handshake_seconds"):
         result[name.upper()] = runner[name]

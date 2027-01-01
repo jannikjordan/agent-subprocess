@@ -96,6 +96,13 @@ impl Method {
         }
     }
 
+    /// The way behind a feature name of the status table.
+    pub(crate) fn of_feature(name: &str) -> Option<Self> {
+        [Self::Browser, Self::Device, Self::Gui, Self::Terminal, Self::Code]
+            .into_iter()
+            .find(|method| method.feature() == name)
+    }
+
     /// The feature name of this way in the status table.
     pub(crate) fn feature(self) -> &'static str {
         match self {

@@ -6,7 +6,7 @@
 
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
-use crate::providers::{Launch, Provider, local_only_arguments, restrict_environment};
+use crate::providers::{Launch, Provider, local_only_account_arguments, restrict_environment, unknown_probe_option};
 use crate::system::process::{CHILD_ENVIRONMENT, restricted_environment};
 use crate::account::local_only::{admit_start, codex_start};
 use crate::system::policy::LocalOnly;
@@ -195,6 +195,8 @@ pub struct Installation<'a> {
     pub argv: Vec<OsString>,
     /// Why the candidate is unsupported, None when it is compatible.
     pub problem: Option<String>,
+    /// The last problem was help that could not be read, not a missing part.
+    pub(crate) unread_help: bool,
     provider: Provider,
     cwd: &'a Path,
     stop: &'a Stop,
@@ -217,6 +219,7 @@ impl<'a> Installation<'a> {
             argv,
             // Incompatible until checked.
             problem: Some("The CLI was not checked.".to_owned()),
+            unread_help: false,
             provider,
             cwd,
             stop,
@@ -255,6 +258,7 @@ impl<'a> Installation<'a> {
             let scope = required.scope;
             let probe = self.help.probe(&self.argv, scope);
             let Some(help) = probe.get_or_try_init(|| self.read_help(scope)).await? else {
+                self.unread_help = true;
                 return Ok(Some("The CLI did not report readable help.".to_owned()));
             };
             if required
@@ -319,6 +323,16 @@ impl<'a> Installation<'a> {
             provider: self.provider,
             output: self.probe_version(VersionPolicy::Optional).await?,
         })
+    }
+
+    /// The version of a binary that started and ended. One that could not be
+    /// asked, or ran out of the probe's time, is an error.
+    pub(crate) async fn start_version(&self) -> Result<Option<String>> {
+        let args = ["--version".to_owned()];
+        let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
+        let output = self.capture(&args, MAX_VERSION_BYTES, deadline).await?;
+        let output = output.unwrap_or_default();
+        Ok(inventory_version(self.provider, &output).map(str::to_owned))
     }
 
     /// Keep auth metadata and qualification tied to one required version probe.
@@ -496,7 +510,15 @@ impl<'a> Installation<'a> {
         }
         match self.capture_probe(args, limit, deadline).await {
             Ok((Exit { code: 0, .. }, output)) => Ok(Some(output)),
-            Ok(_) => Ok(None),
+            Ok((exit, _)) => {
+                let option = unknown_probe_option(self.provider, &exit.stderr);
+                match option.filter(|_| self.local_only.is_on()) {
+                    Some(option) => {
+                        Err(crate::rules::local_only::unknown_option("Claude Code", option).into())
+                    }
+                    None => Ok(None),
+                }
+            }
             // Oversized or unreadable output rejects the candidate only.
             Err(Error::Fail(failure))
                 if matches!(failure.code, "unsupported_setting" | "protocol_error")
@@ -517,7 +539,7 @@ impl<'a> Installation<'a> {
         let (gate, switches) = match self.provider {
             Provider::Claude => (
                 admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
-                local_only_arguments(self.local_only),
+                local_only_account_arguments(self.local_only),
             ),
             Provider::Codex => (codex_start(self.local_only), Vec::new()),
         };
@@ -559,6 +581,27 @@ impl<'a> Installation<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_start_that_ended_counts_as_one_without_a_version() {
+        let root = crate::system::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::system::process::stop_channel();
+        let asked = async |remaining: u64, answer: fn() -> Result<Option<Vec<u8>>>| {
+            let deadline = Instant::now() + Duration::from_secs(remaining);
+            let argv = vec!["fake".into()];
+            let cache = HelpCache::default();
+            let installation =
+                Installation::new(Provider::Codex, argv, root.path(), &stop, deadline, cache);
+            let capture: Box<dyn Fn(Instant) -> Result<Option<Vec<u8>>>> = Box::new(move |_| answer());
+            VERSION_CAPTURE.scope(capture, installation.start_version()).await
+        };
+        let timeout = || Err(Failure::timeout().into());
+        assert_eq!(asked(60, timeout).await.unwrap_err().code(), Some("timeout"), "the probe's own time");
+        assert_eq!(asked(1, timeout).await.unwrap_err().code(), Some("timeout"));
+        let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        assert!(asked(60, refused).await.is_err(), "a refused start says nothing about the binary");
+        assert_eq!(asked(60, || Ok(None)).await.unwrap(), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn version_probe_policy_and_failed_cache() {

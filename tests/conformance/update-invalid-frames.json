@@ -31,5 +31,9 @@
   {"outcome": "error", "error": {"code": "cancelled", "message": "Outcome."}},
   {"outcome": "error", "error": {"code": "invalid_request", "message": "Outcome.", "reason": "custom_executable"}},
   {"action": "check", "outcome": "error", "error": {"code": "installer_unavailable", "message": "Outcome.", "reason": "custom_executable"}, "remedy": "update_override", "setup_url": "https://code.claude.com/docs/en/setup"},
-  {"action": "check", "outcome": "checked", "installed": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "available_version": "000000000000000000000000000000001.2.4", "update_available": true}
+  {"action": "check", "outcome": "checked", "installed": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "available_version": "000000000000000000000000000000001.2.4", "update_available": true},
+  {"action": "update", "outcome": "updated", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "check": {"status": "ok"}},
+  {"action": "update", "outcome": "updated", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "after": {"executable": "/opt/codex", "version": "codex-cli 1.2.4"}, "check": {"status": "unfit"}},
+  {"action": "update", "outcome": "updated", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "after": {"executable": "/opt/codex", "version": "codex-cli 1.2.4"}, "check": {"status": "works"}},
+  {"action": "check", "outcome": "checked", "installed": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "available_version": "1.2.4", "update_available": true, "check": {"status": "ok"}}
 ]

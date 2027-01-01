@@ -2,6 +2,7 @@
 //! It is asked before anything is started. A route that is not listed is
 //! refused.
 
+use crate::account::host_auth::Method;
 use super::refused;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
@@ -20,10 +21,12 @@ pub(crate) enum Operation {
     Usage { extra_arguments: bool },
     /// Model catalog reading.
     Models { extra_arguments: bool },
-    SignIn { by_code: bool, extra_arguments: bool },
+    SignIn { method: Option<Method>, extra_arguments: bool },
     SignOut { extra_arguments: bool },
     Trust,
     Install,
+    /// Reads the installed and the available version; no updater starts.
+    UpdateCheck,
     Update,
 }
 
@@ -82,7 +85,9 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
         Operation::Chat => Some(("An interactive chat", "it loads the user's setup")),
         Operation::Trust => Some(("A workspace trust change", "the mode does not change the CLI setup")),
         Operation::Install => Some(("Installing a CLI", "the administrator installs the programs")),
-        Operation::Update => Some(("Updating a CLI", "the administrator updates the programs")),
+        // Its version probe passes the start gate and its request is closed.
+        Operation::UpdateCheck => None,
+        Operation::Update => named("Updating a CLI", update_rule(provider)),
         Operation::Run(route) => named(
             "This run",
             route_rule(route).or_else(|| provider_rule(provider, route)),
@@ -96,11 +101,9 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
         Operation::Models { extra_arguments } => {
             named("Reading the models", executable_rule(extra_arguments))
         }
-        Operation::SignIn { by_code, extra_arguments } => named(
+        Operation::SignIn { method, extra_arguments } => named(
             "This sign-in",
-            (!by_code)
-                .then_some("only sign-in by code is offered")
-                .or_else(|| executable_rule(extra_arguments)),
+            sign_in_rule(provider, method).or_else(|| executable_rule(extra_arguments)),
         ),
         Operation::SignOut { extra_arguments } => {
             named("Sign-out", executable_rule(extra_arguments))
@@ -121,6 +124,26 @@ fn provider_rule(provider: Provider, route: Route) -> Option<&'static str> {
         _ if route.answer_deltas => Some("answer deltas are not qualified for Codex"),
         _ if route.turn_limit => Some("a turn limit is not qualified for Codex"),
         _ => None,
+    }
+}
+
+/// An update has its own entry: a provider whose runs the mode offers is not
+/// by that shown to update closed.
+fn update_rule(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Codex => Some("the Codex update is not qualified for the mode yet"),
+        Provider::Claude => None,
+    }
+}
+
+/// Claude runs every one of its sign-ins with the switches of the mode. Codex
+/// has the one by code.
+fn sign_in_rule(provider: Provider, method: Option<Method>) -> Option<&'static str> {
+    match provider {
+        Provider::Claude => (!matches!(method, Some(Method::Code | Method::Gui | Method::Terminal)))
+            .then_some("only sign-in by code, in a window or in a terminal is offered"),
+        Provider::Codex => (method != Some(Method::by_code(provider)))
+            .then_some("only sign-in by code is offered"),
     }
 }
 

@@ -1,0 +1,114 @@
+//! Whether an installed version starts and fits the library. It is a check
+//! before the first prompt: nothing is sent to a model.
+
+use crate::base::failure::{Error, Failure, os_failure};
+use crate::install::compat::{HelpCache, Installation};
+use crate::providers::claude_session::closed_check;
+use crate::system::process::command;
+use crate::providers::Provider;
+use crate::run::operation::{base_launches, probe_directory};
+use crate::system::policy::LocalOnly;
+use crate::system::process::Stop;
+use serde::Serialize;
+use std::path::Path;
+use tokio::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Status {
+    Ok,
+    /// The version cannot be used with this library.
+    Unfit,
+    /// Nothing speaks against the version, but it could not be checked.
+    Unproven,
+}
+
+/// The limit of `message` in the result schemas.
+const MAX_MESSAGE: usize = 256;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Check {
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl Check {
+    fn new(status: Status, code: &'static str, message: impl Into<String>) -> Self {
+        let message: String = message.into().chars().take(MAX_MESSAGE).collect();
+        Self { status, code: Some(code), message: Some(message) }
+    }
+
+    pub(crate) fn unfit(failure: &Failure) -> Self {
+        Self::new(Status::Unfit, failure.code, failure.message.clone())
+    }
+
+    fn ok() -> Self {
+        Self { status: Status::Ok, code: None, message: None }
+    }
+
+    pub(crate) fn unproven(failure: &Failure) -> Self {
+        Self::new(Status::Unproven, failure.code, failure.message.clone())
+    }
+
+    /// The launcher is gone or reaches no file.
+    pub(crate) fn gone() -> Self {
+        Self::new(Status::Unfit, "cli_missing", "The update left no executable behind.")
+    }
+
+    /// Neither version starts, so something else than the version is in the way.
+    pub(crate) fn nothing_starts() -> Self {
+        let message = "Neither the new version nor the one before it started.";
+        Self::new(Status::Unproven, "provider_error", message)
+    }
+
+    /// Two probes under the conditions of the old version got no version.
+    pub(crate) fn no_start() -> Self {
+        let message = "The new version did not start or reported no version.";
+        Self::new(Status::Unfit, "provider_error", message)
+    }
+}
+
+/// Whether `binary` declares every option the library launches it with and, for
+/// Claude with local calls only, shows without a prompt that it is closed. Only
+/// a missing option or a contradicted proof is `unfit`. Help that cannot be read, a refused start, a full
+/// disk, a stop, the deadline or the account say nothing about the version. Only
+/// an unsafe cleanup is an error.
+pub(crate) async fn fits(
+    provider: Provider,
+    binary: &Path,
+    local_only: LocalOnly,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Check, Failure> {
+    let folder = match probe_directory(provider) {
+        Ok(folder) => folder,
+        Err(error) => return Ok(Check::unproven(&os_failure(&error))),
+    };
+    let cwd = folder.path();
+    let probed = async {
+        let (account, run) = base_launches(provider, cwd, local_only)?;
+        let argv = vec![binary.as_os_str().into()];
+        let cache = HelpCache::default();
+        let mut installation = Installation::new(provider, argv, cwd, stop, deadline, cache)
+            .local_only(local_only);
+        if let Some(problem) = installation.missing(&[&account, &run]).await? {
+            return Ok(Some((problem, installation.unread_help)));
+        }
+        if provider == Provider::Claude && local_only.is_on() {
+            let argv = command(&[binary.as_os_str().into()], run.argv());
+            closed_check::shows_closed(binary, &argv, cwd, local_only, stop, deadline).await?;
+        }
+        Ok::<_, Error>(None)
+    };
+    Ok(match probed.await.map_err(Error::into_failure) {
+        Ok(None) => Check::ok(),
+        Ok(Some((problem, false))) => Check::new(Status::Unfit, "unsupported_setting", problem),
+        Ok(Some((problem, true))) => Check::new(Status::Unproven, "provider_error", problem),
+        Err(failure) if failure.code == "auth_cleanup_unsafe" => return Err(failure),
+        Err(failure) if failure.contradicts_the_proof() => Check::unfit(&failure),
+        Err(failure) => Check::unproven(&failure),
+    })
+}

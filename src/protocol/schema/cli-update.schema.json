@@ -13,9 +13,24 @@
     "provider": {"$ref": "common.schema.json#/$defs/provider"},
     "action": {"enum": ["check", "update"]},
     "deadline_seconds": {"type": "number", "exclusiveMinimum": 0},
-    "custom_executable": {"type": "boolean"}
+    "custom_executable": {"type": "boolean"},
+    "version_check": {"type": "boolean", "description": "Say in the result of an update whether the new version starts and fits. Requires cli_version_check in hello.features: an older core is never sent it."}
   },
   "$defs": {
+    "version_check": {
+      "description": "Whether the version an update left starts and declares every option the library needs. It is checked before the first prompt and sends none. code and message come with unfit and unproven.",
+      "type": "object",
+      "additionalProperties": false,
+      "x-unique": true, "x-closed": false,
+      "required": ["status"],
+      "properties": {
+        "status": {"enum": ["ok", "unfit", "unproven"]},
+        "code": {"type": "string"},
+        "message": {"$ref": "install-cli.schema.json#/$defs/result/properties/error/properties/message"}
+      },
+      "if": {"properties": {"status": {"enum": ["unfit", "unproven"]}}},
+      "then": {"required": ["code", "message"]}
+    },
     "result": {
       "type": "object",
       "additionalProperties": false,
@@ -32,7 +47,8 @@
         "selected": {"$ref": "install-cli.schema.json#/$defs/artifact"},
         "available_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 32},
         "update_available": {"type": "boolean"},
-        "reason": {"enum": ["update_channel_unknown", "package_managed_installation"]},
+        "reason": {"enum": ["update_channel_unknown", "package_managed_installation", "updates_disabled"]},
+        "check": {"$ref": "#/$defs/version_check"},
         "setup_url": {"$ref": "install-cli.schema.json#/$defs/setup_url", "x-frame": {"type": "string", "minLength": 1, "maxLength": 256}},
         "remedy": {"$ref": "install-cli.schema.json#/$defs/result/properties/remedy"},
         "error": {
@@ -62,6 +78,15 @@
           "properties": {"action": {"const": "check"}, "outcome": {"const": "checked"}},
           "required": ["action", "installed", "available_version", "update_available"],
           "maxProperties": 7
+        },
+        {
+          "properties": {
+            "action": {"const": "check"},
+            "outcome": {"const": "checked"},
+            "reason": {"const": "updates_disabled"}
+          },
+          "required": ["action", "installed", "available_version", "update_available", "reason"],
+          "maxProperties": 8
         },
         {
           "properties": {
@@ -119,7 +144,16 @@
         {
           "properties": {"action": {"const": "update"}, "outcome": {"enum": ["updated", "unchanged"]}},
           "required": ["action", "before", "after"],
-          "maxProperties": 6
+          "propertyNames": {"enum": ["operation_id", "provider", "action", "outcome", "before", "after", "check"]}
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"enum": ["updated", "unchanged"]},
+            "check": {"properties": {"status": {"enum": ["unfit", "unproven"]}}}
+          },
+          "required": ["action", "before", "check"],
+          "propertyNames": {"enum": ["operation_id", "provider", "action", "outcome", "before", "check"]}
         },
         {
           "properties": {
@@ -142,7 +176,8 @@
               "after",
               "remedy",
               "error",
-              "selected"
+              "selected",
+              "check"
             ]
           }
         },
@@ -162,7 +197,8 @@
                     "permission_denied",
                     "provider_error",
                     "installer_verification_failed",
-                    "installer_busy"
+                    "installer_busy",
+                    "auth_busy"
                   ]
                 }
               },
@@ -232,6 +268,15 @@
           },
           "required": ["action", "error"],
           "maxProperties": 5
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"const": "error"},
+            "error": {"properties": {"code": {"const": "local_only_refused"}}, "not": {"required": ["reason"]}}
+          },
+          "required": ["action", "before", "error"],
+          "maxProperties": 6
         },
         {
           "properties": {

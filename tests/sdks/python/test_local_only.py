@@ -101,8 +101,10 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         for provider in PROVIDERS:
             client = self.client()
             results = [await client.auth_status(provider), await client.sign_out(provider)]
-            async with client.start_sign_in(provider, method="code") as attempt:
-                results.append(await attempt.wait())
+            # Codex has no window sign-in; Claude's stops at the settings cached here.
+            for method in ("code", "gui"):
+                async with client.start_sign_in(provider, method=method) as attempt:
+                    results.append(await attempt.wait())
             for result in results:
                 self.assertEqual(result.error.code, CODE, result)
         self.assert_nothing_started()
@@ -157,8 +159,11 @@ class Refused(unittest.IsolatedAsyncioTestCase):
             installed = await client.install_cli(provider)
             checked = await client.check_cli_update(provider)
             updated = await client.update_cli(provider)
-            for result in (installed, checked, updated):
-                self.assertEqual(result.error.code, CODE, result)
+            self.assertEqual(installed.error.code, CODE, installed)
+            # Where the mode offers the action, a custom executable answers as without it.
+            for result, offered in ((checked, True), (updated, provider == "claude")):
+                answered = result.error.reason if offered else result.error.code
+                self.assertEqual(answered, "custom_executable" if offered else CODE, result)
             with self.assertRaises(WorkspaceTrustError) as raised:
                 await client.inspect_workspace_trust(provider, self.folder, maintenance_window=True)
             self.assertEqual(raised.exception.result.code, CODE)

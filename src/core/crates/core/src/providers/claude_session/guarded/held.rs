@@ -64,6 +64,10 @@ impl GuardedTurn {
         }
     }
 
+    fn judges_a_version(&self) -> bool {
+        matches!(self.hold, Some(Hold::Nothing))
+    }
+
     /// What an answer that does not fit the exchange means.
     fn broken(&self) -> Failure {
         self.proof.as_ref().map_or_else(probe_failed, Proof::unproven)
@@ -107,6 +111,12 @@ impl GuardedTurn {
         &mut self,
         on_delivery: impl FnOnce() + Send + 'static,
     ) -> Result<Reply, Failure> {
+        if self.judges_a_version() {
+            // Whatever the CLI says from here on contradicts the proof.
+            self.stage = Stage::Finished;
+            self.delivered.store(true, Ordering::Release);
+            return Ok(Reply::Close);
+        }
         if matches!(self.hold, Some(Hold::Usage(_))) {
             self.sent = Some(Clock::now());
             let request = json!({"subtype":"get_usage","skip_behaviors":true});

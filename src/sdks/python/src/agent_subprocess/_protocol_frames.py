@@ -834,8 +834,18 @@ UPDATE_FINISHED = {
             'available_version': Field(_text(0, 32, pattern='[0-9]+\\.[0-9]+\\.[0-9]+'), required=False, unique=True),
             'update_available': Field(_is_bool, required=False, unique=True),
             'reason': Field(
-                _one_of('update_channel_unknown', 'package_managed_installation'),
+                _one_of('update_channel_unknown', 'package_managed_installation', 'updates_disabled'),
                 required=False,
+                unique=True,
+            ),
+            'check': Field(
+                _is_object,
+                required=False,
+                inner={
+                    'status': Field(_one_of('ok', 'unfit', 'unproven'), unique=True),
+                    'code': Field(_is_str, required=False, unique=True),
+                    'message': Field(_text(1, 256), required=False, unique=True),
+                },
                 unique=True,
             ),
             'setup_url': Field(_text(1, 256), required=False, unique=True),
@@ -861,6 +871,7 @@ UPDATE_FINISHED = {
                             'installer_verification_failed',
                             'installer_selection_mismatch',
                             'installer_busy',
+                            'auth_busy',
                             'installer_execution_failed',
                             'installer_unavailable',
                             'local_only_required',

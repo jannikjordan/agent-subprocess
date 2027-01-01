@@ -78,6 +78,11 @@ pub(super) fn environment(home: &Path) -> Vec<(OsString, OsString)> {
     env
 }
 
+/// The proxies of the host, for a process that gets a closed environment.
+pub(super) fn host_proxies() -> impl Iterator<Item = (OsString, OsString)> {
+    proxies(PROXY_NAMES.iter().step_by(if cfg!(windows) { 2 } else { 1 }))
+}
+
 fn proxies<'a>(
     names: impl Iterator<Item = &'a &'a str>,
 ) -> impl Iterator<Item = (OsString, OsString)> {
@@ -133,11 +138,12 @@ pub(super) fn safe_error(error: Error, fallback: Failure) -> Failure {
     stage_failure(error.into_failure(), fallback)
 }
 
-/// The one precedence rule of a stage: a cancel, a timeout and an unsafe
-/// cleanup keep their code, every other error becomes `fallback`.
+/// The one precedence rule of a stage: a cancel, a timeout, an unsafe cleanup
+/// and a refusal of "local calls only" keep their code, every other error
+/// becomes `fallback`.
 pub(super) fn stage_failure(error: Failure, fallback: Failure) -> Failure {
     match error.code {
-        "cancelled" | "timeout" | "auth_cleanup_unsafe" => error,
+        "cancelled" | "timeout" | "auth_cleanup_unsafe" | "local_only_refused" => error,
         _ => fallback,
     }
 }
@@ -162,16 +168,17 @@ pub(super) async fn bounded<T: Send + 'static>(
 }
 
 /// Run a vendor installer or updater with null stdio in the contained tree.
-/// Only an unsafe cleanup, a cancel or a timeout keep their own code.
+/// `gate` decides about the start.
 pub(super) async fn vendor_command(
     spec: Spec,
-    (stop, deadline, local_only): (&Stop, Instant, LocalOnly),
+    gate: StartGate,
+    (stop, deadline): (&Stop, Instant),
 ) -> Result<(), Failure> {
     #[cfg(target_os = "macos")]
     let progress = process::AuthProgress::QuietObserved;
     #[cfg(not(target_os = "macos"))]
     let progress = process::AuthProgress::Quiet;
-    process::run_auth_command((spec, StartGate::never_in_local_only(local_only, "Installation")), stop, deadline, progress)
+    process::run_auth_command((spec, gate), stop, deadline, progress)
         .await
         .map_err(|error| safe_error(error, failure("installer_execution_failed")))
 }
@@ -280,7 +287,8 @@ impl Context<'_> {
                 interactive: false,
                 records: RecordMode::Text,
                 label,
-            }, StartGate::never_in_local_only(self.local_only, "Installation")),
+            // curl and the hash tool are fixed system tools.
+            }, StartGate::not_a_provider()),
             &mut |record: &[u8]| {
                 if !keep(record)
                     || line.is_some() && argv.get(2).is_some_and(|arg| arg == "--version")
@@ -364,7 +372,8 @@ impl Context<'_> {
                 env: self.env.clone(),
                 label: hook_label!("installer-script"),
             },
-            (self.stop, self.deadline, self.local_only),
+            StartGate::never_in_local_only(self.local_only, "Installation"),
+            (self.stop, self.deadline),
         )
         .await
     }
@@ -509,6 +518,16 @@ impl Destination {
         };
         let digest = ctx.digest(&binary, hook_label!(stage)).await?;
         Ok(Some(Artifact { binary, digest }))
+    }
+
+    /// Whether the launcher reaches `binary` right now, without hashing it.
+    pub(super) fn reaches(&self, binary: &Path) -> bool {
+        self.binary().ok().flatten().as_deref() == Some(binary)
+    }
+
+    /// Whether the launcher is missing or reaches no file.
+    pub(super) fn is_gone(&self) -> bool {
+        fs::metadata(&self.launcher).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
     /// The native binary the launcher reaches inside the root.

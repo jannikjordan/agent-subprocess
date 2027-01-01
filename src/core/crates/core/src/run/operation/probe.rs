@@ -68,19 +68,43 @@ impl<'a> Probe<'a> {
     }
 
     fn base_run(&self, permission: Permission, session: Session<'_>) -> Result<Launch> {
-        Ok(match self.provider {
-            Provider::Codex => {
-                codex_run_launch(permission, None, None, config_path(self.cwd)?, session)
-            }
-            // In "local calls only" the probed launch is the one a run gets.
-            Provider::Claude if self.local_only != LocalOnly::Off => {
-                let mut launch = claude_launch(permission, None, None, "stream-json", session);
-                restrict_launch(&mut launch, self.local_only);
-                launch
-            }
-            Provider::Claude => claude_launch(permission, None, None, "text", session),
-        })
+        base_run(self.provider, self.local_only, self.cwd, permission, session)
     }
+}
+
+fn base_run(
+    provider: Provider,
+    local_only: LocalOnly,
+    cwd: &Path,
+    permission: Permission,
+    session: Session<'_>,
+) -> Result<Launch> {
+    Ok(match provider {
+        Provider::Codex => codex_run_launch(permission, None, None, config_path(cwd)?, session),
+        // In "local calls only" the probed launch is the one a run gets.
+        Provider::Claude if local_only != LocalOnly::Off => {
+            let mut launch = claude_launch(permission, None, None, "stream-json", session);
+            restrict_launch(&mut launch, local_only);
+            launch
+        }
+        Provider::Claude => claude_launch(permission, None, None, "text", session),
+    })
+}
+
+/// The launches every usable installation declares: the account status and a
+/// prompt_only run.
+pub(crate) fn base_launches(
+    provider: Provider,
+    cwd: &Path,
+    local_only: LocalOnly,
+) -> Result<(Launch, Launch)> {
+    let run = base_run(provider, local_only, cwd, Permission::PromptOnly, Session::Ephemeral)?;
+    let mut account = account_launch(provider, cwd, local_only)?;
+    if provider == Provider::Claude {
+        restrict_launch(&mut account, local_only);
+        close_sources(&mut account, local_only);
+    }
+    Ok((account, run))
 }
 
 pub(super) async fn probe_provider(
@@ -98,8 +122,8 @@ pub(super) async fn probe_provider(
     let provider = info.provider;
     let cwd = check.path();
     let probe = Probe { provider, platform, executable, help, cwd, stop, deadline, local_only };
-    // Compatible means: account status and a prompt_only run can launch.
-    let run = probe.base_run(Permission::PromptOnly, Session::Ephemeral)?;
+    // Compatible means that these two can launch.
+    let (account, run) = base_launches(provider, cwd, local_only)?;
     let mut opt_in_runs = Vec::new();
     for opt_in in RunOptIn::ALL {
         let route = RunRoute::new(
@@ -119,11 +143,6 @@ pub(super) async fn probe_provider(
             launch.add_opt_in_option(probe.provider, opt_in);
             opt_in_runs.push((opt_in.name(), launch));
         }
-    }
-    let mut account = account_launch(provider, probe.cwd, probe.local_only)?;
-    if provider == Provider::Claude {
-        restrict_launch(&mut account, local_only);
-        close_sources(&mut account, local_only);
     }
     let (outcome, interactive) = tokio::join!(
         probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),

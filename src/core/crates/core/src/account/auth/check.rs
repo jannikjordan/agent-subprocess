@@ -318,6 +318,19 @@ pub(crate) fn claude_plan_account(plan: &str) -> ClaudeAccount {
     }
 }
 
+/// A signed-out status that nothing else contradicts: only exit code 1 reads
+/// as signed out, and no member may name a plan or an active credential.
+pub(crate) fn require_signed_out(status: &Map<String, Value>) -> std::result::Result<(), Failure> {
+    decode_claude_account(status, 1, true)?;
+    let inactive = |name| {
+        status.get(name).is_none_or(|source| source.is_null() || source == "none")
+    };
+    match inactive("apiKeySource") && inactive("tokenSource") {
+        true => Ok(()),
+        false => Err(unverified()),
+    }
+}
+
 pub(crate) fn decode_claude_account(
     data: &Map<String, Value>,
     code: i32,

@@ -41,6 +41,12 @@ pub(crate) fn unknown_switch(function: &str, switch: &str) -> Failure {
     refused(function, &format!("Codex does not know the switch features.{switch}"))
 }
 
+/// A CLI without an option that keeps the mode's probes closed. It contradicts
+/// that this version can be used.
+pub(crate) fn unknown_option(function: &str, option: &str) -> Failure {
+    refused(function, &format!("this version does not know the option {option}")).contradicting()
+}
+
 /// The application requires the host's policy and the host has not set it.
 pub(crate) fn required() -> Failure {
     Failure::new(

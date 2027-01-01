@@ -84,7 +84,7 @@ fn fixed(error: Error) -> Failure {
             if matches!(
                 failure.code,
                 "cancelled" | "timeout" | "unsupported_setting" | "auth_cleanup_unsafe"
-            ) =>
+            ) || crate::rules::local_only::is_refusal(failure.code) =>
         {
             failure
         }
@@ -259,5 +259,18 @@ pub(crate) async fn hold_contained_fake(
     if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, gate).await {
         stop.wait().await;
         cleanup(&mut child).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_of_local_calls_only_keeps_its_code() {
+        let refusal = crate::rules::local_only::refused("A sign-in", "a source changed");
+        assert_eq!(fixed(refusal.into()).code, "local_only_refused");
+        let other = fixed(Failure::new("protocol_error", "x").into());
+        assert_eq!(other.code, "auth_flow_failed");
     }
 }
