@@ -128,7 +128,7 @@ impl<'a> Connection<'a> {
 
     /// Put this request in force for the open turn and write it. Only its answer
     /// counts. Returns the app tool answers that it withdraws.
-    fn write_stop(&mut self, request: &str) -> Result<Vec<Value>> {
+    pub(super) fn write_stop(&mut self, request: &str) -> Result<Vec<Value>> {
         let turn = self.turn.as_mut().expect("open turn");
         turn.interrupt = Some(request.to_owned());
         turn.interrupt_ack = false;

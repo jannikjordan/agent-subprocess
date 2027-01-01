@@ -303,6 +303,37 @@ async fn a_stop_written_before_the_wait_does_not_end_the_turn_with_it() {
     assert_eq!(written(connection, peer).await, ["interrupt-1", "unassigned-1"]);
 }
 
+/// The library's own stop of a turn it gives up is a stop like the app's:
+/// nothing more is granted, and one that crosses the `init` is repeated.
+#[tokio::test]
+async fn the_stop_of_an_unassigned_turn_grants_nothing_and_is_repeated() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    events.set_test_policy("auto_approve");
+    events.ledger(|ledger| ledger.verified());
+    let (mut connection, peer) = starting(&settings, &events, &store);
+    for subtype in ["task_started", "task_notification"] {
+        connection.receive(background(subtype), false).await.unwrap();
+    }
+    let unnamed = json!({"type":"result", "session_id":ID, "uuid":"whose", "subtype":"success",
+        "is_error":false});
+    connection.receive(unnamed, false).await.unwrap();
+    connection.turns.init_by = Some(Instant::now());
+    connection.expire_attribution().await.unwrap();
+    connection.receive(question("main"), false).await.unwrap();
+    started(&mut connection).await;
+    connection.receive(aborted(), false).await.unwrap();
+    connection.receive(answer("unassigned-1", "success"), false).await.unwrap();
+    assert!(finished(&mut received).is_empty());
+    connection.receive(answer("interrupt-1-again-1", "success"), false).await.unwrap();
+    assert_eq!(finished(&mut received), ["unassigned"]);
+    assert_eq!(
+        written(connection, peer).await,
+        ["unassigned-1", "main:deny", "interrupt-1-again-1"],
+    );
+}
+
 /// The wait for the `init` runs out while the stop still owes its answer.
 #[tokio::test]
 async fn an_init_that_never_comes_leaves_the_turn_open_until_the_stop_is_answered() {

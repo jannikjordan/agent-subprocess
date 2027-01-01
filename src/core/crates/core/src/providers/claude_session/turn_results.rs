@@ -150,7 +150,8 @@ impl Connection<'_> {
             } else if let Some(turn) = open {
                 // A late answer must not reach the next message.
                 let request = format!("unassigned-{turn}");
-                self.send(codec::control(&request, "interrupt"))?;
+                let withdrawn = self.write_stop(&request)?;
+                self.send_all(withdrawn)?;
                 self.turns.failing = Some(Failing {
                     request,
                     by: control_deadline(hook_label!("claude-unassigned")),
@@ -178,6 +179,11 @@ impl Connection<'_> {
             return Err(Failure::new("provider_error", "Claude rejected the interrupt.").into());
         }
         failing.answered = true;
+        if let Some(turn) = &mut self.turn
+            && turn.interrupt.as_deref() == Some(&failing.request)
+        {
+            turn.interrupt_ack = true;
+        }
         self.release_unassigned().await?;
         Ok(true)
     }
