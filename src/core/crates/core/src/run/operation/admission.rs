@@ -10,6 +10,8 @@ use crate::providers::{Provider, Session, claude_session, codex_app_server, vali
 use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
+use crate::install::compat::CODEX_ISOLATED_MINIMUM;
+use crate::rules::evidence::ANSWER_DELTAS;
 use crate::run::image_input;
 use crate::system::claims::StartedChat;
 use crate::system::platform;
@@ -181,6 +183,11 @@ pub(super) async fn admit<'a>(
     {
         installation.require_version(minimum, "Image generation").await
             .map_err(|error| generation_unavailable(error.into_failure()))?;
+    }
+    // Live text and compaction of Codex take the isolated thread. The runs the
+    // mode sends there without them have no floor of their own.
+    if request.provider == Provider::Codex && request.answer_deltas {
+        installation.require_version(CODEX_ISOLATED_MINIMUM, ANSWER_DELTAS).await?;
     }
     if let Some(route) = prepared.image_route {
         installation.require_image_version(route.minimum).await?;

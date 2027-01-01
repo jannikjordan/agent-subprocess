@@ -10,7 +10,9 @@ use crate::providers::claude_session::proof::Proof;
 use crate::system::policy::LocalOnly;
 use crate::account::auth::guard::probe_failed;
 use crate::base::failure::{Error, Failure, Result};
-use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, codex_app_server};
+use crate::providers::{
+    Decoder, EventKind, Provider, Settings, claude_session, close_codex_environment, codex_app_server,
+};
 use crate::run::artifacts::Staging;
 use crate::run::image_input::{self, validator};
 use crate::system::process::{
@@ -299,7 +301,7 @@ pub(super) async fn send_generation(
     checked
 }
 
-/// Run a Codex text turn of "local calls only", in the private folder `probe`.
+/// Run a Codex text turn on the isolated thread, in the private folder `probe`.
 /// Its prompt waits until Codex has reported that everything is closed.
 pub(super) async fn send_local_text(
     run: Run<'_>,
@@ -320,7 +322,16 @@ pub(super) async fn send_local_text(
             state.check_answered_schema(stop, deadline);
             reply
         });
-    let exit = turn.await;
+    // No thread gets a place to run in, a resumed one included. The mode has
+    // this for its whole run.
+    let exit = match run.local_only {
+        LocalOnly::Off => {
+            let mut env = restricted_environment();
+            close_codex_environment(&mut env);
+            CHILD_ENVIRONMENT.scope(env, turn).await
+        }
+        _ => turn.await,
+    };
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     state.resolved_model = held.resolved_model().map(str::to_owned);
     let exit = exit.map_err(|error| {

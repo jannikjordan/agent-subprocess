@@ -19,7 +19,7 @@ pub(crate) fn qualification(
 ) -> Result<HeldTurn<LocalText>, Failure> {
     let chat = Chat::Ephemeral;
     let account_folder = store.bound_path().ok_or_else(unproven)?.to_owned();
-    let run = Run { chat, private, account_folder, environment, output_schema: None };
+    let run = Run { chat, private, account_folder, environment, output_schema: None, live_text: false };
     Ok(HeldTurn::promptless(LocalText { store, ..LocalText::new(run, true) }))
 }
 

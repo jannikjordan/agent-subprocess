@@ -257,7 +257,8 @@ fn expected_inventory_features(provider: &str, run_capable: bool, interactive: &
     let features: Vec<_> = ["output_schema", "reports", "answer_deltas"]
         .into_iter()
         // Only Claude lists reports: Codex inventory cannot establish them without inference.
-        .filter(|feature| *feature != "reports" || provider == "claude")
+        // The Codex fakes are older than the floor of its live text.
+        .filter(|feature| *feature == "output_schema" || provider == "claude")
         .filter(|feature| {
             let condition = json!({"feature":feature,"provider":provider,
                 "permissions":"prompt_only","retention":"ephemeral"});

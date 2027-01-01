@@ -2,6 +2,7 @@
 //! startup, model catalog, thread settings, turn binding, usage and completion.
 //! The route decides what has to be confirmed first and which items it allows.
 
+use super::answer::starts_another;
 use super::adapter::{
     account_changed, account_drift, turn_failure, turn_id, turn_outcome, unexpected_response,
 };
@@ -30,6 +31,10 @@ pub(crate) enum TurnUpdate {
     Rerouted(Option<String>),
     Started,
     Usage(RunUsage),
+    /// Live text of the message that is being written.
+    Delta(String),
+    /// Another message starts, or none counts: the live text is void.
+    Restart,
     Answered(Option<String>),
     Failed(Failure),
 }
@@ -89,6 +94,10 @@ pub(crate) trait Route {
     /// The settings of that request beyond the common ones, and the
     /// instructions that replace Codex's own, if the route has any.
     fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>>;
+    /// Whether the run asked for the answer's text while it is written.
+    fn streams(&self) -> bool {
+        false
+    }
     /// Settings of `turn/start` beyond the prompt.
     fn turn_settings(&self, _params: &mut Value) {}
     /// Whether the opened thread is kept the way the route asked: by default
@@ -207,6 +216,8 @@ pub(crate) struct HeldTurn<R> {
     /// Set by the writer once the prompt is out.
     delivered: Arc<AtomicBool>,
     answer: Option<CodexTurnAnswer>,
+    /// The message whose live text was published last.
+    shown: Option<String>,
     answer_bytes: usize,
     /// A hash of every completed side message.
     side_notes: HashMap<String, u64>,
@@ -239,6 +250,7 @@ impl<R: Route> HeldTurn<R> {
             turn: None,
             delivered: Arc::default(),
             answer: None,
+            shown: None,
             answer_bytes: 0,
             side_notes: HashMap::new(),
             hasher: RandomState::new(),

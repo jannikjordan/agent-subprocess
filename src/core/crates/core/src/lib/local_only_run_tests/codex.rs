@@ -4,7 +4,7 @@
 
 use super::super::codex_image_tests::{THREAD, TURN, answer, notify, respond, turn_ended};
 use super::super::codex_quota_replies;
-use super::routes::{claims, dispatch, launcher, run_frame};
+use super::routes::{claims, dispatch, dispatch_heard, launcher, run_frame};
 use super::*;
 use crate::providers::codex_local_only_settings;
 use crate::run::operation::TEST_KILLED_BEFORE_FINISH;
@@ -18,6 +18,7 @@ const ANSWERED: &str = "Synthetic Codex answer.";
 
 mod dotenv;
 mod proof;
+mod stream;
 
 /// One scripted App Server of a run, part by part.
 struct Server {

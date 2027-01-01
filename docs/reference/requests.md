@@ -19,7 +19,7 @@ Import the public types from `agent_subprocess`. See the
 | `session` | `ephemeral` (default) or `persistent`; other values return `invalid_request` |
 | `resume_session_id` | Lowercase canonical UUID of an earlier persistent run, hidden from `repr` |
 | `output_schema` | Optional mapping for a [validated final object](structured-output.md) |
-| `answer_deltas` | Boolean, default `False`. Set `True` to require [verified native live text](results-and-events.md#answer-deltas) |
+| `answer_deltas` | Boolean, default `False`. Set `True` to require [verified native live text](results-and-events.md#answer-deltas). A restricted Codex run then uses the [isolated thread](results-and-events.md#restricted-codex-runs) |
 | `reports` | Optional `ReportSpec` of `ReportType` [milestones](reports.md) |
 | `auth` | `"subscription"` (default) or `ApiKeyAuth(key)` for a Claude `prompt_only` run. See [API key](api-key.md) |
 | `deadline_seconds` | Positive time limit including startup and core handshake |

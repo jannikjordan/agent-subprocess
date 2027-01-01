@@ -23,12 +23,22 @@ pub(crate) fn check_plan(local_only: LocalOnly, plan: &str) -> std::result::Resu
     Err(refused("Claude", "only a Pro or Max subscription is offered"))
 }
 
+const NOT_OFFERED: &str = " is not available with local calls only: ";
+
 /// A function that "local only" does not offer, and the rule that says so.
 pub(crate) fn refused(function: &str, rule: &str) -> Failure {
-    Failure::new(
-        "local_only_refused",
-        format!("{function} is not available with local calls only: {rule}."),
-    )
+    Failure::new("local_only_refused", format!("{function}{NOT_OFFERED}{rule}."))
+}
+
+/// A refusal of the mode's isolated thread as a run without the mode gets it,
+/// which took that thread for `function`. Every other failure stays.
+pub(crate) fn without_the_mode(failure: Failure, function: &str) -> Failure {
+    match failure.message.split_once(NOT_OFFERED) {
+        Some((_, rule)) if failure.code == "local_only_refused" => Failure::unsupported(format!(
+            "{function} was refused, because it runs on the isolated thread of local calls only: {rule}"
+        )),
+        _ => failure,
+    }
 }
 
 /// Whether `code` is a refusal that these rules worded, which a caller passes on.

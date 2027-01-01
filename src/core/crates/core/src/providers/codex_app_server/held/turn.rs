@@ -52,6 +52,12 @@ impl<R: Route> HeldTurn<R> {
                 publish(TurnUpdate::Started)?;
             }
             "item/started" | "item/completed" => self.item(method, params)?,
+            "item/agentMessage/delta" if self.route.streams() => {
+                if !in_turn {
+                    return Err(other_turn());
+                }
+                self.delta(params, publish)?;
+            }
             "thread/tokenUsage/updated" if in_turn => {
                 let totals = Totals::app_server(params);
                 if let Some(usage) = self.usage.as_mut().and_then(|usage| usage.observe(totals)) {
@@ -66,6 +72,24 @@ impl<R: Route> HeldTurn<R> {
             _ => {}
         }
         Ok(Reply::Nothing)
+    }
+
+    /// Publish the live text of one delta. A new message replaces what is
+    /// shown instead of extending it.
+    fn delta(
+        &mut self,
+        params: &Value,
+        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let finished = self.stage == Stage::Finished;
+        let answer = self.answer.as_ref().ok_or_else(unexpected_response)?;
+        let Some((item, text)) = answer.delta(params, finished)? else {
+            return Ok(());
+        };
+        if starts_another(&mut self.shown, item) {
+            publish(TurnUpdate::Restart)?;
+        }
+        publish(TurnUpdate::Delta(text.to_owned()))
     }
 
     /// Codex still reports a compacted turn as completed, so the item decides.
@@ -160,6 +184,10 @@ impl<R: Route> HeldTurn<R> {
         let text = answer.final_text()?.map(str::to_owned);
         if let Some(usage) = self.usage.as_mut().and_then(ThreadUsage::complete) {
             publish(TurnUpdate::Usage(usage.current))?;
+        }
+        // Live text without a final answer must not stay on display.
+        if text.is_none() && self.shown.is_some() {
+            publish(TurnUpdate::Restart)?;
         }
         publish(TurnUpdate::Answered(text))?;
         Ok(Reply::Close)

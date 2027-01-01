@@ -31,7 +31,7 @@ pub(crate) use launch::local_only::{
     CODEX_NO_ENVIRONMENT, close_sources, codex_local_only_settings, codex_required_features, codex_thread_features,
     unknown_required_switch, unknown_launch_pin, local_only_account_arguments, local_only_switches, unknown_probe_option,
     local_only_update_arguments, restrict_codex_launch,
-    restrict_environment, restrict_launch,
+    restrict_environment, restrict_launch, close_codex_environment,
 };
 pub use launch::codex::{codex_account_launch, codex_config_options, codex_run_launch, config_path};
 pub(crate) use launch::codex::{codex_app_server_launch, codex_auth_launch, codex_image_generation_settings};

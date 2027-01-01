@@ -210,6 +210,16 @@ pub(crate) fn unknown_probe_option(provider: Provider, stderr: &str) -> Option<&
         })
 }
 
+/// Codex without a local environment.
+pub(crate) fn close_codex_environment(env: &mut Vec<(OsString, OsString)>) {
+    replace(env, &[CODEX_NO_ENVIRONMENT]);
+}
+
+fn replace(env: &mut Vec<(OsString, OsString)>, ours: &[(&str, &str)]) {
+    env.retain(|(name, _)| !ours.iter().any(|(ours, _)| name.eq_ignore_ascii_case(ours)));
+    env.extend(ours.iter().map(|(name, value)| ((*name).into(), (*value).into())));
+}
+
 /// The environment of a provider process: unchanged without the mode.
 pub(crate) fn restrict_environment(
     env: &mut Vec<(OsString, OsString)>,
@@ -219,12 +229,10 @@ pub(crate) fn restrict_environment(
     if local_only == LocalOnly::Off {
         return;
     }
-    let ours: &[(&str, &str)] = match provider {
-        Provider::Claude => &LOCAL_ONLY_ENV,
-        Provider::Codex => &[CODEX_NO_ENVIRONMENT],
-    };
-    env.retain(|(name, _)| !ours.iter().any(|(ours, _)| name.eq_ignore_ascii_case(ours)));
-    env.extend(ours.iter().map(|(name, value)| ((*name).into(), (*value).into())));
+    match provider {
+        Provider::Claude => replace(env, &LOCAL_ONLY_ENV),
+        Provider::Codex => close_codex_environment(env),
+    }
 }
 
 #[cfg(test)]

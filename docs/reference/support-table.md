@@ -33,7 +33,7 @@ Check which features have live evidence for each provider and OS.
 | [`compact()` and `context_window`](chat-events.md#compact-now) in chats, fake-CLI coverage | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [`compact()` of a restricted chat](requests.md#compact-a-restricted-chat), Windows with fake-CLI coverage only | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
-| [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
+| [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ❌ |
 | [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Configured native answer deltas](../maintain/configured-run-checks.md#native-delta-qualification) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
@@ -84,7 +84,9 @@ Check which features have live evidence for each provider and OS.
 - **[4]** Claude Code 2.1.346+ or Codex CLI 0.177.4+, stable versions only.
 - **[5]** Claude: fresh ephemeral, fresh persistent and resume with `prompt_only` on all three
    OSes, plus `workspace_read` on macOS.
-   - Clean Codex runs provide snapshots and refuse this selector.
+   - Codex: `prompt_only` on macOS and Linux with Codex CLI 0.180.0 or newer, on the
+     [isolated thread](results-and-events.md#restricted-codex-runs); `workspace_read` is
+     refused.
    - Interactive Codex chat has its own delta events; the run selector does not govern
      chat.
 - **[6]** Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.

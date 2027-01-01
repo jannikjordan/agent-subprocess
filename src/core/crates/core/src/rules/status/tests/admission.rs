@@ -259,3 +259,21 @@ fn short_names_are_closed_where_workspace_reads_are() {
         );
     }
 }
+
+#[test]
+fn live_text_of_a_restricted_codex_run_names_its_floor() {
+    let row = |version: &str| {
+        let mut asked = candidate("codex", &[]);
+        // Every check of one candidate names the same release.
+        let entry = asked.entry.to_string().replace("codex-cli 0.200.0", &format!("codex-cli {version}"));
+        asked.entry = serde_json::from_str(&entry).unwrap();
+        let receipts = asked.entry["feature_checks"]["run"]["evidence"].as_array_mut().unwrap();
+        receipts.push(json!(["answer_deltas", "prompt_only", "ephemeral"]));
+        status(&asked, Platform::Linux, Vec::new(), "answer_deltas", run(&[]))
+    };
+    let open = row("0.180.0");
+    assert_eq!((&open["available"], &open["minimum_version"]), (&json!(true), &json!("0.180.0")), "{open}");
+    let old = row("0.179.0");
+    assert_eq!((&old["available"], &old["code"]), (&json!(false), &json!("unsupported_setting")), "{old}");
+    assert_eq!(old["message"], "Live text of a restricted Codex run requires Codex CLI 0.180.0 or newer.");
+}

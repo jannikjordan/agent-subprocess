@@ -14,6 +14,8 @@ use crate::rules::api_key as key_rules;
 use crate::rules::sub_agents;
 use super::Status;
 use super::facts::{Candidate, ChatFacts, Facts, RunFacts};
+use crate::install::compat::CODEX_ISOLATED_MINIMUM;
+use crate::rules::evidence;
 use crate::providers::{Provider, compaction};
 use crate::rules::run_rules::{NativeTool, table};
 use crate::system::platform::Platform;
@@ -257,6 +259,9 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
         }
         None => open_plain(ask, name, names),
     };
+    if name == evidence::ANSWER_DELTAS {
+        isolated_floor(ask, names, &mut status);
+    }
     if ask.query.chat && ask.retention() == "ephemeral" {
         status.minimum_version = ask.chat_facts().map(|facts| facts.minimum_version.clone());
     }
@@ -264,6 +269,24 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
         status.live_verified = Some(status.available);
     }
     status
+}
+
+/// Live text of a restricted Codex run takes the isolated thread, whose floor
+/// the row names and holds the candidate to.
+fn isolated_floor(ask: &Ask, names: &[&str], status: &mut Status) {
+    let restricted = !ask.query.chat && ask.route_of(names).0 == "prompt_only";
+    if ask.facts.provider != Provider::Codex || !restricted || !status.available {
+        return;
+    }
+    let [major, minor, patch] = CODEX_ISOLATED_MINIMUM;
+    let minimum = format!("{major}.{minor}.{patch}");
+    if ask.version().is_some_and(|version| version < CODEX_ISOLATED_MINIMUM) {
+        let message = table::STATUS_ISOLATED_MINIMUM
+            .replace("{label}", ask.label())
+            .replace("{version}", &minimum);
+        *status = Status::closed(status.name, "unsupported_setting", message);
+    }
+    status.minimum_version = Some(minimum);
 }
 
 fn open_plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {

@@ -3,7 +3,7 @@
 //! guard, and only then send the prompt.
 
 use crate::system::process::StartGate;
-use crate::base::failure::{Failure, Result};
+use crate::base::failure::{Error, Failure, Result};
 use crate::providers::{
     EventKind, FileOperand, Launch, Provider, RunLaunch, Session, claude_launch, claude_session, codex_app_server,
     config_path, run_launch,
@@ -25,7 +25,7 @@ use std::path::Path;
 use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage, usage_guard};
 use super::held::{admit_prompt, send_generation, send_held, send_images, send_local_text};
 use crate::account::auth::guard::probe_failed;
-use crate::rules::local_only::refused;
+use crate::rules::local_only::{refused, without_the_mode};
 use crate::system::process::restricted_environment;
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
@@ -107,7 +107,7 @@ async fn prepare<'a>(
     let templates = (generation && media.is_some()).then(|| validator::without_ancillary(&request.images));
     let probe = probe_directory(request.provider)?;
     let settings = checked.settings();
-    let mut launch = if local_codex(run) {
+    let mut launch = if isolated_codex(run) {
         codex_app_server::local_only::launch(config_path(probe.path())?)
     } else if generation {
         codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
@@ -138,7 +138,7 @@ async fn prepare<'a>(
     }
     let schema_operand = set_up_opt_in(run, checked, &mut launch, state);
     // Held Codex turns resolve the name from the catalog they read themselves.
-    let holds_catalog = generation || image_route.is_some() || local_codex(run);
+    let holds_catalog = generation || image_route.is_some() || isolated_codex(run);
     let model_operand = (request.model_family.is_some() && !holds_catalog)
         .then(|| launch.add_model_operand());
     Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand, model_operand })
@@ -158,13 +158,15 @@ fn set_up_opt_in(
             state.schema = Some(SchemaRun::new(schema));
             state.decoder.enable_output_schema();
             // The held App Server turn takes the schema with the prompt.
-            (!local_codex(run)).then(|| launch.add_output_schema(provider))
+            (!isolated_codex(run)).then(|| launch.add_output_schema(provider))
         }
         OptIn::Reports(spec) => {
             launch.add_reports(provider, &spec);
             state.decoder.enable_reports(spec);
             None
         }
+        // The isolated Codex thread streams without an option.
+        OptIn::AnswerDeltas if isolated_codex(run) => None,
         OptIn::AnswerDeltas => {
             launch.add_opt_in_option(provider, RunOptIn::AnswerDeltas);
             None
@@ -178,13 +180,15 @@ fn holds_for_proof(run: Run<'_>) -> bool {
         && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some() || run.request.compact)
 }
 
-/// Whether a Codex run takes the isolated thread of "local calls only".
-fn local_codex(run: Run<'_>) -> bool {
-    run.request.provider == Provider::Codex && run.local_only != LocalOnly::Off
+/// Whether a Codex run takes the isolated thread: every one of "local calls
+/// only", and one that asks for live text.
+pub(super) fn isolated_codex(run: Run<'_>) -> bool {
+    run.request.provider == Provider::Codex
+        && (run.local_only != LocalOnly::Off || run.request.answer_deltas)
 }
 
-/// The held turn of one Codex run of the mode.
-fn local_text_turn(
+/// The held turn of one run on the isolated thread.
+fn isolated_turn(
     run: Run<'_>,
     checked: &Checked<'_>,
     probe: &Path,
@@ -205,7 +209,10 @@ fn local_text_turn(
         .map(|schema| serde_json::from_str(schema.schema.compact()).map_err(|_| Failure::invalid_frame()))
         .transpose()?;
     let private = config_path(probe)?;
-    let thread = codex_app_server::local_only::Run { chat, private, account_folder, environment, output_schema };
+    let live_text = run.request.answer_deltas;
+    let thread = codex_app_server::local_only::Run {
+        chat, private, account_folder, environment, output_schema, live_text,
+    };
     Ok(codex_app_server::local_only::held_turn(
         plan.ok_or_else(probe_failed)?,
         (settings.model, settings.effort),
@@ -241,10 +248,12 @@ async fn exchange(
         return Box::pin(send_held(run, held, checked.cwd(), state)).await;
     }
     let probe = prepared.probe.path();
-    if local_codex(run) {
+    if isolated_codex(run) {
         let turn = (prepared.session, state.schema.as_ref());
-        let held = local_text_turn(run, checked, probe, plan, turn)?;
-        return Box::pin(send_local_text(run, held, probe, settled, state)).await;
+        let held = isolated_turn(run, checked, probe, plan, turn)
+            .map_err(|error| outside_the_mode(run, error))?;
+        let sent = Box::pin(send_local_text(run, held, probe, settled, state)).await;
+        return sent.map_err(|error| outside_the_mode(run, error));
     }
     match (checked.generation(), prepared.media.as_deref()) {
         (Some(destination), media) => {
@@ -260,6 +269,16 @@ async fn exchange(
             Box::pin(send_images(run, turn, (checked.cwd(), probe), settled, state)).await
         }
         (None, None) => send_plain(run, checked.cwd(), settled, state).await,
+    }
+}
+
+/// Without the mode, a refusal of the isolated thread names what asked for it.
+fn outside_the_mode(run: Run<'_>, error: Error) -> Error {
+    match error {
+        Error::Fail(failure) if run.local_only == LocalOnly::Off => {
+            without_the_mode(failure, "answer_deltas=True").into()
+        }
+        error => error,
     }
 }
 

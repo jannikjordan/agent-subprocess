@@ -194,11 +194,13 @@ class ConfiguredStreamTest(unittest.TestCase):
 
     def test_feature_message_names_enabling_switch(self):
         from agent_subprocess import ProviderInfo
-        check = next(c for c in ProviderInfo("codex").feature_status(selected=("answer_deltas",))
-                     if c.name == "answer_deltas")
+        statuses = ProviderInfo("codex").feature_status(permissions="workspace_read",
+                                                       selected=("answer_deltas",))
+        check = next(c for c in statuses if c.name == "answer_deltas")
         self.assertFalse(check.available)
-        self.assertIn('permissions="user_cli"', check.message)
-        self.assertIn("workspace_trusted=True", check.message)
+        # Windows has no restricted stream evidence, so the core names the configured run there.
+        route = "user_cli" if sys.platform == "win32" else "prompt_only"
+        self.assertIn(f'permissions="{route}"', check.message)
 
 
 if __name__ == "__main__":

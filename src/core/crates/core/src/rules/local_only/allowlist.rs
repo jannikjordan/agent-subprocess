@@ -119,7 +119,6 @@ fn provider_rule(provider: Provider, route: Route) -> Option<&'static str> {
         Profile::WorkspaceRead => Some("Codex needs its shell tool to read the workspace"),
         Profile::AppTools => Some("app tools are not qualified for Codex"),
         _ if route.reports => Some("reports are not qualified for Codex"),
-        _ if route.answer_deltas => Some("answer deltas are not qualified for Codex"),
         _ if route.turn_limit => Some("a turn limit is not qualified for Codex"),
         _ => None,
     }

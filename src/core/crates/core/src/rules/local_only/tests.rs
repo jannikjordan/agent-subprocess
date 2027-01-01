@@ -78,7 +78,6 @@ fn codex_runs_serve_text_only() {
         (Route { profile: Profile::WorkspaceRead, ..base }, "shell tool"),
         (Route { profile: Profile::AppTools, ..base }, "app tools"),
         (Route { reports: true, ..base }, "reports"),
-        (Route { answer_deltas: true, ..base }, "answer deltas"),
         (Route { turn_limit: true, ..base }, "turn limit"),
     ];
     for (route, reason) in cases {

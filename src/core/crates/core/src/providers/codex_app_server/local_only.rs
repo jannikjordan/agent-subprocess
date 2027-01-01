@@ -1,7 +1,8 @@
-//! The Codex text turn of "local calls only": an App Server thread without an
-//! environment, whose prompt waits until Codex has reported its requirements,
-//! configuration layers, settings, features and MCP servers. Everything a
-//! report does not show as closed ends the run.
+//! The isolated Codex text turn: an App Server thread without an environment,
+//! whose prompt waits until Codex has reported its requirements, configuration
+//! layers, settings, features and MCP servers. Everything a report does not
+//! show as closed ends the run. Every run of "local calls only" takes it, and
+//! so does one that asks for live text.
 
 mod proving;
 pub(crate) use proving::qualification;
@@ -71,6 +72,8 @@ pub(crate) struct Run<'a> {
     pub(crate) environment: Vec<(OsString, OsString)>,
     /// The schema the answer has to match.
     pub(crate) output_schema: Option<Value>,
+    /// Whether the answer's text is published while it is written.
+    pub(crate) live_text: bool,
 }
 
 enum Step {
@@ -87,6 +90,7 @@ pub(crate) struct LocalText {
     store: Store,
     environment: Vec<(OsString, OsString)>,
     output_schema: Option<Value>,
+    live_text: bool,
     /// The `sqlite_home` of the effective configuration.
     sqlite_home: Value,
     chat: Chat,
@@ -122,6 +126,7 @@ impl LocalText {
             account_folder: run.account_folder,
             environment: run.environment,
             output_schema: run.output_schema,
+            live_text: run.live_text,
             sqlite_home: Value::Null,
             chat: run.chat,
             asked: Value::Null,
@@ -447,6 +452,10 @@ impl Route for LocalText {
         }
         self.asked = params.clone();
         None
+    }
+
+    fn streams(&self) -> bool {
+        self.live_text
     }
 
     fn turn_settings(&self, params: &mut Value) {
