@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.29.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects.
+
+### Added
+
+- **Codex updates with local calls only:** `check_cli_update("codex")` and `update_cli("codex")` work. [Updates](docs/reference/local-only.md#updates)
+
 ## 0.28.0
 
 <!-- Generated from changes/ -->
