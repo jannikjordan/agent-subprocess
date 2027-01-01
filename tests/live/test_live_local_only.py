@@ -46,7 +46,7 @@ READS = "workspace_read" if sys.platform == "darwin" else "prompt_only"
 # What each refusal of row 6 names, so that no other rule stands in for it.
 REASONS = {
     "chat": "it loads the user's setup", "codex_chat": "it loads the user's setup",
-    "user_cli": "configured runs load", "images": "image input", "codex_run": "Codex is not qualified",
+    "user_cli": "configured runs load", "images": "image input", "codex_run": "shell tool",
     "extra_arguments_run": "extra arguments", "extra_arguments_status": "extra arguments",
     "install": "installs the programs", "update": "updates the programs", "check_update": "updates the programs",
     "trust": "does not change the CLI setup",
@@ -316,7 +316,8 @@ class LocalOnlyQualification(LiveRows, unittest.IsolatedAsyncioTestCase):
                     OK, permissions="user_cli", workspace_trusted=True)),
                 "images": await self.run_error(client, RunRequest(
                     "claude", self.cwd, Prompt.text(OK, images=(image,)), model="haiku")),
-                "codex_run": await self.run_error(both, RunRequest("codex", self.cwd, Prompt.text(OK))),
+                "codex_run": await self.run_error(both, RunRequest(
+                    "codex", self.cwd, Prompt.text(OK), permissions="workspace_read")),
                 "extra_arguments_run": await self.run_error(extra, self.request(OK)),
                 "extra_arguments_status": (await extra.auth_status("claude")).error,
             }

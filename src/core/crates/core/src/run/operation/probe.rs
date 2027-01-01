@@ -120,7 +120,7 @@ pub(super) async fn probe_provider(
             opt_in_runs.push((opt_in.name(), launch));
         }
     }
-    let mut account = account_launch(provider, probe.cwd)?;
+    let mut account = account_launch(provider, probe.cwd, probe.local_only)?;
     if provider == Provider::Claude {
         restrict_launch(&mut account, local_only);
         close_sources(&mut account, local_only);

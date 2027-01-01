@@ -93,6 +93,12 @@ pub struct RunOutcome {
     pub(super) staging: Option<Staging>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Set where a test looks at what a process killed before its result keeps.
+    pub(crate) static TEST_KILLED_BEFORE_FINISH: ();
+}
+
 impl RunOutcome {
     pub(crate) async fn settle(&mut self, writer: &Writer, stop: &Stop, deadline: Instant) -> Option<Failure> {
         if !self.image_run {
@@ -119,10 +125,15 @@ impl RunOutcome {
     ) {
         drop(self.private_file);
         // While the claim is held, so that nobody else has this chat.
-        if self.error.as_ref().is_some_and(Failure::contradicts_the_proof)
-            && let (Some(chat), Some(claim)) = (&self.chat, &self.claim)
+        let mut failure = self.error;
+        let retry = failure.as_ref().is_some_and(Failure::contradicts_the_proof);
+        #[cfg(test)]
+        let retry = retry && TEST_KILLED_BEFORE_FINISH.try_with(|_| ()).is_err();
+        if retry
+            && let (Some(chat), Some(claim), Some(refusal)) = (&self.chat, &self.claim, &mut failure)
+            && let Err(kept) = chat.forget_contradicted(claim)
         {
-            chat.forget_contradicted(claim);
+            refusal.message = format!("{} {}", refusal.message, kept.message);
         }
         let profile_cleanup = self
             .claude_profile_directory
@@ -136,7 +147,7 @@ impl RunOutcome {
         } else {
             None
         };
-        let mut error = self.error
+        let mut error = failure
             .or_else(|| image_cleanup_error.map(|_| image_input::cleanup_failed()))
             .or(cleanup).or(profile_cleanup).or(release_error);
         if self.app_tools && error.is_none() {

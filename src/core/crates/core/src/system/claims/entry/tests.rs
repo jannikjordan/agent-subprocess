@@ -155,3 +155,16 @@ fn a_stopped_writer_leaves_nothing_usable_and_blocks_no_later_one() {
     host.resume(MODE).unwrap();
     assert!(!entry.with_extension("entry-new").exists());
 }
+
+#[test]
+fn an_entry_behind_an_unreachable_folder_is_told() {
+    let host = Host::new();
+    host.keep();
+    let claim = host.claim();
+    let claims = host.path("claims");
+    fs::set_permissions(&claims, fs::Permissions::from_mode(0o000)).unwrap();
+    let forgotten = host.store().forget(&claim);
+    fs::set_permissions(&claims, fs::Permissions::from_mode(0o700)).unwrap();
+    let message = forgotten.unwrap_err().message;
+    assert!(message.contains("could not be taken back"), "{message}");
+}

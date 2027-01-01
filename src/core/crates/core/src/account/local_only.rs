@@ -25,6 +25,9 @@ const LOOSER: &str = "a managed Claude settings source of this computer sets mor
 const SERVERS: &str = "this computer has a managed-mcp.json, which Claude Code does not combine with the closed MCP configuration of this mode";
 const CHANGED: &str = "a settings source or the account folder changed before the start";
 
+mod codex;
+
+pub(crate) use codex::codex_start;
 pub(crate) use crate::rules::local_only::check_plan;
 
 /// Check every managed source before one Claude process of `function` starts.

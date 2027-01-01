@@ -1,8 +1,10 @@
-//! The switches of "local calls only" for Claude Code, in one place: the flag
-//! settings, the `env` they carry and the process environment. The proof before
-//! the prompt asks for the same values.
+//! The switches of "local calls only", in one place: Claude Code's flag
+//! settings and their `env`, Codex's pins, and the process environment. The
+//! proof before the prompt asks for the same values.
 
 use super::Launch;
+use super::codex::{CODEX_SUBAGENTS_DISABLED, codex_config_settings, codex_private_settings, config_args};
+use crate::providers::Provider;
 use crate::system::policy::LocalOnly;
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -13,6 +15,105 @@ const FLAG: &str = "--settings";
 /// a settings `env`.
 const LOCAL_ONLY_ENV: [(&str, &str); 2] =
     [("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1"), ("CLAUDE_CODE_DISABLE_CRON", "1")];
+
+/// Codex without a local environment: no thread, resumed ones included, gets a
+/// place to run a command or touch a file.
+const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
+
+/// Every Codex feature the mode pins off, and whether Codex has to report it.
+/// Required is each one that starts a process, loads code or connects
+/// elsewhere. The rest only shape the prompt or the display.
+const CODEX_LOCAL_ONLY_FEATURES: [(&str, bool); 35] = [
+    ("apps", true),
+    ("browser_use", true),
+    ("browser_use_external", true),
+    ("browser_use_full_cdp_access", true),
+    ("code_mode", true),
+    ("code_mode_host", true),
+    ("computer_use", true),
+    ("daemon_auto_start", true),
+    ("executor_capability_discovery_v2", true),
+    ("external_agent_memory_import", true),
+    ("hooks", true),
+    ("image_generation", true),
+    ("in_app_browser", true),
+    ("in_app_local_automation", true),
+    ("in_app_updates", true),
+    ("memories", true),
+    ("multi_agent", true),
+    ("multi_agent_v2", true),
+    ("plugin_sharing", true),
+    ("plugins", true),
+    ("remote_control", true),
+    ("remote_plugin", true),
+    ("shell_snapshot", true),
+    ("shell_tool", true),
+    ("skill_mcp_dependency_install", true),
+    ("statsig_gates", true),
+    ("view_image", true),
+    ("workspace_dependencies", true),
+    ("auth_elicitation", false),
+    ("bedrock_setup_wizard", false),
+    ("gateway_setup_wizard", false),
+    ("gcp_setup_wizard", false),
+    ("guardian_approval", false),
+    ("sleep_tool", false),
+    ("tool_suggest", false),
+];
+/// Settings beside the features that the thread has to echo.
+const CODEX_LOCAL_ONLY_CONFIG: [&str; 3] =
+    ["skills.include_instructions=false", "cloud.skills.enabled=false", "notify=[]"];
+
+/// The features Codex has to report as off.
+pub(crate) fn codex_required_features() -> impl Iterator<Item = &'static str> {
+    CODEX_LOCAL_ONLY_FEATURES.iter().filter(|(_, required)| *required).map(|(name, _)| *name)
+}
+
+/// The other pins, for the configuration of a thread, where Codex ignores a
+/// name it does not know. On the command line it would not start. Each has its
+/// own dotted key: a `features` table would replace the pins of the launch.
+pub(crate) fn codex_thread_features() -> impl Iterator<Item = String> {
+    let off = CODEX_LOCAL_ONLY_FEATURES.iter().filter(|(_, required)| !required);
+    off.map(|(name, _)| format!("features.{name}"))
+}
+
+/// The switch of the mode that the CLI, as its last words say, does not know.
+pub(crate) fn unknown_required_switch(stderr: &str) -> Option<&str> {
+    stderr.split_once("unknown configuration field `features.")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+        .filter(|name| codex_required_features().any(|known| known == *name))
+}
+
+/// The settings every Codex launch of the mode has on its command line.
+fn codex_mode_settings() -> impl Iterator<Item = String> {
+    // Its feature pin is one of the table's.
+    CODEX_SUBAGENTS_DISABLED.into_iter()
+        .filter(|setting| !setting.starts_with("features."))
+        .chain(CODEX_LOCAL_ONLY_CONFIG)
+        .map(str::to_owned)
+        .chain(codex_required_features().map(|name| format!("features.{name}=false")))
+}
+
+/// The settings of a Codex text thread of the mode, in the private folder `cwd`.
+pub(crate) fn codex_local_only_settings(cwd: &str) -> Vec<String> {
+    let mut settings: Vec<String> = codex_config_settings(cwd, &codex_private_settings(cwd)).collect();
+    for setting in codex_mode_settings() {
+        if !settings.contains(&setting) {
+            settings.push(setting);
+        }
+    }
+    settings
+}
+
+/// An account or sign-in launch of Codex with the settings of the mode.
+pub(crate) fn restrict_codex_launch(launch: &mut Launch, local_only: LocalOnly) {
+    if local_only == LocalOnly::Off {
+        return;
+    }
+    let missing: Vec<_> = codex_mode_settings().filter(|setting| !launch.args.contains(setting)).collect();
+    launch.args.extend(config_args(missing));
+}
 
 /// Every setting the mode adds, with the value Claude must report back.
 pub(crate) fn local_only_switches() -> Map<String, Value> {
@@ -78,21 +179,30 @@ pub(crate) fn local_only_arguments(local_only: LocalOnly) -> Vec<String> {
     launch.globals
 }
 
-/// The environment of a Claude process: unchanged without the mode.
-pub(crate) fn restrict_environment(env: &mut Vec<(OsString, OsString)>, local_only: LocalOnly) {
+/// The environment of a provider process: unchanged without the mode.
+pub(crate) fn restrict_environment(
+    env: &mut Vec<(OsString, OsString)>,
+    provider: Provider,
+    local_only: LocalOnly,
+) {
     if local_only == LocalOnly::Off {
         return;
     }
-    env.retain(|(name, _)| {
-        !LOCAL_ONLY_ENV.iter().any(|(ours, _)| name.eq_ignore_ascii_case(ours))
-    });
-    env.extend(LOCAL_ONLY_ENV.map(|(name, value)| (name.into(), value.into())));
+    let ours: &[(&str, &str)] = match provider {
+        Provider::Claude => &LOCAL_ONLY_ENV,
+        Provider::Codex => &[CODEX_NO_ENVIRONMENT],
+    };
+    env.retain(|(name, _)| !ours.iter().any(|(ours, _)| name.eq_ignore_ascii_case(ours)));
+    env.extend(ours.iter().map(|(name, value)| ((*name).into(), (*value).into())));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{Permission, Session, claude_launch, claude_status_launch};
+    use crate::providers::{
+        Permission, Session, claude_launch, claude_status_launch, codex_account_launch,
+        codex_app_server_launch, codex_auth_launch,
+    };
     use crate::system::policy::Source;
 
     const ON: LocalOnly = LocalOnly::On(Source::Client);
@@ -129,15 +239,37 @@ mod tests {
         assert_eq!(launch.globals, claude_status_launch().globals);
         assert!(local_only_arguments(LocalOnly::Off).is_empty());
         let mut env = vec![("CLAUDE_CODE_DISABLE_CRON".into(), "0".into())];
-        restrict_environment(&mut env, LocalOnly::Off);
+        restrict_environment(&mut env, Provider::Claude, LocalOnly::Off);
         assert_eq!(env.len(), 1);
     }
 
     #[test]
     fn the_environment_replaces_a_looser_value() {
         let mut env = vec![("claude_code_disable_cron".into(), "0".into())];
-        restrict_environment(&mut env, ON);
+        restrict_environment(&mut env, Provider::Claude, ON);
         let env: Vec<_> = env.iter().map(|(name, value)| (name.to_str(), value.to_str())).collect();
         assert_eq!(env, LOCAL_ONLY_ENV.map(|(name, value)| (Some(name), Some(value))));
+    }
+
+    /// Every argument list the mode can build for Codex: an App Server over
+    /// stdio with settings, each of the mode's exactly once.
+    #[test]
+    fn every_codex_launch_of_the_mode_is_a_pinned_app_server() {
+        let mut account = codex_account_launch("/private");
+        restrict_codex_launch(&mut account, ON);
+        let mut sign_in = codex_auth_launch("/private");
+        restrict_codex_launch(&mut sign_in, ON);
+        let run = codex_app_server_launch(&codex_local_only_settings("/private"));
+        for launch in [account, sign_in, run] {
+            let argv: Vec<&str> = launch.argv().map(String::as_str).collect();
+            assert_eq!(argv[..3], ["app-server", "--listen", "stdio://"], "{argv:?}");
+            let pairs = argv[3..].chunks(2);
+            for pair in pairs.clone() {
+                assert!(pair.len() == 2 && pair[0] == "--config" && pair[1].contains('='), "{argv:?}");
+            }
+            for setting in codex_mode_settings() {
+                assert_eq!(pairs.clone().filter(|pair| pair[1] == setting).count(), 1, "{setting}: {argv:?}");
+            }
+        }
     }
 }

@@ -19,6 +19,12 @@ const FUNCTIONS: &[(&str, &str, &str)] = &[
     ("connectors", SWITCH, SET),
     ("deep_links", SWITCH, SET),
     ("cron", SWITCH, SET),
+    (
+        "codex_environment",
+        SWITCH,
+        "Codex gets no place to run a command or change a file; checked at every run",
+    ),
+    ("codex_code_tool", SWITCH, "the code tool of Codex runs nothing; checked at every run"),
     ("channels", NO_CALL, HOST_OR_NEVER),
     ("cloud_sessions", NO_CALL, NEVER),
     ("teleport", NO_CALL, NEVER),

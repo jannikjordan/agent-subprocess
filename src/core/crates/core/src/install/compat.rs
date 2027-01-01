@@ -4,11 +4,11 @@
 //! The binary's help must declare the options of every launch, except for
 //! hidden options with separate qualification.
 
-use crate::system::process::StartGate;
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
-use crate::providers::{Launch, Provider, local_only_arguments};
-use crate::account::local_only::admit_start;
+use crate::providers::{Launch, Provider, local_only_arguments, restrict_environment};
+use crate::system::process::{CHILD_ENVIRONMENT, restricted_environment};
+use crate::account::local_only::{admit_start, codex_start};
 use crate::system::policy::LocalOnly;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -513,13 +513,12 @@ impl<'a> Installation<'a> {
         limit: usize,
         deadline: Instant,
     ) -> Result<(Exit, Vec<u8>)> {
-        // Only Claude runs and probes reach a start in "local calls only".
         let (gate, switches) = match self.provider {
             Provider::Claude => (
                 admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
                 local_only_arguments(self.local_only),
             ),
-            Provider::Codex => (StartGate::never_in_local_only(self.local_only, "Codex"), Vec::new()),
+            Provider::Codex => (codex_start(self.local_only), Vec::new()),
         };
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
@@ -542,9 +541,16 @@ impl<'a> Installation<'a> {
                 "help"
             }),
         };
-        let exit = run_child((invocation, gate), &mut collect, self.stop, deadline, None)
-            .await?
-            .complete()?;
+        // The mode's environment, whether or not the caller already set it.
+        let child = run_child((invocation, gate), &mut collect, self.stop, deadline, None);
+        let exit = if self.local_only == LocalOnly::Off {
+            child.await
+        } else {
+            let mut environment = restricted_environment();
+            restrict_environment(&mut environment, self.provider, self.local_only);
+            CHILD_ENVIRONMENT.scope(environment, child).await
+        };
+        let exit = exit?.complete()?;
         Ok((exit, output))
     }
 }

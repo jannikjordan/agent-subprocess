@@ -134,7 +134,7 @@ pub(super) async fn installation<'a>(
     deadline: Instant,
 ) -> Result<Installation<'a>> {
     let minimum = minimum(provider, platform, platform::machine(), needs)?;
-    let account = crate::account::auth::account_launch(provider, probe)?;
+    let account = crate::account::auth::account_launch(provider, probe, local_only)?;
     let inventory = inventory_help.is_some();
     let installation = crate::run::operation::select_installation(
         false, provider,

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use tokio::time::Instant;
 
 /// What the held turn tells the run decoder.
@@ -37,6 +37,8 @@ pub(crate) enum TurnUpdate {
 /// A request the route sends while the prompt is held.
 pub(crate) struct Call(pub(crate) &'static str, pub(crate) Value);
 
+mod turn;
+
 /// What was outstanding when Codex rejected a request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rejected {
@@ -50,6 +52,8 @@ pub(crate) enum Rejected {
 pub(crate) trait Route {
     /// Whether the run takes images as input, so that its cleanup is theirs.
     const IMAGE_INPUT: bool;
+    /// Whether the model has to list image input.
+    const NEEDS_IMAGES: bool = true;
     /// The longest record Codex sends on this route.
     fn record_limit(&self) -> usize;
     /// A model without image input, or without an effort to use.
@@ -65,12 +69,33 @@ pub(crate) trait Route {
         Failure::protocol("Codex returned an invalid model list.")
     }
     fn rejected(&self, request: Rejected, error: &RemoteError) -> Failure;
-    /// Checks of `config/read` beyond the subscription route.
-    fn config(&mut self, _config: &Value) -> Result<(), Failure> {
+    /// What `config/read` is asked for.
+    fn config_params(&self) -> Value {
+        json!({"includeLayers":false})
+    }
+    /// Checks of the `config/read` reply beyond the subscription route.
+    fn config(&mut self, _reply: &Value) -> Result<(), Failure> {
         Ok(())
     }
-    /// The instructions and the settings of `thread/start` beyond the common ones.
-    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str>;
+    /// The request that opens the thread.
+    fn open_method(&self) -> &'static str {
+        "thread/start"
+    }
+    /// The settings of that request beyond the common ones, and the
+    /// instructions that replace Codex's own, if the route has any.
+    fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>>;
+    /// Settings of `turn/start` beyond the prompt.
+    fn turn_settings(&self, _params: &mut Value) {}
+    /// Whether the opened thread is kept the way the route asked: by default
+    /// not at all.
+    fn kept_as_requested(&self, thread: &Value) -> bool {
+        thread["ephemeral"] == true && thread["path"].is_null()
+    }
+    /// The token totals the thread held before this turn. None if they are
+    /// not known, so that no usage is reported.
+    fn usage_baseline(&self) -> Option<Totals> {
+        Some(Totals::EMPTY_THREAD)
+    }
     /// The route's own check of the opened thread, before the common one.
     fn attest(&self, _opened: &Value) -> Result<(), Failure> {
         Ok(())
@@ -94,6 +119,30 @@ pub(crate) trait Route {
     /// Whether a record of the released turn is dropped without reading it.
     fn unread(&self, _record: &[u8]) -> bool {
         false
+    }
+    /// Whether a turn only counts once the prompt was written and Codex
+    /// answered the request that started it.
+    const CONFIRMS_DELIVERY: bool = false;
+    /// Check the reply to `initialize`.
+    fn initialized(&mut self, _reply: &Value) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// A request that has to be judged before the thread opens.
+    fn screen(&self) -> Option<Call> {
+        None
+    }
+    /// Judge the reply to that request.
+    fn screened(&mut self, _reply: &Value) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// Codex spoke of the turn before it can have read the prompt.
+    fn premature(&self) -> Failure {
+        unexpected_response()
+    }
+    /// What a message shows that the route must never see, whenever it comes
+    /// and however else it is malformed.
+    fn forbidden(&self, _message: &Message) -> Option<Failure> {
+        None
     }
     /// Whether the route handles this kind of item itself.
     fn takes(&self, _kind: Option<&str>) -> bool {
@@ -123,6 +172,7 @@ enum Stage {
     Initialize,
     Account,
     Config,
+    Screen,
     Models,
     Thread,
     Preparing,
@@ -147,12 +197,15 @@ pub(crate) struct HeldTurn<R> {
     last_id: i64,
     thread: String,
     turn: Option<String>,
+    /// Set by the writer once the prompt is out.
+    delivered: Arc<AtomicBool>,
     answer: Option<CodexTurnAnswer>,
     answer_bytes: usize,
     /// A hash of every completed side message.
     side_notes: HashMap<String, u64>,
     hasher: RandomState,
-    usage: ThreadUsage,
+    /// None until the prompt is out, and if the baseline is not known.
+    usage: Option<ThreadUsage>,
     /// A final turn error, which explains the outcome that follows it.
     turn_error: Option<Failure>,
 }
@@ -177,11 +230,12 @@ impl<R: Route> HeldTurn<R> {
             last_id: 1,
             thread: String::new(),
             turn: None,
+            delivered: Arc::default(),
             answer: None,
             answer_bytes: 0,
             side_notes: HashMap::new(),
             hasher: RandomState::new(),
-            usage: ThreadUsage::new(Totals::EMPTY_THREAD),
+            usage: None,
             turn_error: None,
         }
     }
@@ -237,7 +291,13 @@ impl<R: Route> HeldTurn<R> {
             return Ok(Reply::Nothing);
         }
         let message = Message::decode(record).ok_or_else(unexpected_response)?;
+        if let Some(failure) = self.route.forbidden(&message) {
+            return Err(failure);
+        }
         account_drift(&self.plan, &message)?;
+        if R::CONFIRMS_DELIVERY && self.ahead_of_prompt(&message) {
+            return Err(self.route.premature());
+        }
         let reply = match message {
             Message::Notification { method, params } => {
                 let params = params.unwrap_or_default();
@@ -276,13 +336,35 @@ impl<R: Route> HeldTurn<R> {
         if self.stage == Stage::Preparing && self.route.ready() {
             admit()?;
             check_deadline(deadline)?;
-            self.stage = Stage::Released;
-            let turn = self.request("turn/start", json!({
-                "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
-            }));
-            return Ok(Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::new(AtomicBool::new(false))));
+            return Ok(self.release(admit));
         }
         Ok(reply)
+    }
+
+    /// Send the prompt, behind the gate that admits it once more.
+    fn release(&mut self, admit: impl FnMut() -> Result<(), Failure> + Send + 'static) -> Reply {
+        self.stage = Stage::Released;
+        self.usage = self.route.usage_baseline().map(ThreadUsage::new);
+        let mut params = json!({
+            "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
+        });
+        self.route.turn_settings(&mut params);
+        let turn = self.request("turn/start", params);
+        Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
+    }
+
+    /// Whether `message` speaks of the turn before its prompt was fully written.
+    fn ahead_of_prompt(&self, message: &Message) -> bool {
+        if !self.released() || self.delivered.load(Ordering::Acquire) {
+            return false;
+        }
+        match message {
+            Message::Response { id, .. } | Message::Error { id, .. } => self.answers(id),
+            Message::Notification { method, .. } => {
+                ["turn/", "item/", "thread/tokenUsage/"].iter().any(|kind| method.starts_with(kind))
+            }
+            _ => false,
+        }
     }
 
     fn answers(&self, id: &RequestId) -> bool {
@@ -308,6 +390,7 @@ impl<R: Route> HeldTurn<R> {
     ) -> Result<Reply, Failure> {
         match self.stage {
             Stage::Initialize => {
+                self.route.initialized(result)?;
                 self.stage = Stage::Account;
                 let account = self.request("account/read", json!({"refreshToken":false}));
                 Ok(Reply::Send(rpc(&[initialized_notification(), account])))
@@ -317,13 +400,21 @@ impl<R: Route> HeldTurn<R> {
                 if codex_account_plan(account)? != self.plan {
                     return Err(account_changed());
                 }
-                Ok(self.advance(Stage::Config, "config/read", json!({"includeLayers":false})))
+                let params = self.route.config_params();
+                Ok(self.advance(Stage::Config, "config/read", params))
             }
             Stage::Config if first_party_config(result) => {
-                self.route.config(&result["config"])?;
-                Ok(self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true)))
+                self.route.config(result)?;
+                Ok(match self.route.screen() {
+                    Some(Call(method, params)) => self.advance(Stage::Screen, method, params),
+                    None => self.list_models(),
+                })
             }
             Stage::Config => Err(self.route.unrouted()),
+            Stage::Screen => {
+                self.route.screened(result)?;
+                Ok(self.list_models())
+            }
             Stage::Models => {
                 // A short name fails as on the other routes; a named ID as before.
                 let next = self.catalog.page(result).map_err(|_| match &self.family {
@@ -354,16 +445,23 @@ impl<R: Route> HeldTurn<R> {
         }
     }
 
+    fn list_models(&mut self) -> Reply {
+        self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true))
+    }
+
     /// Codex drops images for a model without image input after it reported
     /// them as kept, so the catalog decides before anything is sent.
     fn start_thread(&mut self) -> Result<Reply, Failure> {
         if let Some(family) = &self.family {
             self.model = Some(self.catalog.resolve(family, self.effort.as_deref())?);
         }
-        let Some(row) = self.catalog.input(self.model.as_deref()).filter(|row| row.images) else {
+        let row = self.catalog.input(self.model.as_deref())
+            .filter(|row| !R::NEEDS_IMAGES || row.images);
+        let Some(row) = row else {
+            let wanted = if R::NEEDS_IMAGES { "image input for " } else { "" };
             return Err(self.route.refused(match &self.model {
-                Some(model) => format!("Codex does not list image input for the model {model}."),
-                None => "Codex does not list image input for its default model. Choose a model.".to_owned(),
+                Some(model) => format!("Codex does not list {wanted}the model {model}."),
+                None => format!("Codex does not list {wanted}its default model. Choose a model."),
             }));
         };
         let Some(effort) = self.effort.clone().or_else(|| row.default_effort.clone()) else {
@@ -377,12 +475,14 @@ impl<R: Route> HeldTurn<R> {
             "ephemeral":true, "environments":[], "sandbox":"read-only", "approvalPolicy":"never",
             "modelProvider":"openai", "model":model, "config":{"model_reasoning_effort":effort},
         });
-        let instructions = self.route.thread_settings(&mut params);
-        params["baseInstructions"] = json!(instructions);
-        params["developerInstructions"] = json!(instructions);
+        if let Some(instructions) = self.route.thread_settings(&mut params) {
+            params["baseInstructions"] = json!(instructions);
+            params["developerInstructions"] = json!(instructions);
+        }
         self.model = Some(model);
         self.effort = Some(effort);
-        Ok(self.advance(Stage::Thread, "thread/start", params))
+        let method = self.route.open_method();
+        Ok(self.advance(Stage::Thread, method, params))
     }
 
     /// Bind the thread if it has the requested isolation, and return its model.
@@ -390,8 +490,7 @@ impl<R: Route> HeldTurn<R> {
         self.route.attest(opened)?;
         let thread = &opened["thread"];
         let id = thread["id"].as_str().filter(|id| !id.is_empty());
-        let as_requested = thread["ephemeral"] == true
-            && thread["path"].is_null()
+        let as_requested = self.route.kept_as_requested(thread)
             && opened["modelProvider"] == "openai"
             && opened["model"].as_str() == self.model.as_deref()
             && opened["reasoningEffort"].as_str() == self.effort.as_deref()
@@ -402,157 +501,5 @@ impl<R: Route> HeldTurn<R> {
         };
         self.thread = id.to_owned();
         Ok(model.clone())
-    }
-
-    /// Codex can hand a thread to another model, which also has to take images.
-    fn reroute(
-        &mut self,
-        params: &Value,
-        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        let row = params["toModel"].as_str().and_then(|model| self.catalog.input(Some(model)));
-        publish(TurnUpdate::Rerouted(row.map(|row| row.model.clone())))?;
-        if !row.is_some_and(|row| row.images) {
-            return Err(Failure::protocol(
-                "Codex switched to a model that is not listed with image input.",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Bind the only turn of the thread, named by the reply or by its start.
-    fn bind(&mut self, value: &Value) -> Result<(), Failure> {
-        let id = turn_id(value).map_err(Error::into_failure)?;
-        match &self.turn {
-            Some(turn) if turn == id => {}
-            Some(_) => return Err(other_turn()),
-            None => {
-                self.answer = Some(CodexTurnAnswer::new(&self.thread, id)?);
-                self.turn = Some(id.to_owned());
-            }
-        }
-        Ok(())
-    }
-
-    fn turn_notification(
-        &mut self,
-        method: &str,
-        params: &Value,
-        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
-    ) -> Result<Reply, Failure> {
-        let in_turn = params["threadId"] == self.thread
-            && self.turn.as_ref().is_some_and(|turn| params["turnId"] == *turn);
-        match method {
-            "turn/started" => {
-                self.bind(params)?;
-                publish(TurnUpdate::Started)?;
-            }
-            "item/started" | "item/completed" => self.item(method, params)?,
-            "thread/tokenUsage/updated" if in_turn => {
-                if let Some(usage) = self.usage.observe(Totals::app_server(params)) {
-                    publish(TurnUpdate::Usage(usage.current))?;
-                }
-            }
-            "error" if in_turn && params["willRetry"] == false => {
-                let failure = self.route.turn_error(&params["error"]).unwrap_or_else(turn_failed);
-                self.turn_error.get_or_insert(failure);
-            }
-            "turn/completed" => return self.complete(params, publish),
-            _ => {}
-        }
-        Ok(Reply::Nothing)
-    }
-
-    /// Codex still reports a compacted turn as completed, so the item decides.
-    /// Every item belongs to this turn before anything else looks at it.
-    fn item(&mut self, method: &str, params: &Value) -> Result<(), Failure> {
-        let kind = params["item"]["type"].as_str();
-        let taken = self.route.takes(kind);
-        if !taken {
-            match kind {
-                Some("userMessage" | "reasoning" | "agentMessage" | "hookPrompt") => {}
-                Some("contextCompaction") => {
-                    return Err(Failure::protocol(
-                        "Codex compacted the conversation, which can drop the images.",
-                    ));
-                }
-                _ => {
-                    return Err(foreign_tool());
-                }
-            }
-        }
-        let finished = self.stage == Stage::Finished;
-        let answer = self.answer.as_mut().ok_or_else(unexpected_response)?;
-        // A side message is bound like any item, but not as answer text.
-        let side = self.route.side_message(&params["item"]);
-        let replay = if side {
-            let mut note = params.clone();
-            note["item"]["type"] = json!("sideMessage");
-            answer.observe(method, &note, finished)?
-        } else {
-            answer.observe(method, params, finished)?
-        };
-        if taken {
-            return self.route.item(method, params, finished);
-        }
-        if side {
-            return self.side_note(method, params, finished);
-        }
-        if kind == Some("agentMessage") && !replay {
-            let bytes = params["item"]["text"].as_str().map_or(0, str::len);
-            check_answer_bytes(bytes, MAX_ANSWER_BYTES - self.answer_bytes)?;
-            self.answer_bytes += bytes;
-        }
-        if kind == Some("hookPrompt")
-            && let Some(turn) = &self.turn
-        {
-            // A managed stop hook continues the turn, so its last answer counts.
-            self.answer = Some(CodexTurnAnswer::new(&self.thread, turn)?);
-        }
-        Ok(())
-    }
-
-    /// The answer ledger does not tell a repeated side message from a new one,
-    /// so after the turn only an identical completion is accepted.
-    fn side_note(&mut self, method: &str, params: &Value, finished: bool) -> Result<(), Failure> {
-        let id = params["item"]["id"].as_str().filter(|id| !id.is_empty())
-            .ok_or_else(|| Failure::protocol("Codex sent a message without an ID."))?;
-        let seen = self.hasher.hash_one(params["item"].to_string());
-        let completed = method == "item/completed";
-        if finished && !(completed && self.side_notes.get(id) == Some(&seen)) {
-            return Err(Failure::protocol("Codex sent a message after the turn ended."));
-        }
-        if completed {
-            self.side_notes.insert(id.to_owned(), seen);
-        }
-        Ok(())
-    }
-
-    fn complete(
-        &mut self,
-        params: &Value,
-        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
-    ) -> Result<Reply, Failure> {
-        if self.stage == Stage::Finished || params["threadId"] != self.thread {
-            return Err(unexpected_response());
-        }
-        self.bind(params)?;
-        let error = &params["turn"]["error"];
-        let outcome = turn_outcome(params).map_err(Error::into_failure)?;
-        let known = self.turn_error.take();
-        self.stage = Stage::Finished;
-        if outcome != "completed" || known.is_some() || !error.is_null() {
-            let failure = self.route.turn_error(error).or(known).unwrap_or_else(turn_failed);
-            publish(TurnUpdate::Failed(failure))?;
-            return Ok(Reply::Close);
-        }
-        self.route.completed()?;
-        let answer = self.answer.as_ref().ok_or_else(unexpected_response)?;
-        let text = answer.final_text()?.map(str::to_owned);
-        if let Some(usage) = self.usage.complete() {
-            publish(TurnUpdate::Usage(usage.current))?;
-        }
-        publish(TurnUpdate::Answered(text))?;
-        Ok(Reply::Close)
     }
 }

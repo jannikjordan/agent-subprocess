@@ -131,11 +131,11 @@ impl Route for Images {
         }
     }
 
-    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str> {
+    fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>> {
         params["isolatedDynamicTools"] = json!(true);
         params["experimentalRawEvents"] = json!(true);
         params["serviceTier"] = Value::Null;
-        INSTRUCTIONS.into()
+        Some(INSTRUCTIONS.into())
     }
 
     fn attest(&self, opened: &Value) -> Result<(), Failure> {

@@ -51,21 +51,44 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Call | In the mode |
 | --- | --- |
 | Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
-| Claude status, usage and model reading, sign-out, sign-in by code | Offered |
-| Every Codex call | Refused: Codex is not qualified for the mode yet |
+| Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, output schema, run usage and usage guard |
+| Codex `workspace_read` and app tools, reports, answer deltas, turn limits | Refused |
+| Claude and Codex status, usage and model reading, sign-out, sign-in by code (`code` for Claude, `device` for Codex) | Offered |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install and update, other sign-in methods | Refused |
 | An `executable` with extra arguments | Refused |
 | A route that is not listed | Refused |
 
-A refusal has the code `local_only_refused` and names the function and the rule. It comes before anything is started, and `feature_status` gives the same first reason.
+A refusal has the code `local_only_refused` and names the function and the rule. A function or option that the mode does not offer is refused before any process starts, with the first reason that `feature_status` gives.
+
+What only the CLI or the account can tell is refused by the proof, after a process has started. A run then sends no prompt, or fails if the report comes later.
 
 A run row also refuses a listed plan that the mode refuses. An open row lists `local_only` in `deferred_checks`, because the start still checks what the question does not tell: the plan and extra `executable` arguments.
 
 A stored answer, such as a listed `ProviderInfo`, is a snapshot: the start decides again. A listing reports installing as refused with the reason `local_only` and checks no prerequisite.
 
 Only personal Claude plans run in the mode. Organization settings can override the library's switches and run a hook while the CLI starts, so Team and Enterprise accounts are refused.
+
+For Codex the plan's name is not looked at. A run is refused when Codex reports any managed requirement or a configuration layer the mode does not know, so an account or a computer with managed settings is refused.
+
+## Codex
+
+A Codex run gets an App Server thread without an environment. There is no place to run a command or change a file.
+
+A run or account call with Codex does not start on a computer with a managed Codex configuration file, because that wins over the switches. This is `/etc/codex/managed_config.toml`, and on macOS a managed preference file of `com.openai.codex`.
+
+Before the thread opens, Codex reports the account folder it uses, its configuration layers, settings and managed requirements. Then it reports features and MCP servers. A report that is missing or not as the mode set it keeps the prompt back.
+
+- Every feature that starts a process, loads code or connects elsewhere is off, and Codex has to report it. A CLI that does not know or report one of these switches is refused, and the refusal names the switch.
+- Features that only shape the prompt or the display are switched off for the thread. Codex may leave them out of its report, but not show one as on. Any other feature may be on only where Codex has it on by default.
+- MCP servers of your configuration are switched off for the thread.
+- The `AGENTS.md` and `AGENTS.override.md` of the account folder are loaded, as in other restricted runs. Claude does not load `CLAUDE.md` in its restricted runs. Any other instruction file refuses the run.
+- The kept chat has to lie in the folder that `sessions` of the account folder leads to, which may be your own link. The Codex database has to lie in the account folder.
+- Settings of your `config.toml` that replace Codex's instructions or model list refuse the run.
+- The model may still be offered Codex's code tool. It is switched off and answers every call with a refusal, so it runs no code, starts no process and reaches no file or network. Such a call is not listed in the run's events.
+- A system proxy of the computer and `HTTPS_PROXY` keep working.
+- The App Server that performs an account call reports first that it has no managed requirements. An account call has no proof of settings and features.
 
 ## Resume
 
@@ -90,7 +113,10 @@ The entry keeps foreign sessions out. It is no protection against code that runs
 - Before each start of Claude Code the library reads the organization cache and the managed settings, and checks them again.
 - A write by the same user between that check and the CLI's own read is not detected.
 - Account calls (status, usage, models, sign-out, sign-in) have the check before the start, but not the proof that a run gives before its prompt.
-- A report that contradicts the proof fails the run, also after the result, and keeps no entry.
+- A report that contradicts the proof fails the run and keeps no entry. The entry goes the moment the report is read. If it cannot be removed it is emptied and resumes nothing.
+- If it can be neither removed nor emptied, the run says that it could not be taken back.
+- A run succeeds, and keeps an entry, only when both outputs of the CLI were read to their end.
+- An answer of Codex about the turn before the prompt was written is a contradiction.
 - Claude Code reports its built-in tools only after the prompt. An unasked tool ends the run before any answer is passed on.
 - The administrator's managed settings pass only where they repeat a switch, are stricter or are harmless.
 - A `managed-mcp.json` is refused, because Claude Code does not combine it with this mode.
