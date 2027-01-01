@@ -101,9 +101,7 @@ pub(super) fn named_turn(params: &Value) -> Option<&str> {
 
 /// The reply of a CLI that does not know the method.
 pub(super) fn unknown_method(error: &RemoteError) -> Option<Failure> {
-    let unknown = error.code == -32601
-        || error.code == -32600 && error.message.contains("unknown variant");
-    unknown.then(|| {
+    error.is_unknown_method().then(|| {
         Failure::new(
             "unsupported_operation",
             "This Codex CLI does not offer compaction. Update the Codex CLI.",

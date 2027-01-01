@@ -101,8 +101,8 @@ before the first prompt and no proof that a run succeeds. The sign-in is not par
 | `unproven` | It could not be checked, for example because the deadline or a probe ran out | Call `list_providers` later |
 
 - `check.code` and `check.message` say why the status is not `ok`.
-- With [local calls only](local-only.md#updates), Claude also shows without a prompt that it is
-  closed. A contradiction is `unfit`, an account that cannot show it is `unproven`.
+- With [local calls only](local-only.md#updates), the new version also shows without a prompt that
+  it is closed. A contradiction is `unfit`, missing evidence is `unproven`.
 - `unfit` means a missing option, a contradiction of that proof, a launcher that is gone, or two
   starts that ended without a version while the version before had started.
 - Where the old file is still there, it is asked again. If it is silent too, the status is `unproven`.

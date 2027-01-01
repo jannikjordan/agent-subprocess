@@ -24,7 +24,6 @@ fn operations(provider: Provider) -> Vec<Operation> {
         Operation::SignOut { extra_arguments: false },
         Operation::Trust,
         Operation::Install,
-        Operation::UpdateCheck,
         Operation::Update,
     ]
 }
@@ -53,13 +52,12 @@ fn without_the_mode_no_operation_is_refused() {
 }
 
 #[test]
-fn the_table_offers_no_chat_trust_install_or_codex_update() {
+fn the_table_offers_no_chat_trust_or_install() {
     for local in ON {
         for provider in Provider::ALL {
             for operation in operations(provider) {
                 let offered = match operation {
                     Operation::Chat | Operation::Trust | Operation::Install => false,
-                    Operation::Update => provider == Provider::Claude,
                     _ => true,
                 };
                 let checked = check(local, provider, operation);
@@ -94,7 +92,6 @@ fn codex_runs_serve_text_only() {
 fn the_reason_names_the_rule() {
     let reason = |provider, operation| check(ON[0], provider, operation).unwrap_err().message;
     assert!(reason(Provider::Claude, Operation::Chat).contains("interactive chat"));
-    assert!(reason(Provider::Codex, Operation::Update).contains("Codex update is not qualified"));
 }
 
 #[test]

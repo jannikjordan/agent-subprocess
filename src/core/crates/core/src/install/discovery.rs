@@ -339,7 +339,7 @@ fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<Pa
 }
 
 #[cfg(unix)]
-fn executable(path: &Path) -> bool {
+pub(in crate::install) fn executable(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
@@ -349,7 +349,7 @@ fn executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn executable(_path: &Path) -> bool {
+pub(in crate::install) fn executable(_path: &Path) -> bool {
     true
 }
 

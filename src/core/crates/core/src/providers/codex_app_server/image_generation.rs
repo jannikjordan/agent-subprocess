@@ -7,7 +7,7 @@ use super::adapter::typed_turn_failure;
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::images::{IMAGE_PINS, Images};
 use super::proof::{
-    Servers, echoes, expected_config, pinned_features, same_settings, server_names,
+    Page, Servers, echoes, expected_config, pinned_features, same_settings, server_names,
     switch_off_servers,
 };
 use super::rpc::RemoteError;
@@ -236,8 +236,10 @@ impl Generation {
         let Step::Servers(servers) = &mut self.step else {
             return Err(refused());
         };
-        let next = servers.page(result, &self.servers).ok_or_else(refused)?;
-        Ok(next.map(|cursor| Servers::call(&self.thread, Some(&cursor))))
+        match servers.page(result, &self.servers) {
+            Page::Disabled(next) => Ok(next.map(|cursor| Servers::call(&self.thread, Some(&cursor)))),
+            Page::Running | Page::Unconfirmed => Err(refused()),
+        }
     }
 
     /// One completed image call. A repeated completion has to be the same, and

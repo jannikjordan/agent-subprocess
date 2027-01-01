@@ -18,7 +18,7 @@ const LOCAL_ONLY_ENV: [(&str, &str); 2] =
 
 /// Codex without a local environment: no thread, resumed ones included, gets a
 /// place to run a command or touch a file.
-const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
+pub(crate) const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
 
 /// Every Codex feature the mode pins off, and whether Codex has to report it.
 /// Required is each one that starts a process, loads code or connects
@@ -83,6 +83,15 @@ pub(crate) fn unknown_required_switch(stderr: &str) -> Option<&str> {
         .and_then(|(_, rest)| rest.split_once('`'))
         .map(|(name, _)| name)
         .filter(|name| codex_required_features().any(|known| known == *name))
+}
+
+/// The pin among `settings` that the CLI, as its last words say, does not know.
+pub(crate) fn unknown_launch_pin<'a>(stderr: &str, settings: &'a [String]) -> Option<&'a str> {
+    let (_, rest) = stderr.split_once("unknown configuration field `")?;
+    let (unknown, _) = rest.split_once('`')?;
+    settings.iter()
+        .filter_map(|setting| setting.split_once('=').map(|(key, _)| key))
+        .find(|key| *key == unknown)
 }
 
 /// The settings every Codex launch of the mode has on its command line.

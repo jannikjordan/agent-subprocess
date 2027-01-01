@@ -394,3 +394,4 @@ mod unix;
 mod windows;
 pub(crate) mod update;
 mod verify;
+pub(in crate::install) use verify::bounded;
