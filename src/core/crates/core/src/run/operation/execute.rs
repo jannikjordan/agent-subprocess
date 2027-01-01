@@ -15,10 +15,9 @@ use crate::providers::restrict_launch;
 use crate::run::image_input::{self, validator};
 use crate::system::platform::TemporaryDirectory;
 use crate::system::process::{
-    Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline,
+    Exit, InputGate, Invocation, PromptWrite, RecordMode, Reply, Stop, check_deadline,
 };
 use std::sync::Arc;
-use crate::system::process::{PROMPT_WRITE, PromptWrite};
 use tokio::time::Instant;
 use crate::wire::protocol::RunEvent;
 use std::path::Path;
@@ -292,9 +291,9 @@ async fn send_plain(
     };
     let mut on_record = |record: &[u8]| run_record(state, record, stop, deadline);
     let prompt = PromptWrite { sent: Arc::clone(run.sent), whole_input: true };
-    let exit = PROMPT_WRITE.scope(prompt, crate::system::process::run_child(
-        (invocation, gate), &mut on_record, stop, deadline, Some(&mut started),
-    )).await;
+    let exit = crate::system::process::run_child(
+        (invocation, gate.counting(prompt)), &mut on_record, stop, deadline, Some(&mut started),
+    ).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     settle_plain(run, state, exit?).await
 }

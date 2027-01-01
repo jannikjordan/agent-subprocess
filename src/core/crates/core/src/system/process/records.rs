@@ -156,25 +156,23 @@ pub(crate) struct PromptWrite {
     pub(crate) whole_input: bool,
 }
 
-tokio::task_local! {
-    pub(crate) static PROMPT_WRITE: PromptWrite;
-}
-
 /// Note a write of the prompt: the one place for both routes.
-fn writing_prompt(as_input: bool) {
-    let _ = PROMPT_WRITE.try_with(|prompt| {
-        if !as_input || prompt.whole_input {
-            prompt.sent.store(true, Ordering::SeqCst);
-        }
-    });
+fn writing_prompt(prompt: Option<&PromptWrite>, as_input: bool) {
+    if let Some(prompt) = prompt.filter(|prompt| !as_input || prompt.whole_input) {
+        prompt.sent.store(true, Ordering::SeqCst);
+    }
 }
 
-pub(super) async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) -> Result<()> {
+pub(super) async fn write_input(
+    stdin: Option<ChildInput>,
+    mut receiver: mpsc::UnboundedReceiver<Input>,
+    prompt: Option<PromptWrite>,
+) -> Result<()> {
     let Some(mut stdin) = stdin else { return Ok(()) };
     while let Some(input) = receiver.recv().await {
         match input {
             Input::Data(data) => {
-                writing_prompt(true);
+                writing_prompt(prompt.as_ref(), true);
                 // A startup failure may close stdin before the CLI reports its cause.
                 if stdin.write_all(&data).await.is_err() || stdin.flush().await.is_err() {
                     break;
@@ -190,12 +188,12 @@ pub(super) async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::U
                 written.store(true, std::sync::atomic::Ordering::Release);
             }
             Input::Guarded(data, mut gate, delivered) => {
-                write_guarded(&mut stdin, &data, &mut gate).await?;
+                write_guarded(&mut stdin, &data, &mut gate, prompt.as_ref()).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
             }
             Input::Prepared(prepared, delivered) => {
                 let mut frame = prepared.await?;
-                write_guarded(&mut stdin, &frame.data, &mut frame.gate).await?;
+                write_guarded(&mut stdin, &frame.data, &mut frame.gate, prompt.as_ref()).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
                 (frame.delivered)();
             }
@@ -210,6 +208,7 @@ pub(super) async fn write_guarded(
     stdin: &mut (impl AsyncWrite + Unpin),
     frame: &[u8],
     gate: &mut impl FnMut() -> std::result::Result<(), Failure>,
+    prompt: Option<&PromptWrite>,
 ) -> Result<()> {
     let boundary = frame.len().checked_sub(2).filter(|&offset| &frame[offset..] == b"}\n")
         .ok_or_else(|| Failure::protocol("The held prompt is not a complete JSON frame."))?;
@@ -218,7 +217,7 @@ pub(super) async fn write_guarded(
         while offset < end {
             let count = std::future::poll_fn(|cx| {
                 gate()?;
-                writing_prompt(false);
+                writing_prompt(prompt, false);
                 Pin::new(&mut *stdin).poll_write(cx, &frame[offset..end]).map_err(Error::from)
             }).await?;
             if count == 0 || (end == frame.len() && count != end - offset) {
@@ -382,28 +381,34 @@ pub(super) async fn read_stderr(
 mod prompt_write_tests {
     use super::*;
 
-    async fn sent(whole_input: bool, work: impl Future<Output = ()>) -> bool {
-        let prompt = PromptWrite { sent: Arc::default(), whole_input };
-        let sent = Arc::clone(&prompt.sent);
-        PROMPT_WRITE.scope(prompt, work).await;
-        sent.load(Ordering::SeqCst)
+    fn prompt(whole_input: bool) -> PromptWrite {
+        PromptWrite { sent: Arc::default(), whole_input }
     }
 
-    async fn held(open: bool) {
+    fn sent(prompt: &PromptWrite) -> bool {
+        prompt.sent.load(Ordering::SeqCst)
+    }
+
+    async fn held(open: bool) -> bool {
+        let prompt = prompt(false);
         let mut gate = move || if open { Ok(()) } else { Err(Failure::cancelled()) };
-        let _ = write_guarded(&mut tokio::io::sink(), b"{}\n", &mut gate).await;
+        let _ = write_guarded(&mut tokio::io::sink(), b"{}\n", &mut gate, Some(&prompt)).await;
+        sent(&prompt)
     }
 
     #[tokio::test]
     async fn a_held_prompt_counts_once_its_gate_lets_it_be_written() {
-        assert!(!sent(false, held(false)).await, "stopped between admission and writing");
-        assert!(sent(false, held(true)).await);
+        assert!(!held(false).await, "stopped between admission and writing");
+        assert!(held(true).await);
     }
 
-    #[tokio::test]
-    async fn the_input_counts_only_where_it_is_the_prompt() {
-        assert!(!sent(false, async { writing_prompt(true) }).await, "the handshake of a held run");
-        assert!(sent(true, async { writing_prompt(true) }).await);
+    #[test]
+    fn the_input_counts_only_where_it_is_the_prompt() {
+        let (handshake, whole) = (prompt(false), prompt(true));
+        writing_prompt(Some(&handshake), true);
+        writing_prompt(Some(&whole), true);
+        assert!(!sent(&handshake), "the handshake of a held run");
+        assert!(sent(&whole));
     }
 
     #[tokio::test]
@@ -413,17 +418,15 @@ mod prompt_write_tests {
         let argv = [folder.join("no-such-cli").into_os_string()];
         let (_handle, stop) = crate::system::process::stop_channel();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let started = sent(true, async {
-            let invocation = crate::system::process::Invocation {
-                argv: &argv, cwd: &folder, input: b"prompt".to_vec(), interactive: false,
-                records: RecordMode::Json, label: "run",
-            };
-            let gate = crate::system::process::StartGate::off();
-            let mut record = |_: &[u8]| Ok(Reply::Nothing);
-            let run = crate::system::process::run_child((invocation, gate), &mut record, &stop, deadline, None);
-            assert!(run.await.is_err());
-        })
-        .await;
-        assert!(!started);
+        let invocation = crate::system::process::Invocation {
+            argv: &argv, cwd: &folder, input: b"prompt".to_vec(), interactive: false,
+            records: RecordMode::Json, label: "run",
+        };
+        let prompt = prompt(true);
+        let gate = crate::system::process::StartGate::off().counting(prompt.clone());
+        let mut record = |_: &[u8]| Ok(Reply::Nothing);
+        let run = crate::system::process::run_child((invocation, gate), &mut record, &stop, deadline, None);
+        assert!(run.await.is_err());
+        assert!(!sent(&prompt));
     }
 }

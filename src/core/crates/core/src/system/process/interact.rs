@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 #[cfg(test)]
 use super::records::CompletionRead;
-use super::records::{Input, ObservedRead, ReadProgress, read_records, read_stderr, write_input};
+use super::records::{Input, ObservedRead, PromptWrite, ReadProgress, read_records, read_stderr, write_input};
 #[cfg(test)]
 use super::{TEST_COMPLETION_READ, TEST_DELAYED_READ_LABEL, TEST_FIRST_READ_DELAY, TEST_RECORD_PAUSE};
 use super::{
@@ -31,7 +31,7 @@ use super::{
 /// phase.
 pub(super) async fn interact(
     child: &mut Child,
-    (invocation, opened): (Invocation<'_>, Option<Arc<AtomicBool>>),
+    (invocation, opened, prompt): (Invocation<'_>, Option<Arc<AtomicBool>>, Option<PromptWrite>),
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
@@ -54,7 +54,7 @@ pub(super) async fn interact(
     let (code, output) = {
         let pipes = async {
             let ((), stdout_cut, stderr_cut) = tokio::try_join!(
-                write_input(stdin, receiver),
+                write_input(stdin, receiver, prompt),
                 read_stdout(
                     stdout,
                     &mut on_record,

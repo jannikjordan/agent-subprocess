@@ -14,11 +14,11 @@ use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, c
 use crate::run::artifacts::Staging;
 use crate::run::image_input::{self, validator};
 use crate::system::process::{
-    CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
+    CHILD_ENVIRONMENT, Exit, Invocation, PromptWrite, RecordMode, Reply, Stop, check_deadline,
+    restricted_environment,
 };
 use crate::wire::protocol::RunEvent;
 use std::sync::{Arc, atomic::AtomicBool};
-use crate::system::process::{PROMPT_WRITE, PromptWrite};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Mutex;
@@ -185,9 +185,9 @@ async fn run_held<H: HeldPrompt>(
     };
     let (hold, held_stop) = crate::system::process::stop_channel();
     let prompt = PromptWrite { sent: Arc::clone(run.sent), whole_input: false };
-    let child = Box::pin(PROMPT_WRITE.scope(prompt, crate::system::process::run_child_with_settlement(
-        (invocation, gate, opened), &mut on_record, &held_stop, deadline, on_started, &settle,
-    )));
+    let child = Box::pin(crate::system::process::run_child_with_settlement(
+        (invocation, gate.counting(prompt), opened), &mut on_record, &held_stop, deadline, on_started, &settle,
+    ));
     image_input::within_acceptance(child, || turn.lock().unwrap().0.expire(), hold, stop).await
 }
 
@@ -204,8 +204,7 @@ pub(super) fn admit_prompt(
             return Err(Failure::cancelled());
         }
         check_deadline(deadline)?;
-        gate.as_mut().map_or(Ok(()), |gate| gate())?;
-        Ok(())
+        gate.as_mut().map_or(Ok(()), |gate| gate())
     };
     (command, admit, readings)
 }

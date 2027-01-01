@@ -21,7 +21,7 @@ mod session;
 mod settle;
 mod secret;
 pub(crate) use secret::Secret;
-pub(crate) use records::{PROMPT_WRITE, PromptWrite};
+pub(crate) use records::PromptWrite;
 mod spawn;
 mod stop;
 #[cfg(test)]
