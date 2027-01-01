@@ -352,6 +352,7 @@ async fn the_stop_of_an_unassigned_turn_ends_the_grants_that_wait_for_a_person()
     });
     let (mut connection, peer) = starting(&settings, &events, &store);
     started(&mut connection).await;
+    events.ledger(|ledger| ledger.verified());
     connection.receive(spawn("call", json!({})), false).await.unwrap();
     let mut run = background("task_started");
     run["task_type"] = json!("local_agent");
