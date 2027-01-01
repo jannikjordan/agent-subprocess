@@ -18,7 +18,7 @@ impl Identity {
         match self.action {
             Action::Status => Operation::Probe { extra_arguments },
             Action::SignIn => Operation::SignIn {
-                by_code: request.method == Some(Method::by_code(self.provider)),
+                method: request.method,
                 extra_arguments,
             },
             Action::SignOut => Operation::SignOut { extra_arguments },

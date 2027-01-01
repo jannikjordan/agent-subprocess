@@ -53,7 +53,8 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Claude `prompt_only` and `workspace_read` runs, resume of chats the mode started, app tools | Offered, with text, resume, answer deltas, output schema, reports, turn limits, run usage, tool inventory report, usage guard. The app's tool servers are not checked |
 | Codex `prompt_only` runs, fresh and persistent, resume of chats the mode started | Offered, with text, output schema, run usage and usage guard |
 | Codex `workspace_read` and app tools, reports, answer deltas, turn limits | Refused |
-| Claude and Codex status, usage and model reading, sign-out, sign-in by code (`code` for Claude, `device` for Codex) | Offered |
+| Claude and Codex status, usage and model reading, sign-out | Offered |
+| Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
 | Claude update check and update | Offered, see [Updates](#updates) |
 | Codex update check and update | Refused: the Codex update is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
@@ -91,6 +92,12 @@ Before the thread opens, Codex reports the account folder it uses, its configura
 - The model may still be offered Codex's code tool. It is switched off and answers every call with a refusal, so it runs no code, starts no process and reaches no file or network. Such a call is not listed in the run's events.
 - A system proxy of the computer and `HTTPS_PROXY` keep working.
 - The App Server that performs an account call reports first that it has no managed requirements. An account call has no proof of settings and features.
+
+## Sign-in
+
+Every Claude sign-in starts the CLI with the switches of the mode, after the same check of the managed settings and of the cached organization settings.
+
+The browser that a sign-in opens is your own program. The library neither checks it nor what it sends.
 
 ## Updates
 

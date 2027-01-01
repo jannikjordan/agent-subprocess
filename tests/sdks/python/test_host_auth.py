@@ -365,7 +365,29 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         else:
             self.skipTest("Claude GUI launch is qualified only on Linux, macOS and Windows")
 
+    def claude_client(self, cli, local_only):
+        options = {"local_only": True} if local_only else {}
+        return Client(executables={"claude": cli}, **options)
+
+    def mode_scenario(self, local_only):
+        # In "local calls only" the status too is asked with the switches of the mode.
+        return {"account": {"expect_argv": None}} if local_only else {}
+
+    def login_launch(self, rows, local_only):
+        """The one sign-in the CLI was started for, closed by the switches in the mode."""
+        (login,) = [row for row in rows if row["argv"][-2:] == ["auth", "login"]]
+        switches = {"--restricted", "--setting-sources=", "--settings"}
+        self.assertEqual(switches & set(login["argv"]), switches if local_only else set(), login["argv"])
+        return login
+
     async def test_claude_gui_success_without_terminal_or_login_output(self):
+        await self.gui_success(local_only=False)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    async def test_claude_gui_success_with_local_calls_only(self):
+        await self.gui_success(local_only=True)
+
+    async def gui_success(self, *, local_only):
         self.gui_desktop()
         if await self.run_in_test_terminal():
             return
@@ -376,10 +398,11 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             "ANTHROPIC_API_KEY": self.sentinel,
         }))
         cli = self.install_claude(
+            **self.mode_scenario(local_only),
             record_env=["DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "BROWSER",
                         "WAYLAND_DISPLAY", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"],
             login={
-                "expect_argv": ["auth", "login"],
+                **({} if local_only else {"expect_argv": ["auth", "login"]}),
                 "require_null_stdio": True,
                 "require_no_terminal": True,
                 "before": [{"read_stdin": {"expect": ""}}, {"stdout": self.sentinel},
@@ -388,7 +411,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             },
         )
         with self.assertNoLogs("agent_subprocess", level="DEBUG"):
-            async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+            async with self.claude_client(cli, local_only).start_sign_in("claude", method="gui") as sign_in:
                 events = await _all_events(sign_in)
                 result = await sign_in.wait()
         self.assertEqual(list(map(type, events)), [AuthStarted, AuthGuiStarted, AuthFinished])
@@ -396,7 +419,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                          ("succeeded", "signed_in_eligible", "pro"))
         self.assertNotIn(self.sentinel, repr((events, result)))
         rows = launches(self.root, "claude")
-        login = next(row for row in rows if row["argv"] == ["auth", "login"])
+        login = self.login_launch(rows, local_only)
         self.assertIsNone(login["env"]["BROWSER"])
         self.assertIsNone(login["env"]["WAYLAND_DISPLAY"])
         self.assertIsNone(login["env"]["ANTHROPIC_API_KEY"])
@@ -1417,15 +1440,22 @@ asyncio.run(main())
         self.assertEqual(result.error.code, "auth_flow_failed")
 
     async def test_claude_terminal_success(self):
+        await self.terminal_success(local_only=False)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    async def test_claude_terminal_success_with_local_calls_only(self):
+        await self.terminal_success(local_only=True)
+
+    async def terminal_success(self, *, local_only):
         if await self.run_in_test_terminal():
             return
-        cli = self.install_claude(login={
+        cli = self.install_claude(**self.mode_scenario(local_only), login={
             "before": [{"change_terminal_mode": True}, {"stdout": "fake-terminal-challenge\n"}],
             "next_account": {"report_config_dir": True, "result": {
                 "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
             }},
         })
-        async with Client(executables={"claude": cli}).start_sign_in(
+        async with self.claude_client(cli, local_only).start_sign_in(
             "claude", method="terminal", deadline_seconds=8,
         ) as sign_in:
             async with asyncio.timeout(12):
@@ -1434,8 +1464,19 @@ asyncio.run(main())
         self.assertEqual([type(event) for event in events], [AuthStarted, AuthTerminalStarted, AuthFinished])
         self.assertEqual((result.outcome, result.status), ("succeeded", "signed_in_eligible"))
         self.assertNotIn("fake-terminal-challenge", repr((events, result)))
+        self.login_launch(launches(self.root, "claude"), local_only)
         if os.name == "nt":
             self.assertIn("fake-terminal-challenge", _windows_console_text())
+
+    @unittest.skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    async def test_claude_sign_in_with_local_calls_only_refuses_before_any_start(self):
+        # A hook of the organization would run while the CLI starts.
+        cli = self.install_claude()
+        (self.root / "claude-config" / "remote-settings.json").write_text('{"hooks": {}}')
+        async with self.claude_client(cli, True).start_sign_in("claude", method="gui") as sign_in:
+            result = await sign_in.wait()
+        self.assertEqual(result.error.code, "local_only_refused", result)
+        self.assertFalse((self.root / "claude.observations.jsonl").exists())
 
     async def test_claude_terminal_windows_ctrl_c(self):
         if os.name != "nt":

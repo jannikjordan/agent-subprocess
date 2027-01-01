@@ -66,7 +66,7 @@ fn verdict(
 /// The request a row of this question stands for.
 fn operation(provider: Provider, query: &Query, name: &str) -> Operation {
     match query {
-        Query::Auth => sign_in(provider, name),
+        Query::Auth => sign_in(name),
         Query::Legacy(query) => Operation::Run(route(
             (&query.permissions, &query.selected),
             false,
@@ -81,15 +81,12 @@ fn operation(provider: Provider, query: &Query, name: &str) -> Operation {
     }
 }
 
-fn sign_in(provider: Provider, name: &str) -> Operation {
+fn sign_in(name: &str) -> Operation {
     let extra_arguments = false;
     match name {
         "auth_status" => Operation::Probe { extra_arguments },
         "sign_out" => Operation::SignOut { extra_arguments },
-        _ => Operation::SignIn {
-            by_code: name == Method::by_code(provider).feature(),
-            extra_arguments,
-        },
+        _ => Operation::SignIn { method: Method::of_feature(name), extra_arguments },
     }
 }
 

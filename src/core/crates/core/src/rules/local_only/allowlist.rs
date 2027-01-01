@@ -2,6 +2,7 @@
 //! It is asked before anything is started. A route that is not listed is
 //! refused.
 
+use crate::account::host_auth::Method;
 use super::refused;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
@@ -20,7 +21,7 @@ pub(crate) enum Operation {
     Usage { extra_arguments: bool },
     /// Model catalog reading.
     Models { extra_arguments: bool },
-    SignIn { by_code: bool, extra_arguments: bool },
+    SignIn { method: Option<Method>, extra_arguments: bool },
     SignOut { extra_arguments: bool },
     Trust,
     Install,
@@ -96,11 +97,9 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
         Operation::Models { extra_arguments } => {
             named("Reading the models", executable_rule(extra_arguments))
         }
-        Operation::SignIn { by_code, extra_arguments } => named(
+        Operation::SignIn { method, extra_arguments } => named(
             "This sign-in",
-            (!by_code)
-                .then_some("only sign-in by code is offered")
-                .or_else(|| executable_rule(extra_arguments)),
+            sign_in_rule(provider, method).or_else(|| executable_rule(extra_arguments)),
         ),
         Operation::SignOut { extra_arguments } => {
             named("Sign-out", executable_rule(extra_arguments))
@@ -130,6 +129,17 @@ fn update_rule(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Codex => Some("the Codex update is not qualified for the mode yet"),
         Provider::Claude => None,
+    }
+}
+
+/// Claude runs every one of its sign-ins with the switches of the mode. Codex
+/// has the one by code.
+fn sign_in_rule(provider: Provider, method: Option<Method>) -> Option<&'static str> {
+    match provider {
+        Provider::Claude => (!matches!(method, Some(Method::Code | Method::Gui | Method::Terminal)))
+            .then_some("only sign-in by code, in a window or in a terminal is offered"),
+        Provider::Codex => (method != Some(Method::by_code(provider)))
+            .then_some("only sign-in by code is offered"),
     }
 }
 

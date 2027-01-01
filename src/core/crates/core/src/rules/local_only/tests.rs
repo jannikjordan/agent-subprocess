@@ -1,5 +1,6 @@
 use super::allowlist::{Operation, Profile, Route, check, route_rule};
 use super::rows;
+use crate::account::host_auth::Method;
 use crate::providers::Provider;
 use crate::system::policy::{LocalOnly, Source};
 
@@ -8,7 +9,7 @@ const ON: [LocalOnly; 2] = [
     LocalOnly::On(Source::Policy),
 ];
 
-fn operations() -> Vec<Operation> {
+fn operations(provider: Provider) -> Vec<Operation> {
     let plain = Route {
         profile: Profile::PromptOnly,
         ..Route::default()
@@ -19,7 +20,7 @@ fn operations() -> Vec<Operation> {
         Operation::Probe { extra_arguments: false },
         Operation::Usage { extra_arguments: false },
         Operation::Models { extra_arguments: false },
-        Operation::SignIn { by_code: true, extra_arguments: false },
+        Operation::SignIn { method: Some(Method::by_code(provider)), extra_arguments: false },
         Operation::SignOut { extra_arguments: false },
         Operation::Trust,
         Operation::Install,
@@ -28,19 +29,33 @@ fn operations() -> Vec<Operation> {
 }
 
 #[test]
+fn claude_signs_in_by_code_window_or_terminal_and_codex_by_code() {
+    use Method::{Browser, Code, Device, Gui, Terminal};
+    for local in ON {
+        for (provider, offered) in [(Provider::Claude, &[Code, Gui, Terminal][..]), (Provider::Codex, &[Device])] {
+            for method in [Browser, Device, Gui, Terminal, Code] {
+                let asked = Operation::SignIn { method: Some(method), extra_arguments: false };
+                let checked = check(local, provider, asked);
+                assert_eq!(checked.is_ok(), offered.contains(&method), "{provider:?} {method:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn without_the_mode_no_operation_is_refused() {
     for provider in Provider::ALL {
-        for operation in operations() {
+        for operation in operations(provider) {
             assert!(check(LocalOnly::Off, provider, operation).is_ok());
         }
     }
 }
 
 #[test]
-fn the_table_offers_runs_status_code_sign_in_and_claude_update_only() {
+fn the_table_offers_runs_status_sign_in_and_claude_update_only() {
     for local in ON {
         for provider in Provider::ALL {
-            for operation in operations() {
+            for operation in operations(provider) {
                 let offered = match operation {
                     Operation::Chat | Operation::Trust | Operation::Install => false,
                     Operation::Update => provider == Provider::Claude,
