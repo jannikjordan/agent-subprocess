@@ -361,6 +361,7 @@ async fn the_stop_of_an_unassigned_turn_ends_the_grants_that_wait_for_a_person()
     let mut child = question("child");
     child["request"]["agent_id"] = json!("task");
     connection.receive(child, false).await.unwrap();
+    connection.sweep().await.unwrap();
     let cards: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
         .filter_map(|event| match event {
             ProviderEvent::Approval(card) => Some((card.key.detached(), card.key.ticket.unwrap())),
