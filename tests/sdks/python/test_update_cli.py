@@ -34,6 +34,9 @@ _SECRET = b"synthetic-response-text"
 _CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30})
 
 
+_CODEX_RELEASE = "/codex/channels/latest"
+
+
 def _latest(provider, version):
     body = f'{{"tag_name":"rust-v{version}"}}' if provider == "codex" else version
     return 200, body.encode(), {}
@@ -809,7 +812,10 @@ class CodexUpdateCheckLocalOnlyTest(UpdateHostFixture):
                 self.assertEqual(check.installed.version, VERSIONS["codex"].format("1.0.0"))
         # No switch of the mode is asked of the CLI, so an old one can be checked.
         calls = self.cli.calls()
-        self.assertEqual({tuple(call["argv"]) for call in calls}, {("--version",)})
+        # One probe to select the install and one of the selected one, per check.
+        self.assertEqual([call["argv"] for call in calls], [["--version"]] * 2)
+        self.assertEqual({request[1] for request in self.requests}, {_CODEX_RELEASE})
+        self.assertEqual(len(self.requests), 2)
         for call in calls:
             self.assertEqual(call["env"]["CODEX_EXEC_SERVER_URL"], "none")
             self.assertEqual(call["env"]["CODEX_HOME"], str(self.account))
@@ -836,12 +842,189 @@ class CodexUpdateCheckLocalOnlyTest(UpdateHostFixture):
         self.assertEqual(check.error.code, "update_check_failed", check)
         self.assertEqual(check.installed.version, VERSIONS["codex"].format("1.0.0"))
 
-    async def test_the_update_stays_refused(self):
-        with self.on_path(self.cli.directory):
-            result = await self.closed.update_cli("codex")
+
+@needs_debug_core
+@skipIf(os.name == "nt", "Windows refuses local calls only")
+class CodexUpdateLocalOnlyTest(UpdateHostFixture):
+    """With local calls only Codex is updated in a closed environment and then proven."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        account = self.root / "account"
+        account.mkdir(mode=0o700)
+        self.account = account.resolve()
+        self.enterContext(patch.dict(os.environ, {
+            "CODEX_HOME": str(self.account), "PLANTED_VARIABLE": "caller", "CODEX_RELEASE": "0.1.0",
+            "CODEX_INSTALL_DIR": str(self.root / "elsewhere"), "CURL_HOME": str(self.root),
+            "HTTPS_PROXY": "http://127.0.0.1:9"}))
+        self.closed = Client(local_only=True)
+        releases = self.account / "packages/standalone/releases/current/bin"
+        self.cli = FakeInstall(releases, "codex", "1.0.0")
+        self.launchers = self.home / ".local/bin"
+        self.launchers.mkdir(parents=True, exist_ok=True)
+        (self.launchers / "codex").symlink_to(self.cli.binary)
+        self.echo = await self.reported_settings()
+
+    async def updated(self, *directories):
+        with self.on_path(*(directories or (self.launchers,))):
+            return await self.closed.update_cli("codex")
+
+    async def reported_settings(self):
+        """What a Codex that took every setting of the launch reports."""
+        # It ends after the handshake: only the arguments of the launch matter.
+        self.offer([{"expect": {"method": "initialize"}}, {"exit": 0}])
+        await self.updated()
+        argv, = [call["argv"] for call in self.servers()]
+        pins = dict(argv[index + 1].split("=", 1) for index, word in enumerate(argv) if word == "--config")
+        config, features = {}, []
+        for key, value in pins.items():
+            if key.startswith("features."):
+                features.append({"name": key.removeprefix("features."), "enabled": value == "true",
+                                 "defaultEnabled": True})
+            elif key not in ("log_dir", "projects"):
+                *path, leaf = key.split(".")
+                table = config
+                for part in path:
+                    table = table.setdefault(part, {})
+                table[leaf] = _setting(value)
+        (self.cli.directory / "cli.jsonl").unlink()
+        return config, features
+
+    def proof(self, **changes):
+        """The dialogue of a version that shows it is closed, or does not."""
+        config, features = self.echo
+        reply = {
+            "home": str(self.account), "features": features,
+            "thread": {"id": "proof", "ephemeral": True, "path": None, "environments": [],
+                       "modelProvider": "openai"}, **changes}
+        opened = {"thread": reply["thread"], "modelProvider": "openai", "approvalPolicy": "never",
+                  "sandbox": {"type": "readOnly", "networkAccess": False}, "instructionSources": []}
+        return [
+            *_answers(1, "initialize", {"codexHome": reply["home"]}), {"expect": {"method": "initialized"}},
+            *_answers(2, "config/read", {"config": config, "layers": [{"name": {"type": "sessionFlags"}}],
+                                          "origins": {}}),
+            *_answers(3, "configRequirements/read", {"requirements": None}),
+            *_answers(4, "thread/start", opened),
+            *_answers(5, "experimentalFeature/list", {"data": reply["features"], "nextCursor": None}),
+            *_answers(6, "mcpServerStatus/list", {"data": [], "nextCursor": None}),
+        ]
+
+    def offer(self, session, *steps):
+        self.cli.script("1.0.0", *steps, self.cli.stage("1.1.0", session=session))
+
+    def starts(self):
+        return [call for call in self.cli.calls() if "argv" in call]
+
+    def servers(self):
+        """The App Servers that were started, without the help probe."""
+        return [call for call in self.starts()
+                if call["argv"][0] == "app-server" and "--help" not in call["argv"]]
+
+    def updater(self):
+        call, = [call for call in self.starts() if call["argv"][-1] == "update"]
+        return call
+
+    async def test_a_signed_out_update_runs_closed_and_proves_the_new_version(self):
+        self.offer(self.proof())
+        result = await self.updated()
+        self.assertEqual((result.outcome, result.error), ("updated", None), result)
+        self.assertEqual(result.check, VersionCheck("ok"), result)
+        update = self.updater()
+        self.assertEqual(update["argv"], ["update"])
+        env = update["env"]
+        self.assertEqual(env["CODEX_EXEC_SERVER_URL"], "none")
+        self.assertEqual((env["CODEX_NON_INTERACTIVE"], env["DO_NOT_TRACK"]), ("1", "1"))
+        self.assertEqual(env["CODEX_HOME"], str(self.account))
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:9")
+        self.assertEqual(env["PATH"], f"/usr/bin:/bin:{self.launchers}")
+        # curl reads the empty settings of the private folder, which is gone again.
+        self.assertNotEqual(env["CURL_HOME"], str(self.root))
+        self.assertFalse(Path(env["CURL_HOME"]).exists(), env["CURL_HOME"])
+        for name in ("CODEX_RELEASE", "CODEX_INSTALL_DIR", "PLANTED_VARIABLE"):
+            self.assertIsNone(env[name], name)
+        # Only version probes come before the updater, so an old version is not asked more.
+        before = [call["argv"] for call in self.starts()]
+        self.assertEqual({argv[0] for argv in before[:before.index(["update"])]}, {"--version"})
+        sent = [call["received"]["method"] for call in self.cli.calls() if "method" in call.get("received", {})]
+        self.assertNotIn("turn/start", sent)
+        self.assertNotIn("account/read", sent)
+
+    async def test_curl_finds_empty_settings_while_the_updater_runs(self):
+        self.cli.script("1.0.0", *_pause())
+        with self.on_path(self.launchers):
+            task = asyncio.create_task(self.closed.update_cli("codex"))
+            try:
+                await self.paused_child(self.cli, task)
+                folder = Path(self.updater()["env"]["CURL_HOME"])
+                self.assertEqual((folder / ".curlrc").read_bytes(), b"")
+                refused = await self.closed.sign_out("codex")
+                self.assertEqual(refused.error.code, "auth_busy", refused)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    async def test_another_launcher_than_the_official_one_is_not_updated(self):
+        self.offer(self.proof())
+        result = await self.updated(self.cli.directory)
+        self.assertEqual((result.error.code, result.error.reason),
+                         ("installer_unavailable", "package_managed_installation"), result)
+        self.assertEqual({call["argv"][0] for call in self.starts()}, {"--version"})
+
+    async def test_a_configuration_of_the_computer_refuses_before_any_start(self):
+        for path in (self.root / "codex-managed_config.toml", self.account / ".env"):
+            with self.subTest(path.name):
+                path.write_text("")
+                result = await self.updated()
+                self.assertEqual(result.error.code, "local_only_refused", result)
+                self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+                path.unlink()
+
+    async def test_a_dotenv_that_appears_during_the_update_refuses_the_new_version_too(self):
+        self.offer(self.proof())
+        with self.on_path(self.launchers), self.held("update-verify") as gate:
+            task = asyncio.create_task(self.closed.update_cli("codex"))
+            await self.reach(gate)
+            (self.account / ".env").write_text("")
+            (gate / "resume").touch()
+            result = await task
         self.assertEqual(result.error.code, "local_only_refused", result)
-        self.assertIn("the Codex update is not qualified for the mode yet", result.error.message)
-        self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+        self.assertEqual(result.before.version, VERSIONS["codex"].format("1.0.0"), result)
+        self.assertEqual(self.servers(), [])
+
+    async def test_the_new_version_is_judged_by_what_it_shows(self):
+        on = [{**row, "enabled": True} for row in self.echo[1]]
+        for name, session, status in (
+            ("a feature is on", self.proof(features=on), "unfit"),
+            ("no feature is listed", self.proof(features=[]), "unfit"),
+            ("another account folder", self.proof(home=str(self.root)), "unproven"),
+            ("no answer", self.proof()[:2], "unproven"),
+            ("no clean end", [*self.proof(), {"exit": 3}], "unproven"),
+        ):
+            with self.subTest(name):
+                self.offer(session)
+                result = await self.updated()
+                self.assertEqual((result.outcome, result.error), ("updated", None), result)
+                self.assertEqual(result.check.status, status, result)
+
+    async def test_a_new_version_without_a_required_option_is_unfit(self):
+        self.cli.script("1.0.0", self.cli.stage({"unknown_option": "--config"}))
+        result = await self.updated()
+        self.assertEqual((result.outcome, result.check.status), ("unchanged", "unfit"), result)
+
+
+def _setting(value):
+    """A pinned setting as `config/read` reports it."""
+    if value[:1] == value[-1:] == "'":
+        return value[1:-1]
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def _answers(identifier, method, result):
+    return [{"expect": {"id": identifier, "method": method}}, {"send": {"id": identifier, "result": result}}]
 
 
 def _account(plan):

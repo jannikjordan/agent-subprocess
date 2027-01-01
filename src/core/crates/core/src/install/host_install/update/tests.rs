@@ -1,4 +1,6 @@
 use super::*;
+use super::updater::update_environment;
+use crate::system::platform::Environment;
 use crate::wire::protocol::Inbound;
 
 fn request(fields: &str) -> Vec<u8> {

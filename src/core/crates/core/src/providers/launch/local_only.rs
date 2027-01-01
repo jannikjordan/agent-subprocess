@@ -18,7 +18,7 @@ const LOCAL_ONLY_ENV: [(&str, &str); 2] =
 
 /// Codex without a local environment: no thread, resumed ones included, gets a
 /// place to run a command or touch a file.
-const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
+pub(crate) const CODEX_NO_ENVIRONMENT: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
 
 /// Every Codex feature the mode pins off, and whether Codex has to report it.
 /// Required is each one that starts a process, loads code or connects

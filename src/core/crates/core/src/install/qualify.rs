@@ -4,6 +4,7 @@
 use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::{HelpCache, Installation};
 use crate::providers::claude_session::closed_check;
+use crate::providers::codex_app_server;
 use crate::system::process::command;
 use crate::providers::Provider;
 use crate::run::operation::{base_launches, probe_directory};
@@ -71,8 +72,8 @@ impl Check {
     }
 }
 
-/// Whether `binary` declares every option the library launches it with and, for
-/// Claude with local calls only, shows without a prompt that it is closed. Only
+/// Whether `binary` declares every option the library launches it with and, with
+/// local calls only, shows without a prompt that it is closed. Only
 /// a missing option or a contradicted proof is `unfit`. Help that cannot be read, a refused start, a full
 /// disk, a stop, the deadline or the account say nothing about the version. Only
 /// an unsafe cleanup is an error.
@@ -97,9 +98,16 @@ pub(crate) async fn fits(
         if let Some(problem) = installation.missing(&[&account, &run]).await? {
             return Ok(Some((problem, installation.unread_help)));
         }
-        if provider == Provider::Claude && local_only.is_on() {
-            let argv = command(&[binary.as_os_str().into()], run.argv());
-            closed_check::shows_closed(binary, &argv, cwd, local_only, stop, deadline).await?;
+        if local_only.is_on() {
+            match provider {
+                Provider::Claude => {
+                    let argv = command(&[binary.as_os_str().into()], run.argv());
+                    closed_check::shows_closed(binary, &argv, cwd, local_only, stop, deadline).await?;
+                }
+                Provider::Codex => {
+                    codex_app_server::closed_check::shows_closed(binary, cwd, local_only, stop, deadline).await?;
+                }
+            }
         }
         Ok::<_, Error>(None)
     };
