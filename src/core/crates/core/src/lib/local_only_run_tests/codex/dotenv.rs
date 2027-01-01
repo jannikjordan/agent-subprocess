@@ -112,7 +112,7 @@ impl Operation {
             }
             Self::SignIn => {
                 let frame = auth_frame(fake, json!({"action":"sign_in", "method":"device"}));
-                account_call(fake, Vec::new(), frame).await
+                account_call(fake, device_sign_in(), frame).await
             }
         }
     }

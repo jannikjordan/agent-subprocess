@@ -706,11 +706,10 @@ fn signed(account: Value) -> Value {
     json!({"account":account, "requiresOpenaiAuth":true})
 }
 
-#[tokio::test]
-async fn a_codex_sign_in_by_device_code_runs_in_the_mode() {
+/// The App Server's side of a sign-in by device code that succeeds.
+fn device_sign_in() -> Vec<Value> {
     const LOGIN: &str = "00000000-0000-4000-8000-00000000000a";
-    let fake = host();
-    let script = vec![
+    vec![
         json!({"expect":{"id":3, "method":"account/login/start",
             "params":{"type":"chatgptDeviceCode"}}}),
         respond(3, json!({"type":"chatgptDeviceCode", "loginId":LOGIN,
@@ -718,7 +717,13 @@ async fn a_codex_sign_in_by_device_code_runs_in_the_mode() {
         notify("account/login/completed", json!({"loginId":LOGIN, "success":true})),
         json!({"expect":{"id":4, "method":"account/read"}}),
         respond(4, signed(json!({"type":"chatgpt", "planType":"plus"}))),
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn a_codex_sign_in_by_device_code_runs_in_the_mode() {
+    let fake = host();
+    let script = device_sign_in();
     let frame = auth_frame(&fake, json!({"action":"sign_in", "method":"device"}));
     let result = account_call(&fake, script, frame).await;
     assert_eq!(result["outcome"], "succeeded", "{result}");
