@@ -177,6 +177,8 @@ class ProviderTurnTest(ProviderTurnCase):
             user("Second"), native("claude.system_init"), said("whose"), ended("whose", 2),
             claude_control("interrupt", "unassigned-2"),
             native("claude.control_success", response={"request_id": "unassigned-2"}),
+            # The stop covers the sub-agents too: the next message waits for their end.
+            task("task_updated", patch={"status": "killed"}),
             ended("", 9, user_message_uuid=MINE), user("Third"), native("claude.system_init"), said("third", user_message_uuid=MINE),
             ended("third", 3, user_message_uuid=MINE),
         )
