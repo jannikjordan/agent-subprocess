@@ -117,7 +117,7 @@ impl RunOutcome {
     /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
     pub fn finish(
-        self,
+        mut self,
         writer: &Writer,
         stop: &Stop,
         cleanup: Option<Failure>,
