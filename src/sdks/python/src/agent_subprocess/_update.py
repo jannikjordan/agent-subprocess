@@ -65,12 +65,12 @@ class CliUpdateResult:
 _FRAMES = {"hello": frames.HELLO, "finished": frames.UPDATE_FINISHED}
 
 
-def _checked(data):
-    """Whether a success carries the check this SDK asked for, as the schema's
-    result shapes say it: `ok` names the version, anything else says why."""
+def _check_holds(data):
+    """Whether a check, in any result, is as the schema's result shapes say:
+    `ok` names the version, anything else says why."""
     check = data.get("check")
     if check is None:
-        return False
+        return True
     diagnostics = tables.CHECK_DIAGNOSTICS.get(check["status"])
     return "after" in data if diagnostics is None else set(diagnostics) <= check.keys()
 
@@ -106,11 +106,13 @@ class UpdateOperation(OperationFacts):
         if self.action == "check":
             promised = "installed" in data and ("reason" in data or {"available_version", "update_available"} <= data.keys())
         else:
-            promised = "before" in data and _checked(data)
+            # A success carries the check this SDK asked for.
+            promised = "before" in data and "check" in data
         if not ((data.get("action") == self.action or unread)
                 and (not success or (outcome == "checked") == (self.action == "check"))
                 and outcome_holds(success, error, promised)
-                and known_setup(self.provider, data.get("setup_url"))):
+                and known_setup(self.provider, data.get("setup_url"))
+                and _check_holds(data)):
             raise _bad_frame("Invalid update outcome.")
         self.terminal = True
         return Finished(self._result(outcome, data, RunError(**error) if error else None))

@@ -370,3 +370,127 @@ fn a_personal_plan_name_does_not_replace_the_served_settings_state() {
         assert!(!exchange.turn.released());
     }
 }
+
+/// How a reply is judged: it passes, lacks a part, or says it is not closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Class {
+    Shown,
+    Missing,
+    Contradiction,
+}
+use Class::{Contradiction as C, Missing as M, Shown as S};
+
+/// One member: its JSON pointer, a wrong type, a wrong value and the expected
+/// class of absent, null, wrong type and wrong value.
+type Member = (&'static str, Value, Value, [Class; 4]);
+
+fn initialize_members() -> Vec<Member> {
+    let account = json!({"apiProvider":"bedrock","subscriptionType":"Claude Max"});
+    vec![
+        ("/remote_control_available", json!("no"), json!(true), [M, M, C, C]),
+        ("/account", json!("me"), account, [M, M, C, C]),
+        ("/account/apiProvider", json!(1), json!("bedrock"), [M, M, C, C]),
+        ("/account/apiKeySource", json!(1), json!("ANTHROPIC_API_KEY"), [S, C, C, C]),
+        ("/account/tokenSource", json!(1), json!("none"), [S, C, C, C]),
+        ("/account/subscriptionType", json!(5), json!("Claude Team"), [M, M, C, C]),
+        ("/commands", json!({}), json!(["x"]), [M, M, C, C]),
+        ("/skills", json!({}), json!(["x"]), [S, C, C, C]),
+        ("/agents", json!({}), json!([{"source":"userSettings"}]), [M, M, C, C]),
+        ("/agents/0/source", json!(1), json!("userSettings"), [S, C, C, C]),
+    ]
+}
+
+fn settings_members() -> Vec<Member> {
+    let other = json!({"source":"userSettings","settings":{}});
+    let sources = json!([other]);
+    let hooks = json!({"disableAllHooks":false});
+    vec![
+        ("/sources", json!("flags"), sources, [M, M, C, C]),
+        ("/sources/0", json!("flags"), other.clone(), [C, C, C, C]),
+        ("/sources/0/source", json!(1), json!("userSettings"), [C, C, C, C]),
+        ("/sources/0/settings", json!("all"), hooks.clone(), [M, M, C, C]),
+        // Without the managed record the flag settings stand alone.
+        ("/sources/1", json!("policy"), other, [S, C, C, C]),
+        ("/sources/1/source", json!(1), json!("userSettings"), [C, C, C, C]),
+        ("/sources/1/settings", json!("all"), json!({"hooks":{}}), [M, M, C, C]),
+        ("/effective", json!("all"), hooks, [M, M, C, C]),
+        ("/effective/disableAllHooks", json!("yes"), json!(false), [C, C, C, C]),
+        ("/remote_control_policy_lock_reason", json!(1), json!(""), [M, M, C, C]),
+        ("/served_settings_state", json!(1), json!("pending"), [M, M, C, C]),
+    ]
+}
+
+/// Set the member at `pointer`, or remove it.
+fn change(reply: &mut Value, pointer: &str, value: Option<&Value>) {
+    let (parent, name) = pointer.rsplit_once('/').unwrap();
+    match reply.pointer_mut(parent).unwrap() {
+        Value::Array(list) => {
+            let at: usize = name.parse().unwrap();
+            match value {
+                Some(value) => list[at] = value.clone(),
+                None => drop(list.remove(at)),
+            }
+        }
+        parent => {
+            let members = parent.as_object_mut().unwrap();
+            match value {
+                Some(value) => drop(members.insert(name.to_owned(), value.clone())),
+                None => drop(members.remove(name)),
+            }
+        }
+    }
+}
+
+fn class(result: Result<(), Failure>) -> Class {
+    match result {
+        Ok(()) => S,
+        Err(failure) if failure.contradicts_the_proof() => C,
+        Err(_) => M,
+    }
+}
+
+/// Every member absent, null, of a wrong type and with a wrong value, alone and
+/// beside a wrong value of every later member.
+#[test]
+fn every_member_of_every_reply_has_its_class() {
+    let proof = Proof::local_only(&argv());
+    let mut managed = settings_reply();
+    managed["sources"].as_array_mut().unwrap().push(json!({"source":"policySettings","settings":{}}));
+    let mut initialize = initialize_reply();
+    initialize["skills"] = json!([]);
+    let servers = vec![("/mcpServers", json!("none"), json!([{}]), [M, M, C, C])];
+    type Check = fn(&Proof, &Value) -> Result<(), Failure>;
+    let replies: [(Value, Vec<Member>, Check); 3] = [
+        (initialize, initialize_members(), Proof::initialized),
+        (managed, settings_members(), Proof::settings),
+        (json!({"mcpServers":[]}), servers, Proof::no_servers),
+    ];
+    let mut wrong = Vec::new();
+    for (base, members, check) in replies {
+        assert_eq!(class(check(&proof, &base)), S);
+        for (at, (pointer, wrong_type, wrong_value, expected)) in members.iter().enumerate() {
+            let variants = [None, Some(&Value::Null), Some(wrong_type), Some(wrong_value)];
+            for (variant, expected) in variants.into_iter().zip(expected) {
+                let mut reply = base.clone();
+                change(&mut reply, pointer, variant);
+                let found = class(check(&proof, &reply));
+                if found != *expected {
+                    wrong.push(format!("{pointer} {variant:?}: {found:?}, not {expected:?}"));
+                }
+                for (later, _, contradiction, _) in &members[at + 1..] {
+                    if later.starts_with(&format!("{pointer}/")) {
+                        continue;
+                    }
+                    // The later member first: removing a list entry moves the ones after it.
+                    let mut reply = base.clone();
+                    change(&mut reply, later, Some(contradiction));
+                    change(&mut reply, pointer, variant);
+                    if class(check(&proof, &reply)) != C {
+                        wrong.push(format!("{pointer} {variant:?} beside {later}: no contradiction"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

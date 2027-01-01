@@ -83,6 +83,14 @@ class UpdateFrameTest(IsolatedAsyncioTestCase):
         with self.assertRaises(WireError):
             _operation("update").accept(_finished({name: value for name, value in row.items() if name != "check"}))
 
+    def test_a_check_of_an_error_result_is_validated_too(self):
+        row = next(row for row in _frames("update-valid-frames.json")
+                   if row["outcome"] == "error" and "after" in row)
+        _operation("update").accept(_finished({**row, "check": {"status": "ok"}}))
+        for check in ({"status": "unfit"}, {"status": "unproven", "code": "timeout"}):
+            with self.subTest(check=check), self.assertRaises(WireError):
+                _operation("update").accept(_finished({**row, "check": check}))
+
     def test_an_answer_for_the_other_action_is_rejected(self):
         for row in _frames("update-valid-frames.json"):
             if "action" not in row:
@@ -560,6 +568,8 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
         for name, account in (
             ("a plan", {**_SIGNED_OUT, "subscriptionType": "max"}),
             ("no method", {"loggedIn": False}),
+            ("a key source", {**_SIGNED_OUT, "apiKeySource": "ANTHROPIC_API_KEY"}),
+            ("a token source", {**_SIGNED_OUT, "tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"}),
         ):
             with self.subTest(name):
                 self.cli.account = account

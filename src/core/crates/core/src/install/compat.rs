@@ -511,7 +511,8 @@ impl<'a> Installation<'a> {
         match self.capture_probe(args, limit, deadline).await {
             Ok((Exit { code: 0, .. }, output)) => Ok(Some(output)),
             Ok((exit, _)) => {
-                match unknown_probe_option(&exit.stderr).filter(|_| self.local_only.is_on()) {
+                let option = unknown_probe_option(self.provider, &exit.stderr);
+                match option.filter(|_| self.local_only.is_on()) {
                     Some(option) => {
                         Err(crate::rules::local_only::unknown_option("Claude Code", option).into())
                     }
