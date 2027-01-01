@@ -87,7 +87,8 @@ pub(super) fn failure_of(turn: &Turn) -> Option<Finding> {
     let error = turn.result.error.as_ref()?;
     let code = error["code"].as_str().unwrap_or("core_error");
     let message = error["message"].as_str().unwrap_or_default();
-    let finding = if turn.defect || BROKEN.contains(&code) {
+    // A refused account says nothing about the CLI, whatever else the run shows.
+    let finding = if !turn.api_refused && (turn.defect || BROKEN.contains(&code)) {
         Finding::broken(code, message)
     } else {
         Finding::not_tested(code, message)
@@ -161,6 +162,17 @@ mod tests {
         ));
         (result.error, result.text) = (None, Some("NONE".to_owned()));
         Turn { result, sent: true, defect: false, api_refused: false, used_tool: false }
+    }
+
+    #[test]
+    fn a_refused_account_is_never_broken_and_ends_the_test() {
+        for (code, defect) in [("output_invalid", false), ("protocol_error", true)] {
+            let mut turn = answered(Provider::Claude);
+            turn.result.error = Some(Failure::new(code, "Refused.").to_json());
+            (turn.defect, turn.api_refused) = (defect, true);
+            let finding = failure_of(&turn).unwrap();
+            assert_eq!((finding.status, finding.ends_the_test()), (Status::NotTested, true), "{code}");
+        }
     }
 
     #[test]

@@ -279,11 +279,7 @@ pub(super) async fn read_records(
             }
             // An empty buffer after the last newline is not a record.
             if !record.is_empty() && (mode == RecordMode::Text || !is_blank(&record)) {
-                // A kill, a cut or a full disk leaves such a record, so it shows no defect.
-                handle_record(&record, on_record, replies.as_ref()).map_err(|error| match error {
-                    Error::Fail(failure) => failure.without_defect().into(),
-                    other => other,
-                })?;
+                handle_record(&record, on_record, replies.as_ref())?;
             }
             return Ok(false);
         }

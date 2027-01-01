@@ -134,7 +134,7 @@ pub(crate) async fn run_to_end(
     let sent = Arc::new(AtomicBool::new(false));
     let mut outcome = run(request, writer, stop, deadline, (local_only, &sent)).await;
     let defect = outcome.error.as_ref().is_some_and(Failure::shows_a_defect);
-    let api_refused = outcome.error.as_ref().is_some_and(Failure::is_api_refusal);
+    let api_refused = outcome.error.is_some() && outcome.decoder.api_refused;
     let cleanup = outcome.settle(writer, stop, deadline).await;
     outcome.finish(writer, stop, cleanup, deadline);
     Ended { prompt_sent: sent.load(Ordering::SeqCst), defect, api_refused }

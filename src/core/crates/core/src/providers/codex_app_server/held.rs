@@ -31,6 +31,8 @@ pub(crate) enum TurnUpdate {
     Started,
     Usage(RunUsage),
     Answered(Option<String>),
+    /// The status the API gave with an error, which need not be the last one.
+    ApiStatus(Option<u64>),
     Failed(Failure),
 }
 

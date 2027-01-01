@@ -10,6 +10,7 @@ use crate::providers::Provider;
 use crate::run::operation::{
     base_launches, check_platform, probe_directory, probe_environment, select_installation,
 };
+use crate::system::platform::Identity;
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{CHILD_ENVIRONMENT, Stop, restricted_environment, settle_orphans};
@@ -35,7 +36,7 @@ pub(super) struct Binary {
     stamp: Option<Stamp>,
 }
 
-type Stamp = (u64, Option<SystemTime>, u64);
+type Stamp = (u64, Option<SystemTime>, Identity);
 
 impl Binary {
     fn of(path: PathBuf) -> Self {
@@ -54,11 +55,7 @@ impl Binary {
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let seen = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let file = std::os::unix::fs::MetadataExt::ino(&seen);
-    #[cfg(not(unix))]
-    let file = 0;
-    Some((seen.len(), seen.modified().ok(), file))
+    Some((seen.len(), seen.modified().ok(), Identity::of_file(path).ok()?))
 }
 
 /// Find the CLI the runs will take and check it without a prompt.
@@ -154,4 +151,26 @@ async fn fits(
     };
     let claimed = held.as_ref().map(|(store, _locks)| store);
     qualify::fits(provider, binary, local_only, claimed, stop, deadline).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::platform::TemporaryDirectory;
+
+    #[test]
+    fn another_file_of_the_same_size_and_time_is_not_the_selected_one() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let (chosen, other) = (folder.path().join("chosen"), folder.path().join("other"));
+        std::fs::write(&chosen, "first").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let written = std::fs::metadata(&chosen).unwrap().modified().unwrap();
+        let file = std::fs::File::options().write(true).open(&other).unwrap();
+        file.set_modified(written).unwrap();
+        drop(file);
+        let binary = Binary::of(chosen.clone());
+        assert!(binary.check().is_ok());
+        std::fs::rename(&other, &chosen).unwrap();
+        assert!(binary.check().is_err());
+    }
 }

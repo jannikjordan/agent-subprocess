@@ -220,6 +220,11 @@ class ShownByTheCli(Case):
         for stdout, status in (('{"type":"sys', "not_tested"), ("not json\n", "broken")):
             with self.subTest(stdout=stdout):
                 self.assertEqual(await self.status_of([{"stdout": stdout}]), status)
+                # A run with a schema keeps the record's failure for its end.
+                self.setUp()
+                client = self.install("claude", claude_answers(schema=[{"stdout": stdout}]))
+                report = await self.report(client, "claude", ("output_schema",))
+                self.assertEqual(report.results[0].status, status, report)
 
     async def test_an_api_refusal_of_the_account_ends_the_test_with_any_text(self):
         for status, sent in ((403, 1), (429, 1), (500, 2)):
@@ -230,6 +235,14 @@ class ShownByTheCli(Case):
                 client = self.install("claude", claude_answers(first=failed))
                 report = await self.report(client, "claude")
                 self.assertEqual(report.sent_prompts, sent, report)
+
+    async def test_an_api_refusal_stays_when_another_error_ends_the_run(self):
+        failed = claude_turn("Refused.", is_error=True, api_error_status=403)
+        later = claude_turn("Failed.", is_error=True)[-1]
+        client = self.install("claude", claude_answers(first=[*failed, later]))
+        report = await self.report(client, "claude")
+        self.assertEqual(report.sent_prompts, 1, report)
+        self.assertEqual({row.status for row in report.results}, {"not_tested"}, report)
 
 
 class FakeCli(Case):

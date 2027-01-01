@@ -1096,6 +1096,35 @@ async fn what_a_held_codex_run_ends_with_says_why() {
     let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
     assert!(run.api_refused, "{result}");
 
+    // A refusal of the account stays, whichever error comes later.
+    let refusal = |status: u16| json!({"message":"Something went wrong.",
+        "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}});
+    let refused = notify("error", json!({"threadId":THREAD, "turnId":TURN, "willRetry":true,
+        "error":refusal(403)}));
+    let later = [
+        turn_ended("failed", refusal(500)),
+        notify("item/started", json!({"threadId":THREAD, "turnId":TURN,
+            "item":{"type":"commandExecution", "id":"item"}})),
+    ];
+    for after in later {
+        let mut server = Server::new();
+        server.turn.truncate(1);
+        server.turn.extend([refused.clone(), after]);
+        let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+        assert!(run.api_refused, "{result}");
+    }
+
+    // A result of another thread is a defect, one without a thread is not.
+    for (thread, defect) in [(json!("other"), true), (Value::Null, false)] {
+        let mut server = Server::new();
+        server.turn.truncate(1);
+        let mut ended = turn_ended("completed", Value::Null);
+        ended["send"]["params"]["threadId"] = thread;
+        server.turn.push(ended);
+        let (run, result) = ended_in_mode(&server, &host(), json!({})).await;
+        assert_eq!((result["status"].as_str(), run.defect), (Some("failed"), defect), "{result}");
+    }
+
     // A request to approve a tool is a tool about to be used.
     let mut server = Server::new();
     server.turn.truncate(1);

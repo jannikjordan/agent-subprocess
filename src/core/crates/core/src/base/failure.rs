@@ -19,8 +19,6 @@ pub struct Failure {
     contradiction: bool,
     /// The CLI itself showed the defect this failure is about.
     defect: bool,
-    /// The provider's API refused the account, whatever the code and text say.
-    api_refused: bool,
     /// The refusal holds for every CLI of the account, whichever is tried.
     account_wide: bool,
 }
@@ -35,7 +33,6 @@ impl Failure {
             resets_at: None,
             contradiction: false,
             defect: false,
-            api_refused: false,
             account_wide: false,
         }
     }
@@ -72,17 +69,6 @@ impl Failure {
             .zip(asked)
             .is_some_and(|(reported, asked)| reported != asked);
         if differs { self.defect() } else { self }
-    }
-
-    /// Keep what the API's status says about the account: another prompt would
-    /// meet the same refusal.
-    pub(crate) fn with_api_status(mut self, status: Option<u64>) -> Self {
-        self.api_refused |= matches!(status, Some(401 | 402 | 403 | 429));
-        self
-    }
-
-    pub(crate) fn is_api_refusal(&self) -> bool {
-        self.api_refused
     }
 
     pub(crate) fn shows_a_defect(&self) -> bool {

@@ -265,6 +265,14 @@ async fn only_the_prompt_frame_of_a_held_run_counts_as_sent() {
         let (run, result) = ended(&fake, request, &stop).await;
         assert_eq!((result["status"].as_str(), run.defect), (Some("failed"), defect), "{result}");
     }
+    // An offered tool is marked also where another part of the report is refused first.
+    let (fake, request) = proven("max", |script| {
+        let init = script.iter_mut().find(|step| step["send"]["subtype"] == "init").unwrap();
+        init["send"]["tools"] = json!(["Read"]);
+        init["send"]["plugins"] = json!([{"name":"other", "path":"elsewhere"}]);
+    });
+    let (run, result) = ended(&fake, request, &stop).await;
+    assert!(run.defect, "{result}");
     // The proof fails after its own guarded requests were written.
     let (fake, request) = proven("max", |script| {
         reply_of(script, 5)["mcpServers"] = json!([{"name":"other", "status":"connected"}]);

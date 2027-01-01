@@ -297,15 +297,21 @@ impl Proof {
 
     /// Check a `system/init` record, the first report after the prompt.
     pub(crate) fn report(&self, record: &Value) -> Result<(), Failure> {
+        let offered = loaded(&record["mcp_servers"])
+            || names(&record["tools"]).is_some_and(|tools| !self.allows(&tools));
+        offering(self.judge_report(record), offered)
+    }
+
+    fn allows(&self, tools: &[&str]) -> bool {
+        tools.iter().all(|tool| self.tools.iter().any(|allowed| allowed == tool))
+    }
+
+    fn judge_report(&self, record: &Value) -> Result<(), Failure> {
         if !self.is_of_a_key() {
             self.own_setup(record)?;
         }
-        let tools = names(&record["tools"]).is_some_and(|tools| {
-            tools.iter().all(|tool| self.tools.iter().any(|allowed| allowed == tool))
-        });
-        let offered = loaded(&record["mcp_servers"])
-            || names(&record["tools"]).is_some_and(|_| !tools);
-        let checked = self.require(
+        let tools = names(&record["tools"]).is_some_and(|tools| self.allows(&tools));
+        self.require(
             tools
                 && empty_list(&record["mcp_servers"])
                 && record["permissionMode"] == "dontAsk"
@@ -315,8 +321,7 @@ impl Proof {
                     record["apiKeySource"] == "none"
                 },
             "Claude reported tools, servers or a mode that the run did not ask for",
-        );
-        offering(checked, offered)
+        )
     }
 
     /// What `system/init` says about commands, skills, agents and plugins. A
