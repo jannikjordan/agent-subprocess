@@ -59,6 +59,7 @@ mod tests {
     use super::*;
     use crate::providers::{Decoder, Permission, Provider};
     use crate::system::claims::{Claim, StartedChat, Store};
+    use crate::system::platform::create_private_directory;
     use crate::wire::protocol::Writer;
     use std::fs;
     use std::time::Duration;
@@ -80,8 +81,9 @@ mod tests {
 
     async fn suspended(name: &str) -> Suspended {
         let root = std::env::temp_dir().join(format!("compact-{name}-{}", std::process::id()));
-        for folder in ["workspace", "store", "claims"] {
-            fs::create_dir_all(root.join(folder)).unwrap();
+        // Private whatever the umask of the host says: a claim demands it.
+        for folder in ["", "workspace", "store", "claims"] {
+            create_private_directory(&root.join(folder)).unwrap();
         }
         let root = fs::canonicalize(root).unwrap();
         let store = Store::new(Provider::Claude, Some(root.join("store")))
