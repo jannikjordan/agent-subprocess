@@ -781,6 +781,69 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
         self.assertFalse((self.cli.directory / "cli.jsonl").exists())
 
 
+@needs_debug_core
+@skipIf(os.name == "nt", "Windows refuses local calls only")
+class CodexUpdateCheckLocalOnlyTest(UpdateHostFixture):
+    """With local calls only Codex is checked for an update, and not updated."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.account = self.root / "account"
+        self.account.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, {
+            "CODEX_HOME": str(self.account), "PLANTED_VARIABLE": "caller"}))
+        self.closed = Client(local_only=True)
+        self.cli = FakeInstall(self.account / "packages/standalone/releases/current/bin", "codex", "1.0.0")
+
+    async def checked(self, latest="1.1.0", cli=None):
+        self.reply = _latest("codex", latest)
+        with self.on_path((cli or self.cli).directory):
+            return await self.closed.check_cli_update("codex")
+
+    async def test_a_newer_and_the_current_version_are_reported_and_nothing_else_runs(self):
+        for latest, newer in (("1.1.0", True), ("1.0.0", False)):
+            with self.subTest(latest=latest):
+                check = await self.checked(latest)
+                self.assertEqual((check.outcome, check.error, check.reason), ("checked", None, None), check)
+                self.assertEqual((check.available_version, check.update_available), (latest, newer))
+                self.assertEqual(check.installed.version, VERSIONS["codex"].format("1.0.0"))
+        # No switch of the mode is asked of the CLI, so an old one can be checked.
+        calls = self.cli.calls()
+        self.assertEqual({tuple(call["argv"]) for call in calls}, {("--version",)})
+        for call in calls:
+            self.assertEqual(call["env"]["CODEX_EXEC_SERVER_URL"], "none")
+            self.assertEqual(call["env"]["CODEX_HOME"], str(self.account))
+            self.assertIsNone(call["env"]["PLANTED_VARIABLE"])
+
+    async def test_a_package_managed_install_is_reported(self):
+        other = FakeInstall(self.root / "other", "codex", "1.0.0")
+        check = await self.checked(cli=other)
+        self.assertEqual((check.outcome, check.reason), ("checked", "package_managed_installation"), check)
+        self.assertEqual((check.remedy, self.requests), ("manual_install", []))
+
+    async def test_a_managed_configuration_refuses_before_any_start(self):
+        (self.root / "codex-managed_config.toml").write_text("")
+        check = await self.checked()
+        self.assertEqual(check.error.code, "local_only_refused", check)
+        self.assertIn("managed Codex configuration", check.error.message)
+        self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+        self.assertEqual(self.requests, [])
+
+    async def test_a_release_host_that_cannot_be_reached_fails_the_check(self):
+        self.reply = (503, b"", {})
+        with self.on_path(self.cli.directory):
+            check = await self.closed.check_cli_update("codex")
+        self.assertEqual(check.error.code, "update_check_failed", check)
+        self.assertEqual(check.installed.version, VERSIONS["codex"].format("1.0.0"))
+
+    async def test_the_update_stays_refused(self):
+        with self.on_path(self.cli.directory):
+            result = await self.closed.update_cli("codex")
+        self.assertEqual(result.error.code, "local_only_refused", result)
+        self.assertIn("the Codex update is not qualified for the mode yet", result.error.message)
+        self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+
+
 def _account(plan):
     return {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
             "subscriptionType": plan}

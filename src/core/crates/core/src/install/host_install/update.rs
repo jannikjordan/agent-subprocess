@@ -1,6 +1,7 @@
 //! Report and run the CLI's own update for the two official layouts.
 
 use crate::account::local_only::admit_start;
+use crate::rules::local_only;
 use crate::system::policy::LocalOnly;
 use super::verify::{self, Context, Destination, destination_failure, stage_failure};
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
@@ -60,6 +61,14 @@ pub struct Request {
 }
 
 impl Request {
+    /// What "local calls only" is asked about.
+    pub(crate) fn operation(&self) -> local_only::Operation {
+        match self.action {
+            Action::Check => local_only::Operation::UpdateCheck,
+            Action::Update => local_only::Operation::Update,
+        }
+    }
+
     /// The action the result of a refused request echoes.
     pub(crate) fn refused(&self, id: &protocol::RunIdentity, failure: &Failure) -> Value {
         json!({
@@ -101,7 +110,7 @@ pub(crate) async fn run(
         };
         if local_only.is_on() && matches!(request.action, Action::Update) && !request.version_check {
             let rule = "the app's SDK cannot read the check of the new version";
-            return Err(crate::rules::local_only::refused("Updating a CLI", rule));
+            return Err(local_only::refused("Updating a CLI", rule));
         }
         operation
             .in_mode_environment(async {
@@ -313,7 +322,7 @@ impl Operation<'_> {
         self.check_running()?;
         checked.map_err(|error| {
             let rule = "the plan of the signed-in account could not be read as one the mode offers";
-            stage_failure(error, crate::rules::local_only::refused("Updating a CLI", rule))
+            stage_failure(error, local_only::refused("Updating a CLI", rule))
         })
     }
 

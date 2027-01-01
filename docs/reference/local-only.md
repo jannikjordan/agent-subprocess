@@ -55,8 +55,8 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Codex `workspace_read` and app tools, reports, answer deltas, turn limits, `compact()` | Refused |
 | Claude and Codex status, usage and model reading, sign-out | Offered |
 | Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
-| Claude update check and update | Offered, see [Updates](#updates) |
-| Codex update check and update | Refused: the Codex update is not qualified for the mode yet |
+| Claude update check and update, Codex update check | Offered, see [Updates](#updates) |
+| Codex update | Refused: the Codex update is not qualified for the mode yet |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install, other sign-in methods | Refused |
@@ -101,7 +101,19 @@ The browser that a sign-in opens is your own program. The library neither checks
 
 ## Updates
 
-`check_cli_update("claude")` and `update_cli("claude")` work in the mode.
+`check_cli_update("claude")` and `update_cli("claude")` work in the mode, and so does
+`check_cli_update("codex")`. `update_cli("codex")` is refused.
+
+### Codex check
+
+- It starts no updater. The only start of the CLI is `--version`, after the same look for a
+  managed Codex configuration as a run.
+- No switch of the mode is asked of the CLI, so a Codex that is too old for a run can be checked.
+- The release source is read as for every check, with the host's proxy variables.
+
+### Claude
+
+The rest of this section is about Claude.
 
 - The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
 - Every start of the CLI uses an empty Anthropic profile, as runs do.

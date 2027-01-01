@@ -25,6 +25,8 @@ pub(crate) enum Operation {
     SignOut { extra_arguments: bool },
     Trust,
     Install,
+    /// Reads the installed and the available version; no updater starts.
+    UpdateCheck,
     Update,
 }
 
@@ -83,6 +85,8 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
         Operation::Chat => Some(("An interactive chat", "it loads the user's setup")),
         Operation::Trust => Some(("A workspace trust change", "the mode does not change the CLI setup")),
         Operation::Install => Some(("Installing a CLI", "the administrator installs the programs")),
+        // Its version probe passes the start gate and its request is closed.
+        Operation::UpdateCheck => None,
         Operation::Update => named("Updating a CLI", update_rule(provider)),
         Operation::Run(route) => named(
             "This run",

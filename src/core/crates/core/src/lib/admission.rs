@@ -49,7 +49,7 @@ fn operation(first: &Inbound) -> Option<(Provider, Operation)> {
             request.as_ref().map(|_| (id.provider, Operation::Install))
         }
         Inbound::CliUpdate(id, request) => {
-            request.as_ref().map(|_| (id.provider, Operation::Update))
+            request.as_ref().map(|request| (id.provider, request.operation()))
         }
         Inbound::Inventory(_)
         | Inbound::InvalidRun { .. }

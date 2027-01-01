@@ -24,6 +24,7 @@ fn operations(provider: Provider) -> Vec<Operation> {
         Operation::SignOut { extra_arguments: false },
         Operation::Trust,
         Operation::Install,
+        Operation::UpdateCheck,
         Operation::Update,
     ]
 }
@@ -52,7 +53,7 @@ fn without_the_mode_no_operation_is_refused() {
 }
 
 #[test]
-fn the_table_offers_runs_status_sign_in_and_claude_update_only() {
+fn the_table_offers_no_chat_trust_install_or_codex_update() {
     for local in ON {
         for provider in Provider::ALL {
             for operation in operations(provider) {
