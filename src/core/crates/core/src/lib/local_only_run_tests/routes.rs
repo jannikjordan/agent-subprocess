@@ -17,10 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(super) fn launcher(fake: &Fake) -> PathBuf {
     let launcher = fake.root.path().join("claude");
     if !launcher.exists() {
-        let binary = evidence::schema_fake_cli();
-        if fs::hard_link(&binary, &launcher).is_err() {
-            process::copy_program(&binary, &launcher);
-        }
+        process::copy_program(evidence::schema_fake_cli(), &launcher);
     }
     let scenario = fake.root.path().join("scenario.json");
     fs::copy(scenario, fake.root.path().join("claude.scenario.json")).unwrap();
