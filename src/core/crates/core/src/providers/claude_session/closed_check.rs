@@ -3,7 +3,9 @@
 
 use super::guarded::{GuardedTurn, Hold};
 use super::proof::Proof;
-use crate::account::auth::{ClaudeAccount, claude_account, claude_subscription_plan};
+use crate::account::auth::{
+    ClaudeAccount, Members, claude_status, claude_subscription_plan, decode_claude_account,
+};
 use crate::account::local_only::admit_start;
 use crate::base::failure::Result;
 use crate::system::policy::LocalOnly;
@@ -24,8 +26,12 @@ pub(crate) async fn check_sign_in(
     deadline: Instant,
 ) -> Result<()> {
     let argv = [binary.as_os_str().into()];
-    let account = claude_account(&argv, cwd, stop, deadline, None, local_only).await?;
+    let (account, status) =
+        claude_status(&argv, cwd, stop, deadline, None, local_only, None, Members::Unique).await?;
     if signed_out_passes && matches!(account, ClaudeAccount::Out) {
+        // Read again strictly: only exit code 1 reads as signed out, and no
+        // other member may say that somebody is signed in.
+        decode_claude_account(&status, 1, true)?;
         return Ok(());
     }
     claude_subscription_plan(account, local_only)?;

@@ -8,6 +8,7 @@ use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
 use crate::base::failure::{Error, Failure};
 use crate::providers::claude_session::closed_check;
+use crate::system::claims::{self, LockedFile, Store};
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::platform::{self, Environment, TemporaryDirectory};
 use crate::system::process::{self, CHILD_ENVIRONMENT, Spec, Stop, restricted_environment};
@@ -229,6 +230,12 @@ impl Operation<'_> {
         let account = self.account().await?;
         let home = account.home.clone();
         let _claim = self.bounded("update-claim", move || claim(&home)).await?;
+        // In the mode, held from the plan check through the updater and the
+        // proof, so that no sign-in by the library changes the account.
+        let _sign_ins = match self.local_only.is_on() {
+            true => Some(self.hold_sign_ins(&account.store).await?),
+            false => None,
+        };
         let selected = self.select("update-discovery").await?;
         // The launcher and the root are bound here for the whole operation.
         let destination = Destination {
@@ -282,6 +289,17 @@ impl Operation<'_> {
         }
         self.launch(account, &bound.binary, folder).await?;
         self.verify(destination, &ctx, (&bound, &before), result).await
+    }
+
+    async fn hold_sign_ins(&self, store: &Path) -> Result<Vec<LockedFile>, Failure> {
+        let store = Store::new(self.provider, Some(store.to_owned()));
+        claims::auth_mutation(&store, self.stop, self.deadline).await.map_err(|error| {
+            let error = error.into_failure();
+            match error.code {
+                "auth_busy" => error,
+                _ => stage_failure(error, destination_failure()),
+            }
+        })
     }
 
     /// Nobody, or a plan the mode offers, may be signed in when the updater

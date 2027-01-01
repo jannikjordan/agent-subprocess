@@ -43,6 +43,11 @@ impl Operation<'_> {
                 self.still(destination, ctx, Some(&after)).await?;
                 return settle(result, outcome, Check::unproven(&error));
             }
+            // The version lacks what keeps its probes closed.
+            Err(error) if self.version_check && error.contradicts_the_proof() => {
+                self.still(destination, ctx, Some(&after)).await?;
+                return settle(result, outcome, Check::unfit(&error));
+            }
             Err(error) => return Err(error),
         };
         let check = match self.version_check {
@@ -85,14 +90,18 @@ impl Operation<'_> {
         ctx: &Context<'_>,
         seen: Option<&Artifact>,
     ) -> Result<(), Failure> {
+        let launcher = destination.clone();
         let same = match seen {
             Some(seen) => {
-                destination.fingerprint("update-recheck", ctx).await?.as_ref() == Some(seen)
+                let hashed = destination.fingerprint("update-recheck", ctx).await?;
+                #[cfg(debug_assertions)]
+                crate::base::hooks::pause_at("update-rechecked").await;
+                // Hashing takes long enough for the launcher to move on.
+                let binary = seen.binary.clone();
+                hashed.as_ref() == Some(seen)
+                    && self.bounded("update-reaches", move || Ok(launcher.reaches(&binary))).await?
             }
-            None => {
-                let launcher = destination.clone();
-                self.bounded("update-recheck", move || Ok(launcher.is_gone())).await?
-            }
+            None => self.bounded("update-recheck", move || Ok(launcher.is_gone())).await?,
         };
         same.then_some(()).ok_or_else(destination_failure)
     }

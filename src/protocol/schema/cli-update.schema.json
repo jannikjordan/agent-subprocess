@@ -197,7 +197,8 @@
                     "permission_denied",
                     "provider_error",
                     "installer_verification_failed",
-                    "installer_busy"
+                    "installer_busy",
+                    "auth_busy"
                   ]
                 }
               },

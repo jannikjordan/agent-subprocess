@@ -199,6 +199,7 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
         (
             "update",
             &[
+                "auth_busy",
                 "installer_busy",
                 "installer_execution_failed",
                 "installer_selection_mismatch",
@@ -248,7 +249,9 @@ fn members_before_failure(action: &str, code: &str) -> Vec<&'static [&'static st
     const CHECKED: &[&str] = &["installed", "available_version", "update_available"];
     const SELECTED: &[&str] = &["before", "after", "selected", "remedy"];
     match (action, code) {
-        (_, "installer_busy" | "local_only_required" | "local_only_refused" | "policy_invalid")
+        // A start after the updater ran can be refused, once `before` is read.
+        ("update", "local_only_refused") => vec![&[], &["before"]],
+        (_, "auth_busy" | "installer_busy" | "local_only_required" | "local_only_refused" | "policy_invalid")
         | ("update", "cli_missing") => vec![&[]],
         // A check that names a reason succeeds, so only the caller's stop can
         // still end it.

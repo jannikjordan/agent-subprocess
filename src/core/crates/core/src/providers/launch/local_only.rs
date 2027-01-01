@@ -180,7 +180,8 @@ pub(crate) fn local_only_update_arguments(
     launch.globals
 }
 
-/// The options of an account command that is not built as a `Launch`.
+/// The options of an account command, a sign-in or a version or help probe that
+/// is not built as a `Launch`.
 pub(crate) fn local_only_account_arguments(local_only: LocalOnly) -> Vec<String> {
     let mut launch = Launch::new(&[], Vec::new());
     restrict_launch(&mut launch, local_only);
@@ -188,11 +189,11 @@ pub(crate) fn local_only_account_arguments(local_only: LocalOnly) -> Vec<String>
     launch.globals
 }
 
-/// The settings option of a command that is not built as a `Launch`.
-pub(crate) fn local_only_arguments(local_only: LocalOnly) -> Vec<String> {
-    let mut launch = Launch::new(&[], Vec::new());
-    restrict_launch(&mut launch, local_only);
-    launch.globals
+/// The option of the mode that a probe, as its last words say, does not know.
+pub(crate) fn unknown_probe_option(stderr: &str) -> Option<&'static str> {
+    ["--restricted", "--setting-sources"]
+        .into_iter()
+        .find(|option| stderr.contains(&format!("unknown option '{option}")))
 }
 
 /// The environment of a provider process: unchanged without the mode.
@@ -245,7 +246,7 @@ mod tests {
         let mut launch = claude_status_launch();
         restrict_launch(&mut launch, ON);
         assert_eq!(settings(&launch.globals)["disableRemoteControl"], true);
-        assert_eq!(local_only_arguments(ON)[0], FLAG);
+        assert_eq!(local_only_account_arguments(ON)[0], FLAG);
     }
 
     #[test]
@@ -253,7 +254,7 @@ mod tests {
         let mut launch = claude_status_launch();
         restrict_launch(&mut launch, LocalOnly::Off);
         assert_eq!(launch.globals, claude_status_launch().globals);
-        assert!(local_only_arguments(LocalOnly::Off).is_empty());
+        assert!(local_only_account_arguments(LocalOnly::Off).is_empty());
         let mut env = vec![("CLAUDE_CODE_DISABLE_CRON".into(), "0".into())];
         restrict_environment(&mut env, Provider::Claude, LocalOnly::Off);
         assert_eq!(env.len(), 1);

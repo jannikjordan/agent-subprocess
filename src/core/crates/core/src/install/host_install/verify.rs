@@ -520,6 +520,11 @@ impl Destination {
         Ok(Some(Artifact { binary, digest }))
     }
 
+    /// Whether the launcher reaches `binary` right now, without hashing it.
+    pub(super) fn reaches(&self, binary: &Path) -> bool {
+        self.binary().ok().flatten().as_deref() == Some(binary)
+    }
+
     /// Whether the launcher is missing or reaches no file.
     pub(super) fn is_gone(&self) -> bool {
         fs::metadata(&self.launcher).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)

@@ -23,6 +23,9 @@ pub(crate) enum Status {
     Unproven,
 }
 
+/// The limit of `message` in the result schemas.
+const MAX_MESSAGE: usize = 256;
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Check {
     status: Status,
@@ -34,7 +37,12 @@ pub(crate) struct Check {
 
 impl Check {
     fn new(status: Status, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code: Some(code), message: Some(message.into()) }
+        let message: String = message.into().chars().take(MAX_MESSAGE).collect();
+        Self { status, code: Some(code), message: Some(message) }
+    }
+
+    pub(crate) fn unfit(failure: &Failure) -> Self {
+        Self::new(Status::Unfit, failure.code, failure.message.clone())
     }
 
     fn ok() -> Self {
@@ -100,9 +108,7 @@ pub(crate) async fn fits(
         Ok(Some((problem, false))) => Check::new(Status::Unfit, "unsupported_setting", problem),
         Ok(Some((problem, true))) => Check::new(Status::Unproven, "provider_error", problem),
         Err(failure) if failure.code == "auth_cleanup_unsafe" => return Err(failure),
-        Err(failure) if failure.contradicts_the_proof() => {
-            Check::new(Status::Unfit, failure.code, failure.message)
-        }
+        Err(failure) if failure.contradicts_the_proof() => Check::unfit(&failure),
         Err(failure) => Check::unproven(&failure),
     })
 }

@@ -234,7 +234,7 @@ pub(crate) const INSTALL_ERROR_CODES: &[&str] = &["invalid_request", "cancelled"
 #[cfg(test)]
 pub(crate) const INSTALL_REASONS: &[&str] = &["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation", "local_only"];
 #[cfg(test)]
-pub(crate) const UPDATE_ERROR_CODES: &[&str] = &["update_check_failed", "invalid_request", "cancelled", "timeout", "core_error", "cli_missing", "permission_denied", "provider_error", "installer_verification_failed", "installer_selection_mismatch", "installer_busy", "installer_execution_failed", "installer_unavailable", "local_only_required", "local_only_refused", "policy_invalid"];
+pub(crate) const UPDATE_ERROR_CODES: &[&str] = &["update_check_failed", "invalid_request", "cancelled", "timeout", "core_error", "cli_missing", "permission_denied", "provider_error", "installer_verification_failed", "installer_selection_mismatch", "installer_busy", "auth_busy", "installer_execution_failed", "installer_unavailable", "local_only_required", "local_only_refused", "policy_invalid"];
 pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &["http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback", "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"];
 pub(crate) const AUTH_BROWSER_PREFIX: &str = "https://auth.openai.com/oauth/authorize?";
 pub(crate) const AUTH_BROWSER_KEY_PUNCTUATION: &str = "_";

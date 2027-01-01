@@ -95,6 +95,16 @@ impl Proof {
         if met { Ok(()) } else { Err(self.refuse(rule)) }
     }
 
+    /// Like [`Self::require`], for a reply that may lack the member. Without it
+    /// the run is refused all the same, but nothing says that it is not closed.
+    fn shown(&self, met: Option<bool>, rule: &str) -> Result<(), Failure> {
+        match met {
+            Some(met) => self.require(met, rule),
+            None if self.key => Err(api_key::mismatch()),
+            None => Err(refused(self.function, rule)),
+        }
+    }
+
     /// Claude reports the life of every queued command. A proven run queues one,
     /// the core's own prompt `own`: a report about another one, or about none,
     /// means that something else queued work. Returns whether `record` is one.
@@ -112,18 +122,20 @@ impl Proof {
         if self.key {
             return self.require(api_key::account_names_the_key(&reply["account"]), "");
         }
-        self.require(
-            reply["remote_control_available"] == false,
+        self.shown(
+            member(reply, "remote_control_available").map(|available| *available == false),
             "Claude did not report remote control as unavailable",
         )?;
-        self.require(
-            names_a_personal_account(reply),
-            "Claude did not report a personal subscription sign-in",
-        )?;
-        self.require(
-            empty_list(&reply["commands"])
-                && reply.get("skills").is_none_or(empty_list)
-                && reply["agents"].as_array().is_some_and(|agents| agents.iter().all(built_in)),
+        self.shown(personal_account(reply), "Claude did not report a personal subscription sign-in")?;
+        let own_agents = |agents: &Value| {
+            agents.as_array().is_some_and(|agents| agents.iter().all(built_in))
+        };
+        self.shown(
+            all_shown([
+                member(reply, "commands").map(empty_list),
+                Some(member(reply, "skills").is_none_or(empty_list)),
+                member(reply, "agents").map(own_agents),
+            ]),
             "Claude loaded commands, skills or agents of its own setup",
         )
     }
@@ -132,6 +144,9 @@ impl Proof {
     /// the flag settings if it passes the check made before the start.
     pub(crate) fn settings(&self, reply: &Value) -> Result<(), Failure> {
         let flags = json!({"source": "flagSettings", "settings": self.settings});
+        if member(reply, "sources").is_none() {
+            self.shown(None, "Claude did not name its settings sources")?;
+        }
         let managed = match reply["sources"].as_array().map(Vec::as_slice) {
             Some([first]) if *first == flags => Map::new(),
             Some([first, second]) if *first == flags && second["source"] == "policySettings" => {
@@ -140,23 +155,25 @@ impl Proof {
             }
             _ => return Err(self.refuse("another settings source is in force")),
         };
-        self.require(
-            reply["effective"] == Value::Object(in_force(&self.settings, managed)),
+        let expected = Value::Object(in_force(&self.settings, managed));
+        self.shown(
+            member(reply, "effective").map(|effective| *effective == expected),
             "a required setting is not in force",
         )?;
-        self.require(
-            reply["remote_control_policy_lock_reason"].as_str().is_some_and(|why| !why.is_empty()),
+        self.shown(
+            member(reply, "remote_control_policy_lock_reason")
+                .map(|why| why.as_str().is_some_and(|why| !why.is_empty())),
             "remote control is not locked",
         )?;
-        self.require(
-            rules_out_organization(reply),
+        self.shown(
+            member(reply, "served_settings_state").map(|_| rules_out_organization(reply)),
             "organization settings may apply to this account",
         )
     }
 
     /// Check the reply to `mcp_status` of a run without app servers.
     pub(crate) fn no_servers(&self, reply: &Value) -> Result<(), Failure> {
-        self.require(empty_list(&reply["mcpServers"]), "an MCP server is loaded")
+        self.shown(member(reply, "mcpServers").map(empty_list), "an MCP server is loaded")
     }
 
     /// Check a `system/init` record, the first report after the prompt.
@@ -213,16 +230,36 @@ pub(crate) fn rules_out_organization(settings: &Value) -> bool {
 /// What protects a run whose account changed in between is the proof's
 /// `served_settings_state == "ineligible"`.
 pub(crate) fn names_a_personal_account(initialize: &Value) -> bool {
-    let account = &initialize["account"];
-    let plan = account["subscriptionType"].as_str().filter(|plan| !plan.is_empty());
+    personal_account(initialize) == Some(true)
+}
+
+/// None when the reply leaves out what would name the account and says nothing
+/// against a personal one.
+fn personal_account(initialize: &Value) -> Option<bool> {
+    let account = member(initialize, "account")?;
     let organization = |plan: &str| {
         let plan = plan.to_ascii_lowercase();
         ["team", "enterprise", "business"].iter().any(|kind| plan.contains(kind))
     };
-    account["apiProvider"] == "firstParty"
-        && account.get("apiKeySource").is_none()
-        && account.get("tokenSource").is_none()
-        && plan.is_some_and(|plan| !organization(plan))
+    all_shown([
+        member(account, "apiProvider").map(|provider| *provider == "firstParty"),
+        Some(account.get("apiKeySource").is_none() && account.get("tokenSource").is_none()),
+        member(account, "subscriptionType")
+            .map(|plan| plan.as_str().is_some_and(|plan| !plan.is_empty() && !organization(plan))),
+    ])
+}
+
+/// A member that is there. `null` says no more than a missing one.
+fn member<'a>(reply: &'a Value, name: &str) -> Option<&'a Value> {
+    reply.get(name).filter(|value| !value.is_null())
+}
+
+/// One contradiction decides; otherwise every part has to be there.
+fn all_shown(parts: [Option<bool>; 3]) -> Option<bool> {
+    if parts.contains(&Some(false)) {
+        return Some(false);
+    }
+    parts.into_iter().collect::<Option<Vec<_>>>().map(|_| true)
 }
 
 /// The flag settings with what the judged managed source adds.

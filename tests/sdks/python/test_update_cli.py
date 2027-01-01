@@ -31,7 +31,7 @@ _SOURCES = {
 }
 _SECRET = b"synthetic-response-text"
 # Rows that only the core can rule out, which its own tests prove it never builds.
-_CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30, 33, 34, 36})
+_CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30, 36})
 
 
 def _latest(provider, version):
@@ -76,6 +76,13 @@ class UpdateFrameTest(IsolatedAsyncioTestCase):
                         with self.assertRaises(WireError):
                             _operation(action).accept(_finished(row))
 
+    def test_a_success_without_the_asked_check_is_rejected(self):
+        # The protocol still has it, for a caller that asks for no check.
+        row = next(row for row in _frames("update-valid-frames.json") if "after" in row)
+        _operation("update").accept(_finished(row))
+        with self.assertRaises(WireError):
+            _operation("update").accept(_finished({name: value for name, value in row.items() if name != "check"}))
+
     def test_an_answer_for_the_other_action_is_rejected(self):
         for row in _frames("update-valid-frames.json"):
             if "action" not in row:
@@ -118,6 +125,16 @@ class UpdateHostFixture(InstallerFixture):
 
     async def reach(self, gate):
         self.assertTrue(await wait_for_path(gate / "exited", 20))
+
+    async def paused_child(self, cli, update):
+        """The child of the paused `update`. An update that ends first says why."""
+        paused = cli.directory / "paused"
+        await wait_until(lambda: paused.exists() or update.done(), 20)
+        self.assertTrue(paused.exists(), update.done() and update.result())
+        child = ProcessHandle(int((cli.directory / "child").read_text()))
+        self.addCleanup(child.close)
+        self.assertFalse(child.exited())
+        return child
 
 
 @needs_debug_core
@@ -262,6 +279,35 @@ class UpdateLayoutTest(UpdateHostFixture):
                     result = await asyncio.wait_for(self.client.update_cli(provider), 60)
                 self.assertEqual((result.outcome, result.error), ("unchanged", None), result)
                 self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
+
+    async def test_a_long_list_of_missing_options_stays_a_result(self):
+        omitted = ["--output-format", "--input-format", "--settings", "--permission-mode", "--model"]
+        cli = self.official("claude")
+        cli.script("1.0.0", cli.stage("1.1.0", help={"omit": omitted}))
+        with self.on_path(cli.directory):
+            result = await self.client.update_cli("claude")
+        self.assertEqual((result.outcome, result.error), ("updated", None), result)
+        self.assertEqual((result.check.status, result.check.code), ("unfit", "unsupported_setting"), result)
+        self.assertEqual(len(result.check.message), 256, result)
+
+    @skipIf(os.name == "nt", "a file link needs a privilege on Windows")
+    async def test_a_launcher_switched_during_the_last_hash_is_not_judged(self):
+        releases = official_directory(self.home, "codex").parent.parent
+        first = FakeInstall(releases / "first", "codex", "1.0.0")
+        second = FakeInstall(releases / "second", "codex", "2.0.0")
+        first.script("1.0.0", first.stage("1.1.0"))
+        launchers = self.root / "bin"
+        launchers.mkdir()
+        link = launchers / first.binary.name
+        link.symlink_to(first.binary)
+        with self.on_path(launchers), self.held("update-rechecked") as gate:
+            task = asyncio.create_task(self.client.update_cli("codex"))
+            await self.reach(gate)
+            link.unlink()
+            link.symlink_to(second.binary)
+            (gate / "resume").touch()
+            result = await task
+        self.assertEqual(result.error.code, "installer_verification_failed", result)
 
     async def test_help_that_cannot_be_read_is_unproven(self):
         # What a full disk or a missing permission looks like: the help probe fails.
@@ -466,10 +512,62 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
             self.assertEqual(call["env"]["CLAUDE_CODE_DISABLE_CRON"], "1", call["argv"])
             self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], str(self.account), call["argv"])
             self.assertEqual(call["env"]["ANTHROPIC_PROFILE"], None, call["argv"])
+        probes = [call["argv"] for call in calls if call["argv"][-1] in ("--version", "--help")]
+        for argv in probes:
+            self.assertTrue({"--restricted", "--setting-sources="} <= set(argv), argv)
+        self.assertTrue(probes)
         # One empty Anthropic profile for every start of the operation.
         profile, = {call["env"]["ANTHROPIC_CONFIG_DIR"] for call in calls}
         self.assertNotIn(profile, (None, caller["ANTHROPIC_CONFIG_DIR"]))
         self.assertFalse(Path(profile).exists(), profile)
+
+    async def test_a_version_without_a_closing_option_is_unfit(self):
+        self.cli.script("1.0.0", self.cli.stage({"unknown_option": "--restricted"}))
+        with self.on_path(self.cli.directory):
+            result = await self.closed.update_cli("claude")
+        # The executable is the same file, only what it answers changed.
+        self.assertEqual((result.outcome, result.error), ("unchanged", None), result)
+        self.assertEqual((result.check.status, result.check.code), ("unfit", "local_only_refused"), result)
+        self.assertIn("--restricted", result.check.message)
+
+    async def test_an_incomplete_proof_says_nothing_about_the_version(self):
+        for name, session in (
+            ("no account", _proof(initialize=_without(INITIALIZE, "account"))),
+            ("no agents", _proof(initialize=_without(INITIALIZE, "agents"))),
+            ("no effective", _proof(reply=_without(settings(), "effective"))),
+            ("no sources", _proof(reply=_without(settings(), "sources"))),
+            ("no organization state", _proof(reply=_without(settings(), "served_settings_state"))),
+            ("no servers", [*_proof()[:-1], answered({})]),
+        ):
+            with self.subTest(name):
+                check = await self.checked(session)
+                self.assertEqual((check.status, check.code), ("unproven", "local_only_refused"), check)
+
+    async def test_no_sign_in_of_the_library_runs_beside_the_updater(self):
+        self.cli.script("1.0.0", *_pause())
+        with self.on_path(self.cli.directory):
+            task = asyncio.create_task(self.closed.update_cli("claude"))
+            try:
+                await self.paused_child(self.cli, task)
+                refused = await self.closed.sign_out("claude")
+                self.assertEqual(refused.error.code, "auth_busy", refused)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    async def test_the_updater_takes_only_an_unambiguous_signed_out(self):
+        for name, account in (
+            ("a plan", {**_SIGNED_OUT, "subscriptionType": "max"}),
+            ("no method", {"loggedIn": False}),
+        ):
+            with self.subTest(name):
+                self.cli.account = account
+                self.offer_next(_proof())
+                with self.on_path(self.cli.directory):
+                    result = await self.closed.update_cli("claude")
+                self.assertEqual(result.error.code, "local_only_refused", result)
+                self.assertEqual(self.updater_runs(), 0)
 
     def updater_runs(self):
         return sum(call["argv"][-1] == "update" for call in self.starts())
@@ -660,6 +758,10 @@ def _account(plan):
             "subscriptionType": plan}
 
 
+def _without(reply, member):
+    return {name: value for name, value in reply.items() if name != member}
+
+
 _API_KEY = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty"}
 _SIGNED_OUT = {"loggedIn": False, "authMethod": "none"}
 
@@ -836,16 +938,6 @@ class UpdateStageTest(UpdateHostFixture):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await self.assert_stopped(cli, child)
-
-    async def paused_child(self, cli, update):
-        """The child of the paused `update`. An update that ends first says why."""
-        paused = cli.directory / "paused"
-        await wait_until(lambda: paused.exists() or update.done(), 20)
-        self.assertTrue(paused.exists(), update.done() and update.result())
-        child = ProcessHandle(int((cli.directory / "child").read_text()))
-        self.addCleanup(child.close)
-        self.assertFalse(child.exited())
-        return child
 
     async def assert_stopped(self, cli, child):
         self.assertTrue(await wait_until(child.exited, 10))

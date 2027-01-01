@@ -6,7 +6,7 @@
 
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
-use crate::providers::{Launch, Provider, local_only_arguments, restrict_environment};
+use crate::providers::{Launch, Provider, local_only_account_arguments, restrict_environment, unknown_probe_option};
 use crate::system::process::{CHILD_ENVIRONMENT, restricted_environment};
 use crate::account::local_only::{admit_start, codex_start};
 use crate::system::policy::LocalOnly;
@@ -510,7 +510,14 @@ impl<'a> Installation<'a> {
         }
         match self.capture_probe(args, limit, deadline).await {
             Ok((Exit { code: 0, .. }, output)) => Ok(Some(output)),
-            Ok(_) => Ok(None),
+            Ok((exit, _)) => {
+                match unknown_probe_option(&exit.stderr).filter(|_| self.local_only.is_on()) {
+                    Some(option) => {
+                        Err(crate::rules::local_only::unknown_option("Claude Code", option).into())
+                    }
+                    None => Ok(None),
+                }
+            }
             // Oversized or unreadable output rejects the candidate only.
             Err(Error::Fail(failure))
                 if matches!(failure.code, "unsupported_setting" | "protocol_error")
@@ -531,7 +538,7 @@ impl<'a> Installation<'a> {
         let (gate, switches) = match self.provider {
             Provider::Claude => (
                 admit_start(self.local_only, "Claude Code", self.cwd, self.stop, deadline).await?,
-                local_only_arguments(self.local_only),
+                local_only_account_arguments(self.local_only),
             ),
             Provider::Codex => (codex_start(self.local_only), Vec::new()),
         };

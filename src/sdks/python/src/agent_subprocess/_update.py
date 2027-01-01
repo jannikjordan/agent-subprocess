@@ -64,6 +64,15 @@ class CliUpdateResult:
 _FRAMES = {"hello": frames.HELLO, "finished": frames.UPDATE_FINISHED}
 
 
+def _checked(data):
+    """Whether a success carries the check this SDK asked for, as the schema's
+    result shapes say it: `ok` names the version, anything else says why."""
+    check = data.get("check")
+    if check is None:
+        return False
+    return "after" in data if check["status"] == "ok" else {"code", "message"} <= check.keys()
+
+
 @dataclass(slots=True)
 class UpdateOperation(OperationFacts):
     provider: Provider
@@ -95,7 +104,7 @@ class UpdateOperation(OperationFacts):
         if self.action == "check":
             promised = "installed" in data and ("reason" in data or {"available_version", "update_available"} <= data.keys())
         else:
-            promised = "before" in data and ("after" in data or "check" in data)
+            promised = "before" in data and _checked(data)
         if not ((data.get("action") == self.action or unread)
                 and (not success or (outcome == "checked") == (self.action == "check"))
                 and outcome_holds(success, error, promised)

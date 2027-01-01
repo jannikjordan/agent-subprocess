@@ -870,6 +870,7 @@ UPDATE_FINISHED = {
                             'installer_verification_failed',
                             'installer_selection_mismatch',
                             'installer_busy',
+                            'auth_busy',
                             'installer_execution_failed',
                             'installer_unavailable',
                             'local_only_required',
