@@ -430,7 +430,7 @@ class UpdateStageTest(UpdateHostFixture):
         """Cancel an update at its pause and prove that its descendants are gone."""
         task = asyncio.create_task(self.client.update_cli(cli.provider))
         try:
-            child = await self.paused_child(cli)
+            child = await self.paused_child(cli, task)
             self.assertEqual((await self.client.update_cli(cli.provider)).error.code, "installer_busy")
         finally:
             task.cancel()
@@ -438,8 +438,11 @@ class UpdateStageTest(UpdateHostFixture):
                 await task
         await self.assert_stopped(cli, child)
 
-    async def paused_child(self, cli):
-        self.assertTrue(await wait_for_path(cli.directory / "paused", 20))
+    async def paused_child(self, cli, update):
+        """The child of the paused `update`. An update that ends first says why."""
+        paused = cli.directory / "paused"
+        await wait_until(lambda: paused.exists() or update.done(), 20)
+        self.assertTrue(paused.exists(), update.done() and update.result())
         child = ProcessHandle(int((cli.directory / "child").read_text()))
         self.addCleanup(child.close)
         self.assertFalse(child.exited())
@@ -459,7 +462,7 @@ class UpdateStageTest(UpdateHostFixture):
                 check = await self.client.check_cli_update(provider)
                 self.assertEqual(check.installed.version, VERSIONS[provider].format("1.0.0"))
                 task = asyncio.create_task(self.client.update_cli(provider, deadline_seconds=8))
-                child = await self.paused_child(cli)
+                child = await self.paused_child(cli, task)
                 expired = await task
                 self.assertEqual(expired.error.code, "timeout", expired)
                 self.assertEqual(expired.before.version, VERSIONS[provider].format("1.0.0"))
@@ -492,7 +495,7 @@ class UpdateStageTest(UpdateHostFixture):
                 cli = self.official(provider)
                 cli.script("1.0.0", *_pause({"rename": [cli.binary.name, "gone"]}))
                 task = asyncio.create_task(self.client.update_cli(provider))
-                child = await self.paused_child(cli)
+                child = await self.paused_child(cli, task)
                 self.assertEqual((await self.client.install_cli(provider)).error.code, "installer_busy")
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):

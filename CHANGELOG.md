@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.26.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Expect Codex runs and account calls to start with `local_only`, where they were refused before. Nothing else changes.
+
+### Added
+
+- **Local calls only:** Codex now offers `prompt_only` text runs with resume and `output_schema`, and its account calls. [Guide](docs/reference/local-only.md)
+
 ## 0.25.0
 
 <!-- Generated from changes/ -->

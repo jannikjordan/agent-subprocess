@@ -37,10 +37,7 @@ pub(super) fn failure(route: &Route, status: &Status, error: Failure) -> Failure
 /// The few failures whose own sentence says more than the one of their code.
 fn kept(route: &Route, error: &Failure) -> bool {
     // The "local only" rules word their own refusals, with the function and rule.
-    if matches!(
-        error.code,
-        "local_only_refused" | "local_only_required" | "policy_invalid"
-    ) {
+    if crate::rules::local_only::is_refusal(error.code) {
         return true;
     }
     if error.code != "auth_flow_failed" {

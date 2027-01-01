@@ -6,6 +6,10 @@
 use super::adapter::typed_turn_failure;
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::images::{IMAGE_PINS, Images};
+use super::proof::{
+    Servers, echoes, expected_config, pinned_features, same_settings, server_names,
+    switch_off_servers,
+};
 use super::rpc::RemoteError;
 use crate::run::artifacts::Staging;
 use crate::base::failure::Failure;
@@ -14,9 +18,9 @@ use crate::run::image_input::validator::{Media, OUTPUT, base64};
 use crate::providers::{Launch, codex_app_server_launch, codex_image_generation_settings};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +33,6 @@ const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// image the run made.
 const RAW_RECORD_LIMIT: usize = MAX_TOTAL_BYTES.div_ceil(3) * 4 + 16 * 1024 * 1024;
 const RAW_ITEM: &str = "rawResponseItem/completed";
-const MAX_STATUS_PAGES: usize = 20;
 const TOOL_ITEM: &str = "imageGeneration";
 /// The limits Codex names for images.
 const IMAGE_LIMITS: [&str; 2] = ["image_gen", "imagegen_premium"];
@@ -53,33 +56,12 @@ fn run_settings(cwd: &str, templates: bool) -> Vec<String> {
     settings
 }
 
-/// The features that Codex has to report, taken from the launch itself, so
-/// that both cannot drift apart. `config_tools` cannot be pinned with `-c`.
+/// The features that Codex has to report. `config_tools` cannot be pinned
+/// with `-c`.
 fn expected_features(settings: &[String]) -> BTreeMap<String, bool> {
-    settings.iter()
-        .filter_map(|setting| setting.strip_prefix("features.")?.split_once('='))
-        .map(|(name, value)| (name.to_owned(), value == "true"))
-        .chain([("config_tools".to_owned(), false)])
-        .collect()
-}
-
-/// Settings that `config/read` has to echo, taken from the launch like the
-/// features. It does not report `log_dir`, and `projects` only holds the trust
-/// of the private folder.
-fn expected_config(settings: &[String]) -> Vec<(String, Value)> {
-    settings.iter()
-        .filter_map(|setting| setting.split_once('='))
-        .filter(|(key, _)| !key.starts_with("features.") && !matches!(*key, "log_dir" | "projects"))
-        .map(|(key, value)| (key.to_owned(), toml_literal(value)))
-        .collect()
-}
-
-/// A value as the launch writes it: a literal string, or JSON.
-fn toml_literal(value: &str) -> Value {
-    match value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
-        Some(text) => json!(text),
-        None => serde_json::from_str(value).unwrap_or_else(|_| json!(value)),
-    }
+    let mut features = pinned_features(settings);
+    features.insert("config_tools".to_owned(), false);
+    features
 }
 
 /// A failure of this tool, with the step that resolves it.
@@ -142,8 +124,7 @@ fn image_limit(failure: &Value) -> Option<Failure> {
 /// What the run still has to confirm before the prompt.
 enum Step {
     Features,
-    /// The cursors seen so far and the servers listed.
-    Servers { cursors: HashSet<String>, listed: HashSet<(String, Option<String>)> },
+    Servers(Servers),
     /// The template images are on their way into the thread.
     Templates,
     Ready,
@@ -219,23 +200,6 @@ impl Generation {
         self.staging.take()
     }
 
-    /// A settings notice may only repeat what was asked for. Codex always
-    /// sends the approval policy, sandbox and model. It may omit the
-    /// experimental environments and the effort, and add other fields.
-    fn same_settings(&self, settings: &Value) -> bool {
-        let sandbox = &settings["sandboxPolicy"];
-        let optional = [
-            ("environments", json!([])),
-            ("effort", self.asked["config"]["model_reasoning_effort"].clone()),
-        ];
-        settings["approvalPolicy"] == "never"
-            && settings["model"] == self.asked["model"]
-            && settings["modelProvider"] == "openai"
-            && sandbox["type"] == "readOnly"
-            && matches!(sandbox.get("networkAccess"), None | Some(Value::Bool(false)))
-            && optional.iter().all(|(key, value)| settings[*key].is_null() || &settings[*key] == value)
-    }
-
     /// Note a call, within the number of images a run may make.
     fn register(&mut self, id: &str) -> Result<(), Failure> {
         if id.len() > 128 {
@@ -246,12 +210,6 @@ impl Generation {
         }
         self.calls.entry(id.to_owned()).or_default();
         Ok(())
-    }
-
-    fn server_page(&self, cursor: Option<&str>) -> Call {
-        Call("mcpServerStatus/list", json!({
-            "threadId":self.thread, "detail":"toolsAndAuthOnly", "cursor":cursor,
-        }))
     }
 
     /// Every feature once, with the pinned value, and nothing else.
@@ -275,35 +233,11 @@ impl Generation {
     /// Every listed server has to be disabled. Returns the next page to read.
     fn check_servers(&mut self, result: &Value) -> Result<Option<Call>, Failure> {
         let refused = || not_isolated("An MCP server is not disabled. The prompt was not sent.");
-        let Step::Servers { cursors, listed } = &mut self.step else {
+        let Step::Servers(servers) = &mut self.step else {
             return Err(refused());
         };
-        for row in result["data"].as_array().ok_or_else(refused)? {
-            let environment = match row.get("environmentId") {
-                None | Some(Value::Null) => None,
-                Some(id) => Some(id.as_str().ok_or_else(refused)?.to_owned()),
-            };
-            let name = row["name"].as_str().ok_or_else(refused)?.to_owned();
-            if row["runtimeStatus"] != "disabled" || !listed.insert((name, environment)) {
-                return Err(refused());
-            }
-        }
-        let next = match result.get("nextCursor") {
-            Some(Value::Null) => {
-                // A configured server that no page names was not confirmed.
-                if !self.servers.iter().all(|name| listed.iter().any(|(listed, _)| listed == name)) {
-                    return Err(refused());
-                }
-                return Ok(None);
-            }
-            Some(Value::String(next)) => next.clone(),
-            _ => return Err(refused()),
-        };
-        // Every page but the last one was counted when its cursor arrived.
-        if cursors.len() + 1 >= MAX_STATUS_PAGES || !cursors.insert(next.clone()) {
-            return Err(refused());
-        }
-        Ok(Some(self.server_page(Some(&next))))
+        let next = servers.page(result, &self.servers).ok_or_else(refused)?;
+        Ok(next.map(|cursor| Servers::call(&self.thread, Some(&cursor))))
     }
 
     /// One completed image call. A repeated completion has to be the same, and
@@ -382,18 +316,14 @@ impl Route for Generation {
         }
     }
 
-    fn config(&mut self, config: &Value) -> Result<(), Failure> {
-        if !self.config.iter().all(|(key, value)| {
-            key.split('.').try_fold(config, |table, part| table.get(part)) == Some(value)
-        }) {
+    fn config(&mut self, reply: &Value) -> Result<(), Failure> {
+        let config = &reply["config"];
+        if !echoes(config, &self.config) {
             return Err(not_isolated("A Codex setting is not effective. The prompt was not sent."));
         }
-        self.servers = match &config["mcp_servers"] {
-            Value::Null => Vec::new(),
-            Value::Object(servers) => servers.keys().cloned().collect(),
-            _ => return Err(missing_capability(
-                "Codex returned an invalid configuration. The prompt was not sent.")),
-        };
+        self.servers = server_names(config).ok_or_else(|| {
+            missing_capability("Codex returned an invalid configuration. The prompt was not sent.")
+        })?;
         Ok(())
     }
 
@@ -405,27 +335,21 @@ impl Route for Generation {
         missing_capability("Codex returned an invalid model list. The prompt was not sent.")
     }
 
-    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str> {
+    fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>> {
         params["config"]["tools"] = json!({
             "image_generation":{"storage":"workspace"},
             "experimental_request_user_input":{"enabled":false},
         });
-        // Nested objects, never dotted keys, and nothing that replaces a whole
-        // table of the launch.
-        if !self.servers.is_empty() {
-            params["config"]["mcp_servers"] = Value::Object(self.servers.iter()
-                .map(|name| (name.clone(), json!({"enabled":false})))
-                .collect::<Map<_, _>>());
-        }
+        switch_off_servers(params, &self.servers);
         let Some(templates) = &self.templates else {
             self.asked = params.clone();
-            return INSTRUCTIONS.into();
+            return Some(INSTRUCTIONS.into());
         };
         params["experimentalRawEvents"] = json!(true);
         self.asked = params.clone();
         let count = templates.count();
-        format!("{INSTRUCTIONS} The conversation holds exactly {count} template images. \
-            Pass num_last_images_to_include={count} to the image generation tool.").into()
+        Some(format!("{INSTRUCTIONS} The conversation holds exactly {count} template images. \
+            Pass num_last_images_to_include={count} to the image generation tool.").into())
     }
 
     fn attest(&self, opened: &Value) -> Result<(), Failure> {
@@ -449,8 +373,8 @@ impl Route for Generation {
     fn reply(&mut self, result: &Value) -> Result<Option<Call>, Failure> {
         if matches!(self.step, Step::Features) {
             self.check_features(result)?;
-            self.step = Step::Servers { cursors: HashSet::new(), listed: HashSet::new() };
-            return Ok(Some(self.server_page(None)));
+            self.step = Step::Servers(Servers::default());
+            return Ok(Some(Servers::call(&self.thread, None)));
         }
         if matches!(self.step, Step::Templates) {
             self.step = Step::Ready;
@@ -495,7 +419,7 @@ impl Route for Generation {
                     "An MCP server is not disabled. The prompt was not sent."
                 }))
             }
-            "thread/settings/updated" if !self.same_settings(&params["threadSettings"]) => {
+            "thread/settings/updated" if !same_settings(&params["threadSettings"], &self.asked) => {
                 Err(not_isolated(if released {
                     "Codex changed the settings of the image run."
                 } else {
@@ -652,16 +576,16 @@ mod tests {
             features[index].1 = !features[index].1;
             assert!(route.check_features(&report(&features)).is_err(), "{}", features[index].0);
         }
-        assert!(route.config(&echoed()).is_ok());
+        assert!(route.config(&json!({"config":echoed()})).is_ok());
         for (key, _) in MANDATORY_CONFIG.iter() {
             let pointer = format!("/{}", key.replace('.', "/"));
             let mut config = echoed();
             *config.pointer_mut(&pointer).unwrap() = json!("other");
-            assert!(route.config(&config).is_err(), "{key}");
+            assert!(route.config(&json!({"config":config})).is_err(), "{key}");
             let (parent, name) = pointer.rsplit_once('/').unwrap();
             let mut config = echoed();
             config.pointer_mut(parent).unwrap().as_object_mut().unwrap().remove(name);
-            assert!(route.config(&config).is_err(), "{key} missing");
+            assert!(route.config(&json!({"config":config})).is_err(), "{key} missing");
         }
     }
 

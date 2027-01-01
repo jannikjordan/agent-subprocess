@@ -14,10 +14,15 @@ fn codex_asks_the_turn_history_again_before_it_sends_a_compaction() {
     ));
     let mut steps = open_trusted(&work, attested(&work, false));
     steps.push(json!({"wait_for_file":"exited", "timeout_ms":30_000}));
-    steps.extend((0..=4096).map(|number| {
-        json!({"send":{"method":"turn/completed","params":{"threadId":ID,
-            "turn":{"id":format!("turn-{number}"),"status":"completed"}}}})
-    }));
+    // One write: the fake CLI rewrites its whole log for each step.
+    let turns: Vec<String> = (0..=4096)
+        .map(|number| {
+            json!({"method":"turn/completed","params":{"threadId":ID,
+                "turn":{"id":format!("turn-{number}"),"status":"completed"}}})
+            .to_string()
+        })
+        .collect();
+    steps.push(json!({"send_raw":turns.join("\n")}));
     steps.push(json!({"send":{"method":"thread/name/updated","params":{"threadId":ID,"threadName":"read"}}}));
     let mut core = work.start(&script(steps), json!({}));
     await_mode(&core, "ask");

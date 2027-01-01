@@ -11,18 +11,18 @@ use std::sync::{Arc, Mutex};
 mod generation;
 
 const IMAGE_PIN: &str = "features.unified_image_budget=true";
-const THREAD: &str = "00000000-0000-7000-8000-00000000c0de";
-const TURN: &str = "00000000-0000-7000-8000-0000000000a1";
+pub(super) const THREAD: &str = "00000000-0000-7000-8000-00000000c0de";
+pub(super) const TURN: &str = "00000000-0000-7000-8000-0000000000a1";
 /// Stands for everything Codex reports that no caller may see.
 const SECRET: &str = "synthetic-secret-marker";
 const ANSWER: &str = "Synthetic image answer.";
 const NOT_KEPT: &str = "Codex did not keep every image. The prompt was not sent.";
 
-fn notify(method: &str, params: Value) -> Value {
+pub(super) fn notify(method: &str, params: Value) -> Value {
     json!({"send":{"method":method, "params":params}})
 }
 
-fn respond(id: u64, result: Value) -> Value {
+pub(super) fn respond(id: u64, result: Value) -> Value {
     json!({"send":{"id":id, "result":result}})
 }
 
@@ -30,7 +30,7 @@ fn reject(id: u64, message: &str) -> Value {
     json!({"send":{"id":id, "error":{"code":-32600, "message":format!("{message} {SECRET}")}}})
 }
 
-fn expect(id: u64, method: &str, params: Value) -> Value {
+pub(super) fn expect(id: u64, method: &str, params: Value) -> Value {
     json!({"expect":{"id":id, "method":method, "params":params}, "exact":true})
 }
 
@@ -59,15 +59,15 @@ fn injected() -> Value {
     respond(6, json!({}))
 }
 
-fn item(method: &str, kind: &str, id: &str, text: &str) -> Value {
+pub(super) fn item(method: &str, kind: &str, id: &str, text: &str) -> Value {
     notify(method, json!({"threadId":THREAD, "turnId":TURN, "item":{"type":kind, "id":id, "text":text}}))
 }
 
-fn answer(id: &str, text: &str) -> Vec<Value> {
+pub(super) fn answer(id: &str, text: &str) -> Vec<Value> {
     vec![item("item/started", "agentMessage", id, ""), item("item/completed", "agentMessage", id, text)]
 }
 
-fn turn_ended(status: &str, error: Value) -> Value {
+pub(super) fn turn_ended(status: &str, error: Value) -> Value {
     notify("turn/completed", json!({"threadId":THREAD, "turn":{"id":TURN, "status":status, "error":error}}))
 }
 

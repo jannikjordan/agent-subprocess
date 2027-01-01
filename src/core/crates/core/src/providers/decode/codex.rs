@@ -35,6 +35,9 @@ impl Decoder {
             TurnUpdate::Answered(text) => {
                 self.complete()?;
                 self.text = text.clone();
+                if self.output_schema {
+                    self.schema_payload = text.clone();
+                }
                 return Ok(text.map(|text| (EventKind::AnswerSnapshot, text)));
             }
             TurnUpdate::Failed(failure) => {
