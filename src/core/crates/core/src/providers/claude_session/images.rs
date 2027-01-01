@@ -254,7 +254,7 @@ impl HeldTurn {
                 admit()?;
                 check_deadline(deadline)?;
                 self.stage = Stage::Released;
-                Ok(Reply::SendGuarded(
+                Ok(Reply::SendPrompt(
                     line(&self.trigger),
                     Box::new(admit),
                     Arc::clone(&self.delivered),

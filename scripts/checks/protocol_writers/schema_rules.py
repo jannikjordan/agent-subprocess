@@ -52,7 +52,7 @@ OTHER_ANNOTATIONS = frozenset("""
 
 # The schemas the frame tables are built from; only their constraints count.
 FRAME_SCHEMAS = ("auth", "auth-event", "checked", "cli-update", "commands-done", "common", "event", "finished", "hello",
-                 "install-cli", "local-only", "session-command", "session-event", "status", "workspace-trust")
+                 "install-cli", "local-only", "self-test", "session-command", "session-event", "status", "workspace-trust")
 # The schema keywords that narrow a value, and those the tables translate for each type. The rules across
 # the members of an object (`not`, `dependent*`, and untyped branches) are `rules.py`'s, which refuses
 # a keyword it has no rule for.

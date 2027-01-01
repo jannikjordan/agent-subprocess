@@ -17,7 +17,6 @@ pub(crate) use super::frames::{REMOVED_ATTESTATION, local_status_answer, model_c
 pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity, SignInCode};
 #[cfg(test)]
 pub(crate) use super::frames::StatusFrame;
-#[cfg(test)]
 pub use super::frames::parse_frame;
 pub(crate) use super::queue::{SessionCapacity, droppable_kind};
 pub use super::reader::spawn_reader;
@@ -85,6 +84,7 @@ pub const FEATURES: &[&str] = &[
     "local_only",
     crate::rules::api_key::FEATURE,
     crate::rules::compact::FEATURE,
+    crate::run::self_test::FEATURE_NAME,
 ];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;

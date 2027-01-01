@@ -221,6 +221,7 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Closed: true, Head:
     new Dictionary<string, Field>
     {
@@ -338,6 +339,7 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -353,6 +355,7 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -416,6 +419,7 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -475,6 +479,7 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -516,6 +521,7 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["workspace_trust"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -582,6 +588,68 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
+    });
+
+    public static readonly Table SelfTestFinished = new Table(new Dictionary<string, Field>
+    {
+        ["self_test"] = new(new("is_object"), Inner: new Table(new Dictionary<string, Field>
+        {
+            ["operation_id"] = new(new("text", 1m, 256m, null), Unique: true),
+            ["provider"] = new(new("one_of", "codex", "claude"), Unique: true),
+            ["outcome"] = new(new("one_of", "tested", "error"), Unique: true),
+            ["local_only"] = new(new("is_bool"), Unique: true),
+            ["system"] = new(new("is_str"), Required: false, Unique: true),
+            ["model"] = new(new("is_str"), Required: false, Unique: true),
+            ["version"] = new(new("is_str"), Required: false, Unique: true),
+            ["check"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
+            {
+                ["status"] = new(new("one_of", "ok", "unfit", "unproven"), Unique: true),
+                ["code"] = new(new("is_str"), Required: false, Unique: true),
+                ["message"] = new(new("text", 1m, 256m, null), Required: false, Unique: true),
+            }, Rules:
+            [
+                new Rule("if", new Rule("member", "status", new Rule("in", "unfit", "unproven")), new Rule("requires", "code", "message"), new Rule("all")),
+            ]), Unique: true),
+            ["planned_prompts"] = new(new("whole", 0m, 2147483647m), Unique: true),
+            ["sent_prompts"] = new(new("whole", 0m, 2147483647m), Unique: true),
+            ["results"] = new(new("is_list"), Inner: new Items(new Table(new Dictionary<string, Field>
+            {
+                ["feature"] = new(new("one_of", "prompt_only", "output_schema", "persistent", "app_tools", "image_input"), Unique: true),
+                ["status"] = new(new("one_of", "works", "broken", "not_tested"), Unique: true),
+                ["code"] = new(new("is_str"), Required: false, Unique: true),
+                ["message"] = new(new("is_str"), Required: false, Unique: true),
+            }, Rules:
+            [
+                new Rule("if", new Rule("member", "status", new Rule("in", "broken", "not_tested")), new Rule("requires", "code", "message"), new Rule("all")),
+            ])), Unique: true),
+            ["error"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
+            {
+                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "local_only_required", "local_only_refused", "policy_invalid", "auth_mismatch", "credentials_refused", "credit_exhausted", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
+                ["tool"] = new(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}"), Required: false),
+                ["reason"] = new(new("is_nonempty_str"), Required: false),
+                ["remedy"] = new(new("is_nonempty_str"), Required: false),
+                ["resets_at"] = new(new("is_nonempty_str"), Required: false),
+                ["message"] = new(new("is_nonempty_str")),
+            }, Rules:
+            [
+                new Rule("if", new Rule("requires", "tool"), new Rule("member", "code", new Rule("in", "invalid_request", "unsupported_setting", "permission_denied", "image_generation_failed", "quota_exceeded")), new Rule("if", new Rule("member", "code", new Rule("in", "limit_unsupported")), new Rule("all", new Rule("requires", "remedy"), new Rule("not", new Rule("requires", "reason"))), new Rule("all", new Rule("not", new Rule("requires", "remedy")), new Rule("if", new Rule("requires", "reason"), new Rule("one", new Rule("all", new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("all", new Rule("member", "code", new Rule("in", "provider_error")), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout")))), new Rule("all"))))),
+                new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
+                new Rule("if", new Rule("requires", "resets_at"), new Rule("requires", "tool"), new Rule("all")),
+                new Rule("if", new Rule("requires", "resets_at"), new Rule("all", new Rule("member", "code", new Rule("in", "quota_exceeded")), new Rule("member", "tool", new Rule("in", "image_generation"))), new Rule("all")),
+            ]), Unique: true),
+        }), Unique: true),
+        ["auth"] = Field.Forbidden,
+        ["result"] = Field.Forbidden,
+        ["providers"] = Field.Forbidden,
+        ["session"] = Field.Forbidden,
+        ["workspace_trust"] = Field.Forbidden,
+        ["install_cli"] = Field.Forbidden,
+        ["cli_update"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -1219,6 +1287,7 @@ internal static class Frames
         ["workspace_trust"] = TrustFinished,
         ["install_cli"] = InstallFinished,
         ["cli_update"] = UpdateFinished,
+        ["self_test"] = SelfTestFinished,
     };
 
     public static readonly IReadOnlyDictionary<string, Table> CommandsDoneByReader = new Dictionary<string, Table>

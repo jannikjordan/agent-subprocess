@@ -21,7 +21,8 @@ impl GuardedTurn {
         if let Some(proof) = &self.proof
             && changes_the_session(&message)
         {
-            return Err(proof.refuse("Claude changed its session after the prompt"));
+            // A changed permission mode or background work: the CLI did it.
+            return Err(proof.refuse("Claude changed its session after the prompt").defect());
         }
         // The decoder's closed list has no such record: it is judged here.
         if let Some(proof) = &self.proof

@@ -6,11 +6,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 mod home;
+mod identity;
 pub(crate) mod schema_file;
 #[cfg(windows)]
 mod win32;
 
 pub use home::home_directory;
+pub(crate) use identity::Identity;
 #[cfg(unix)]
 pub(crate) use home::account_home;
 #[cfg(target_os = "macos")]
@@ -350,45 +352,6 @@ pub fn create_private_directory(path: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-/// A directory's file-system identity, without following a final link.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Identity(pub(crate) u64, pub(crate) u64);
-
-impl Identity {
-    #[cfg(unix)]
-    pub(crate) fn of(path: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.is_dir() {
-            return Err(io::Error::other("not a directory"));
-        }
-        Ok(Self(metadata.dev(), metadata.ino()))
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn of(path: &Path) -> io::Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        let file = std::fs::OpenOptions::new()
-            .access_mode(0)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        let info = handle_info(&file)?;
-        let attributes = info.dwFileAttributes;
-        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-            || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return Err(io::Error::other("not a directory"));
-        }
-        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
-        Ok(Self(u64::from(info.dwVolumeSerialNumber), index))
-    }
 }
 
 struct DirectoryBinding<I> {

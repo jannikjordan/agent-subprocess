@@ -17,6 +17,7 @@ pub(crate) fn foreign_tool() -> Failure {
         "permission_denied",
         "Codex used a tool outside the requested profile.",
     )
+    .defect()
 }
 
 impl Decoder {
@@ -32,6 +33,7 @@ impl Decoder {
             TurnUpdate::Started => return Ok(Some((EventKind::Activity, "turn_started".to_owned()))),
             TurnUpdate::Usage(usage) if self.collect_usage => self.usage_summary = Some(usage),
             TurnUpdate::Usage(_) => {}
+            TurnUpdate::ApiStatus(status) => self.note_api_status(status),
             TurnUpdate::Answered(text) => {
                 self.complete()?;
                 self.text = text.clone();
@@ -159,9 +161,9 @@ impl Decoder {
             _ => true,
         };
         if !ordered {
-            return Err(Failure::protocol(
-                "Codex did not establish the current structured-output turn.",
-            ));
+            let reported = token(event.get("thread_id")).filter(|id| is_session_id(id));
+            return Err(Failure::protocol("Codex did not establish the current structured-output turn.")
+                .differing_chat(reported.as_deref(), self.resume.as_deref()));
         }
         Ok(())
     }

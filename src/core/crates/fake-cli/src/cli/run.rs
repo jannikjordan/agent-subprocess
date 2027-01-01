@@ -1,7 +1,7 @@
 //! The scripted run and interactive session.
 
 use super::argv::check_argv;
-use super::input::MAX_STDIN_BYTES;
+use super::input::{MAX_STDIN_BYTES, read_stdin};
 use super::steps::{run_before, run_steps};
 use super::{Context, Outcome, UNCONFIGURED_EXIT, configured, section};
 use fake_cli::scenario::Observer;
@@ -58,12 +58,70 @@ pub(crate) fn run(context: &Context, scenario: &Value, args: &[String]) -> Outco
     if let Some(option) = run.get("record_file_arg").and_then(Value::as_str) {
         record_file_arg(context, option, args)?;
     }
+    if let Some(cases) = run.get("by_prompt").and_then(Value::as_array) {
+        return by_prompt(context, cases, args);
+    }
     let steps = run
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     run_steps(context, &steps)
+}
+
+/// The words before a code word the prompt asks to remember.
+const CODE_WORD: &str = "Remember the code word ";
+
+/// Run the steps of the first case whose `contains` the prompt holds. A code
+/// word the prompt asks to remember belongs to the chat the case names, and
+/// `{remembered}` is that of the chat the arguments resume. `{secret}` is the
+/// text of `secret.txt` in the working directory, as a CLI with a file tool
+/// would know it.
+fn by_prompt(context: &Context, cases: &[Value], args: &[String]) -> Outcome {
+    let prompt = read_stdin(context)?;
+    let case = cases
+        .iter()
+        .find(|case| case["contains"].as_str().is_none_or(|part| prompt.contains(part)))
+        .ok_or("no case for this prompt")?;
+    let mut steps = case["steps"].to_string();
+    let kept_by_cli = !args.iter().any(|arg| arg == "--ephemeral" || arg == "--no-session-persistence");
+    if let Some((_, rest)) = prompt.split_once(CODE_WORD).filter(|_| kept_by_cli) {
+        let word: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+        if let Some(chat) = named_chat(&steps) {
+            fs::write(kept(context, chat)?, word).map_err(|error| format!("remember: {error}"))?;
+        }
+    }
+    let remembered = resumed_chat(args).map(|chat| kept(context, chat)).transpose()?;
+    let marks = [("{remembered}", remembered), ("{secret}", Some(PathBuf::from("secret.txt")))];
+    for (mark, path) in marks {
+        let text = path.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
+        steps = steps.replace(mark, text.trim());
+    }
+    let steps: Vec<Value> = serde_json::from_str(&steps).map_err(|error| error.to_string())?;
+    run_steps(context, &steps)
+}
+
+fn kept(context: &Context, chat: &str) -> Result<PathBuf, String> {
+    context.path(&format!("remembered-{chat}"))
+}
+
+/// The first chat the records of these steps name.
+fn named_chat(steps: &str) -> Option<&str> {
+    ["\"session_id\":\"", "\"thread_id\":\""]
+        .iter()
+        .find_map(|member| steps.split_once(member))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(chat, _)| chat)
+}
+
+/// The chat a run continues: `--resume <id>` or `resume <id> -`.
+fn resumed_chat(args: &[String]) -> Option<&str> {
+    let claude = args.iter().position(|arg| arg == "--resume").and_then(|at| args.get(at + 1));
+    let codex = || {
+        let resumes = args.iter().any(|arg| arg == "resume");
+        resumes.then(|| args.iter().rev().nth(1)).flatten()
+    };
+    claude.or_else(codex).map(String::as_str)
 }
 
 /// Record the path that follows `option` and the text of that file at launch,

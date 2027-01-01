@@ -177,6 +177,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "by_prompt": {
+          "description": "Answers chosen by the prompt on stdin, instead of steps: the first case whose contains the prompt holds, or that has none. In its steps 'Remember the code word X' belongs to the chat the case names, {remembered} is the word of the chat the arguments resume, and {secret} the text of secret.txt in the working directory.",
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": false, "required": ["steps"], "properties": {"contains": {"type": "string"}, "steps": {"$ref": "#/$defs/steps"}}}
+        },
         "expect_argv": {
           "$ref": "#/$defs/expect_argv"
         },

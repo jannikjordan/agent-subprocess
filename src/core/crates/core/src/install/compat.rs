@@ -317,6 +317,16 @@ impl<'a> Installation<'a> {
         self.deadline = self.deadline.checked_sub(reserve).unwrap_or(self.deadline);
     }
 
+    /// This candidate with every later probe held to `stop`.
+    pub(crate) fn under<'b>(self, stop: &'b Stop) -> Installation<'b>
+    where
+        'a: 'b,
+    {
+        let mut held: Installation<'b> = self;
+        held.stop = stop;
+        held
+    }
+
     /// Read optional metadata once for every inventory floor check.
     pub(crate) async fn version_facts(&self) -> Result<VersionFacts> {
         Ok(VersionFacts {

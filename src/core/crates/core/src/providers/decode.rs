@@ -88,6 +88,8 @@ pub struct Decoder {
     /// A compaction has no answer and no usage: what the CLI says in one is
     /// not published, and its result's usage is not read.
     compaction: bool,
+    /// The provider's API refused the account at some point of the run.
+    pub(crate) api_refused: bool,
 }
 
 /// A member that counts only as text. Missing, null and any other type all
@@ -144,7 +146,7 @@ fn tool_label(name: Option<&str>) -> &str {
 }
 
 fn invalid_record() -> Failure {
-    Failure::protocol("The CLI sent an invalid event record.")
+    Failure::protocol("The CLI sent an invalid event record.").defect()
 }
 
 fn claude_turn_failed() -> Failure {
@@ -187,6 +189,7 @@ impl Decoder {
             resume: None,
             one_session: false,
             compaction: false,
+            api_refused: false,
         }
     }
 
@@ -330,6 +333,14 @@ impl Decoder {
     }
 
     fn decode_record(&mut self, record: &[u8], remaining: usize) -> Result<Decoded, Failure> {
+        self.judge_record(record, remaining).map_err(|failure| {
+            // A kill, a cut or a full disk leaves a record without its line
+            // end, so such a record shows no defect.
+            if record.ends_with(b"\n") { failure } else { failure.without_defect() }
+        })
+    }
+
+    fn judge_record(&mut self, record: &[u8], remaining: usize) -> Result<Decoded, Failure> {
         let text = std::str::from_utf8(record).map_err(|_| invalid_record())?;
         let native_tools = self.provider == Provider::Claude && self.native_web_search;
         let shape = match self.provider {
@@ -382,6 +393,9 @@ impl Decoder {
                 "unexpected_tool",
             ));
         }
+        if kind == "result" {
+            self.note_api_status(event.get("api_error_status").and_then(Value::as_u64));
+        }
         if self.provider == Provider::Claude && self.one_session {
             self.check_session(&kind, &event)?;
         }
@@ -411,6 +425,12 @@ impl Decoder {
         Ok(decoded.filter(|(kind, _)| {
             !(self.compaction && matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta))
         }))
+    }
+
+    /// Keep what the API's status says about the account: another prompt would
+    /// meet the same refusal, whatever error the run ends with.
+    fn note_api_status(&mut self, status: Option<u64>) {
+        self.api_refused |= matches!(status, Some(401 | 402 | 403 | 429));
     }
 
     fn complete(&mut self) -> Result<(), Failure> {

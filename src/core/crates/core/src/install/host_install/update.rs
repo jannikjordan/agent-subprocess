@@ -6,8 +6,9 @@ use super::verify::{self, Context, Destination, destination_failure, stage_failu
 use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
 use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
+use crate::install::qualify;
 use crate::base::failure::{Error, Failure};
-use crate::system::claims::{self, LockedFile, Store};
+use crate::system::claims::{LockedFile, Store};
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::platform::{self, TemporaryDirectory};
 use crate::system::process::{self, CHILD_ENVIRONMENT, Stop, restricted_environment};
@@ -294,23 +295,12 @@ impl Operation<'_> {
 
     /// The claimed store is the one the updater and the proof go on with.
     async fn hold_sign_ins(&self, store: &Path) -> Result<(Store, Vec<LockedFile>), Failure> {
-        let store = Store::new(self.provider, Some(store.to_owned()));
-        // The claim of a Codex account is taken on the folder's identity.
-        if self.provider == Provider::Codex {
-            let bound = store.clone();
-            self.bounded("update-sign-ins", move || {
-                bound.bind(false, true).map_err(|_| destination_failure())
-            })
-            .await?;
-        }
-        let held = claims::auth_mutation(&store, self.stop, self.deadline).await.map_err(|error| {
-            let error = error.into_failure();
-            match error.code {
+        qualify::hold_sign_ins(self.provider, store.to_owned(), self.stop, self.deadline)
+            .await
+            .map_err(|error| match error.code {
                 "auth_busy" => error,
                 _ => stage_failure(error, destination_failure()),
-            }
-        })?;
-        Ok((store, held))
+            })
     }
 
     async fn bounded<T: Send + 'static>(

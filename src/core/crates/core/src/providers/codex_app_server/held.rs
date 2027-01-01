@@ -3,7 +3,7 @@
 //! The route decides what has to be confirmed first and which items it allows.
 
 use super::adapter::{
-    account_changed, account_drift, turn_failure, turn_id, turn_outcome, unexpected_response,
+    account_changed, account_drift, http_status, turn_failure, turn_id, turn_outcome, unexpected_response,
 };
 use super::rpc::{
     Message, RemoteError, RequestId, experimental_initialize_request, initialized_notification,
@@ -31,6 +31,8 @@ pub(crate) enum TurnUpdate {
     Started,
     Usage(RunUsage),
     Answered(Option<String>),
+    /// The status the API gave with an error, which need not be the last one.
+    ApiStatus(Option<u64>),
     Failed(Failure),
 }
 
@@ -104,6 +106,10 @@ pub(crate) trait Route {
     /// The route's own check of the opened thread, before the common one.
     fn attest(&self, _opened: &Value) -> Result<(), Failure> {
         Ok(())
+    }
+    /// The thread the run continues, if it continues one.
+    fn resumed_chat(&self) -> Option<&str> {
+        None
     }
     /// A thread that does not have the requested settings.
     fn other_settings(&self) -> Failure;
@@ -372,7 +378,7 @@ impl<R: Route> HeldTurn<R> {
         });
         self.route.turn_settings(&mut params);
         let turn = self.request("turn/start", params);
-        Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
+        Reply::SendPrompt(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
     }
 
     /// Whether `message` speaks of the turn before its prompt was fully written.
@@ -539,7 +545,7 @@ impl<R: Route> HeldTurn<R> {
             && opened["approvalPolicy"] == "never"
             && opened["sandbox"]["type"] == "readOnly";
         let (Some(id), true) = (id, as_requested) else {
-            return Err(self.route.other_settings());
+            return Err(self.route.other_settings().differing_chat(id, self.route.resumed_chat()));
         };
         self.thread = id.to_owned();
         Ok(self.model.clone().unwrap_or_default())

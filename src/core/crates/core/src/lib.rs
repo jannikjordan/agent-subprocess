@@ -335,9 +335,7 @@ async fn dispatch(
     match first {
         Inbound::Run(request) => {
             let deadline = run::operation::deadline_after(request.deadline_seconds, start);
-            let mut outcome = run::operation::run(request, writer, &stop, deadline, local_only).await;
-            let cleanup = outcome.settle(writer, &stop, deadline).await;
-            outcome.finish(writer, &stop, cleanup, deadline);
+            run::operation::run_to_end(request, writer, &stop, deadline, local_only).await;
         }
         Inbound::Auth(id, request) => {
             account::host_auth::run(id, request, writer, &stop, start, codes, local_only).await
@@ -350,6 +348,9 @@ async fn dispatch(
         }
         Inbound::CliUpdate(id, request) => {
             writer.finish_update(install::host_install::update::run(id, request, &stop, start, local_only).await)
+        }
+        Inbound::SelfTest(id, request) => {
+            writer.finish_self_test(run::self_test::run(id, request, &stop, start, local_only).await)
         }
         Inbound::Inventory(request) => run_inventory(request, writer, &stop, start, local_only).await,
         Inbound::InvalidRun {
