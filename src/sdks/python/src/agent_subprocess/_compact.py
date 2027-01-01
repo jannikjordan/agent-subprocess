@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -71,11 +70,6 @@ def compact_request(provider: Provider, session_id: str, cwd: str | Path, model:
 
 async def settle_compact(transport: CoreTransport, operation: CompactOperation) -> CompactResult:
     """Wait for the result. A caller that leaves stops the core and lets it end first."""
-    try:
-        finished = await transport.result()
-    except asyncio.CancelledError:
-        transport.cancel()
-        await transport.result()
-        raise
+    finished = await transport.settled_result()
     result = finished.result
     return CompactResult(operation.request.provider, result.status, result.error, operation.message)

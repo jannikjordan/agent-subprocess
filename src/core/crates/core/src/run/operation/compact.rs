@@ -17,14 +17,6 @@ pub(super) fn suspend(state: &mut RunState<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Keep what speaks against the chat, once the CLI got the command: before
-/// that it was sent nothing to contradict.
-pub(super) fn heard(state: &mut RunState<'_>, sent: bool, failure: Option<&Failure>) {
-    if let Some(chat) = state.chat.as_mut().filter(|_| sent) {
-        failure.into_iter().chain(&state.decoder.error).for_each(|failure| chat.heard(failure));
-    }
-}
-
 /// Success is the manual boundary of the resumed chat, a clean end and no stop.
 pub(super) fn settle(
     run: Run<'_>,
@@ -56,9 +48,10 @@ pub(super) fn settle(
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::RunOutcome;
+    use super::super::outcome::release_claim;
     use super::*;
     use crate::providers::{Decoder, Permission, Provider};
-    use crate::system::claims::{Claim, StartedChat, Store};
+    use crate::system::claims::{Claim, StartedChat, Store, TEST_UNLOCK_FAILS};
     use crate::system::platform::create_private_directory;
     use crate::wire::protocol::Writer;
     use std::fs;
@@ -98,24 +91,15 @@ mod tests {
         Suspended { root, store, chat, resume, claim, stop, deadline }
     }
 
-    /// What a stop, the deadline or a failed rewrite leaves stays resumable;
-    /// a contradiction heard before any of them does not.
+    /// A claim that cannot be unlocked is reported, like that of any other run.
     #[tokio::test]
-    async fn a_contradiction_is_remembered_beside_the_failure_that_wins() {
-        let contradiction = Failure::protocol("another chat").contradicting();
-        let cancelled = Failure::cancelled();
-        for (name, heard, kept) in [
-            ("stopped", vec![&cancelled], true),
-            ("contradicted", vec![&contradiction, &cancelled], false),
-        ] {
-            let mut suspended = suspended(name).await;
-            heard.into_iter().for_each(|failure| suspended.chat.heard(failure));
-            suspended.chat.restore(&suspended.claim);
-            assert_eq!(suspended.resume.confirm().is_ok(), kept, "{name}");
-            fs::remove_dir_all(suspended.root).unwrap();
-        }
+    async fn a_failed_release_is_reported_after_the_entry_is_back() {
+        let Suspended { root, chat, resume, claim, .. } = suspended("unlock").await;
+        let failed = TEST_UNLOCK_FAILS.sync_scope((), || release_claim(Some(&chat), Some(claim), true));
+        assert_eq!(failed.map(|failure| failure.code), Some("core_error"));
+        assert!(resume.confirm().is_ok(), "restored first");
+        fs::remove_dir_all(root).unwrap();
     }
-
 
     /// A compaction has no path that reports a result before `finish`; should
     /// one ever do, the chat still gets its entry back.

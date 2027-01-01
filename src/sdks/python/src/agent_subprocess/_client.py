@@ -398,13 +398,7 @@ class Client:
         operation, include_models = model_request(operation, include_models)
         operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation, include_models)
         transport = self._carry(operation)
-        try:
-            finished = await transport.result()
-        except asyncio.CancelledError:
-            # The caller left: stop the core and let it settle before unwinding.
-            transport.cancel()
-            await transport.result()
-            raise
+        finished = await transport.settled_result()
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
 

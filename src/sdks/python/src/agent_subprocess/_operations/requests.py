@@ -43,7 +43,8 @@ class RunOperation(OperationFacts):
     request: RunRequest
     executable: object = None
     #: The SDK's verdict on the tags. The core is asked before the request is
-    #: written; only the transport's own tests pass None, which asks nothing.
+    #: written. `compact()`, whose frame names no prompt for a check to read, and
+    #: the transport's own tests pass None, which asks nothing.
     tags_fit: bool | None = field(default=True, kw_only=True)
     #: The launcher, read once from `executable`.
     launcher: "_Launcher | None" = field(default=None, init=False)

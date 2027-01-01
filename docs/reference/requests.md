@@ -82,6 +82,11 @@ The application is the authorization boundary for resumes:
   and the library never deletes them. Use `ephemeral` for anything that
   should not be kept.
 
+A core without the `session` feature (added in 0.5.0) fails a
+persistent request, or one with a `resume_session_id`, with `core_error`
+before it starts a provider. An explicit `session="ephemeral"` is the
+default and is not sent, so it works with such a core.
+
 ## Compact a restricted chat
 
 `await client.compact("claude", session_id, cwd=workspace)` shortens the stored history of a persistent `prompt_only` chat. `model` and `deadline_seconds` (default 300) are optional. A later run with the same `resume_session_id` goes on with the shortened chat.
@@ -110,8 +115,3 @@ There is no answer and no usage. It costs at least one model request of your pla
 - Cancelling the task that awaits `compact()` ends the process, then raises `asyncio.CancelledError`.
 - A second cancel stops that wait and raises at once. The core still ends the process; until it has, the chat answers `session_busy`.
 - After a stop or a failure it is open whether the chat was shortened. It can be continued; see [local calls only](local-only.md#resume) for the mode.
-
-A core without the `session` feature (added in 0.5.0) fails a
-persistent request, or one with a `resume_session_id`, with `core_error`
-before it starts a provider. An explicit `session="ephemeral"` is the
-default and is not sent, so it works with such a core.

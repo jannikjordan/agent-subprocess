@@ -106,10 +106,10 @@ If the entry cannot be removed, nothing starts and the run fails with `core_erro
 
 - The entry is written again once every process has ended, also after a stop, a timeout or a failed compaction. The chat can then be continued, and every resume proves itself again.
 - After a stop or a failure it is open whether the chat was shortened.
-- The entry stays away if the CLI contradicted the proof, or left it incomplete after the command went out.
+- The entry stays away if the CLI contradicted the proof, before or after the command went out. A missing or late answer keeps it.
 - It also stays away if a process did not end or the core did not live to see the end.
 
-A chat whose entry could not be written answers normally and cannot be resumed in the mode.
+A chat whose entry could not be written answers normally and cannot be resumed in the mode. Where `compact()` cannot write it again, the core says so in its log.
 
 The entry keeps foreign sessions out. It is no protection against code that runs as the same user.
 

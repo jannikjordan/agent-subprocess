@@ -28,6 +28,7 @@ const MAX_ENTRY_BYTES: u64 = 1024;
 #[cfg(unix)]
 const UNREMOVED: &str = "The record that lets local calls only resume this chat could not be removed.";
 const UNTAKEN: &str = "The record that lets local calls only resume this chat could not be taken back.";
+const UNWRITTEN: &str = "The record that lets local calls only resume this chat could not be written again.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +53,7 @@ pub(crate) struct StartedChat {
     resumed: Option<String>,
     /// Its entry is taken away while something rewrites the chat.
     suspended: bool,
-    /// What was heard since the CLI got what rewrites it speaks against it.
+    /// A suspended chat whose proof was contradicted gets no entry back.
     unvouched: bool,
 }
 
@@ -138,26 +139,22 @@ impl StartedChat {
         self.suspended
     }
 
-    /// Note a failure heard after the CLI got what rewrites the chat. A
-    /// contradiction or a missing proof is remembered here, because a stop or
-    /// the deadline that arrives with it can become the run's failure.
-    pub(crate) fn heard(&mut self, failure: &Failure) {
-        self.unvouched |= failure.contradicts_the_proof() || failure.code == "local_only_refused";
-    }
-
     /// Write the entry of a suspended chat again, once every process of the run
     /// has ended. It says only that the chat began in the mode, and every
     /// resume proves itself again, so a stop, a timeout or a failed rewrite
-    /// keeps the chat. What `heard` remembered does not.
-    pub(crate) fn restore(&self, claim: &Claim) {
-        if !self.unvouched {
-            let _ = self.keep(claim);
+    /// keeps the chat. A contradiction does not. A failed write is logged.
+    pub(crate) fn restore(&self, claim: &Claim) -> Result<(), Failure> {
+        if self.unvouched {
+            return Ok(());
         }
+        self.keep(claim).map_err(|_| left(UNWRITTEN))
     }
 
     /// A run that resumed this chat saw its proof contradicted: the mode vouches
     /// for it no longer. The run keeps its refusal if the entry stays.
-    pub(crate) fn forget_contradicted(&self, claim: &Claim) -> Result<(), Failure> {
+    pub(crate) fn forget_contradicted(&mut self, claim: &Claim) -> Result<(), Failure> {
+        // A suspended chat has no entry to remove. This keeps it from coming back.
+        self.unvouched |= self.suspended;
         match self.resumed {
             Some(_) => self.store.forget(claim),
             None => Ok(()),
@@ -236,8 +233,7 @@ impl Store {
     }
 }
 
-/// An entry that stayed, told in the result and in the log.
-#[cfg(unix)]
+/// What went wrong with an entry, told in the log and where it fails a run.
 fn left(text: &'static str) -> Failure {
     eprintln!("{text}");
     Failure::new("core_error", text)

@@ -94,6 +94,10 @@ impl Claim {
     }
 
     fn unlock(&mut self) -> Result<(), Failure> {
+        #[cfg(test)]
+        if TEST_UNLOCK_FAILS.try_with(|_| ()).is_ok() {
+            return Err(claim_error());
+        }
         self.file.unlock().map_err(|_| claim_error())
     }
 }
@@ -101,6 +105,8 @@ impl Claim {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_NAMESPACE: PathBuf;
+    /// Set where a test lets the release of a claim fail.
+    pub(crate) static TEST_UNLOCK_FAILS: ();
 }
 
 /// The store used by an adapter, before the native session ID is known.

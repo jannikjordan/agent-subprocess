@@ -2,6 +2,7 @@
 //! the proof before the command, the verdict after it and the chat's entry.
 
 use super::resume::entries;
+use crate::run::operation::TEST_KILLED_BEFORE_FINISH;
 use super::routes::{claims, dispatch, run_frame};
 use super::*;
 use crate::run_test_hooks::BEFORE_SPAWN;
@@ -153,7 +154,8 @@ async fn the_command_as_a_prompt_runs_with_commands_blocked() {
     }
 }
 
-/// The command never reaches the CLI. In the mode the chat keeps its entry.
+/// The command never reaches the CLI. What it showed contradicts the proof, so
+/// the mode vouches for the chat no longer.
 async fn assert_held_back(name: &str, change: fn(&mut Vec<Value>)) {
     for local_only in [false, true] {
         let fake = chat(local_only, change).await;
@@ -162,7 +164,7 @@ async fn assert_held_back(name: &str, change: fn(&mut Vec<Value>)) {
         let code = if local_only { "local_only_refused" } else { "unsupported_setting" };
         assert_eq!(result["error"]["code"], code, "{name} {local_only}: {result}");
         assert_eq!(commands_sent(&fake), 0, "{name} {local_only}");
-        assert_eq!(entries(&fake).len(), usize::from(local_only), "{name} {local_only}");
+        assert!(entries(&fake).is_empty(), "{name} {local_only}");
     }
 }
 
@@ -204,6 +206,38 @@ async fn another_settings_source_keeps_the_command_back() {
         reply_of(script, SETTINGS)["effective"]["disableAllHooks"] = json!(false);
     })
     .await;
+}
+
+/// An answer that does not come contradicts nothing.
+#[tokio::test]
+async fn a_proof_that_stays_incomplete_keeps_the_chat() {
+    for at in [COMMANDS, SETTINGS, SERVERS] {
+        let fake = chat(true, |script| {
+            script.truncate(at);
+            script.push(json!({"sleep_ms":60_000}));
+        })
+        .await;
+        let result = TEST_ACCEPTANCE_LIMIT.scope(Duration::from_secs(3), compact(&fake, true)).await;
+        assert_eq!(result["error"]["code"], "local_only_refused", "{at}: {result}");
+        assert_eq!(commands_sent(&fake), 0, "{at}");
+        assert_eq!(entries(&fake).len(), 1, "{at}");
+    }
+}
+
+/// A contradiction counts where the CLI's record shows it, before and after the
+/// command, not where the run's last failure is read: whatever decides the
+/// result then, the chat stays away.
+#[tokio::test]
+async fn a_contradiction_counts_without_the_final_check() {
+    type Change = fn(&mut Vec<Value>);
+    let before: Change = |script| reply_of(script, SERVERS)["mcpServers"] = json!([{"name":"own"}]);
+    let after: Change = |script| script[INIT]["send"]["tools"] = json!(["Bash"]);
+    for change in [before, after] {
+        let fake = chat(true, change).await;
+        let result = TEST_KILLED_BEFORE_FINISH.scope((), compact(&fake, true)).await;
+        assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+        assert!(entries(&fake).is_empty(), "{result}");
+    }
 }
 
 /// The command ran and the result fails. `kept` says whether the chat of the

@@ -130,7 +130,7 @@ impl RunOutcome {
         #[cfg(test)]
         let retry = retry && TEST_KILLED_BEFORE_FINISH.try_with(|_| ()).is_err();
         if retry
-            && let (Some(chat), Some(claim), Some(refusal)) = (&self.chat, &self.claim, &mut failure)
+            && let (Some(chat), Some(claim), Some(refusal)) = (&mut self.chat, &self.claim, &mut failure)
             && let Err(kept) = chat.forget_contradicted(claim)
         {
             refusal.message = format!("{} {}", refusal.message, kept.message);
@@ -221,16 +221,13 @@ impl RunOutcome {
 /// Release the writer claim before any return and before the result, so that
 /// the next call finds no writer. A compacted chat gets its entry back under it
 /// first, unless a process that did not end can still rewrite it.
-fn release_claim(chat: Option<&StartedChat>, claim: Option<Claim>, ended: bool) -> Option<Failure> {
-    match (chat.filter(|chat| chat.suspended()), claim) {
-        (Some(chat), Some(claim)) => {
-            if ended {
-                chat.restore(&claim);
-            }
-            None
-        }
-        (_, claim) => Claim::release(claim).err(),
+pub(super) fn release_claim(chat: Option<&StartedChat>, claim: Option<Claim>, ended: bool) -> Option<Failure> {
+    let suspended = chat.filter(|chat| ended && chat.suspended());
+    if let (Some(chat), Some(claim)) = (suspended, &claim) {
+        // A failed write is logged and takes no answer away.
+        let _ = chat.restore(claim);
     }
+    Claim::release(claim).err()
 }
 
 /// Publish while no new stop request can arrive.
