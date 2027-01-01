@@ -521,6 +521,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_of_the_account_ends_the_search_and_is_the_answer() {
         use std::os::unix::fs::PermissionsExt;
+        use crate::system::process;
         process::start_test_spawner();
         let root = crate::system::platform::TemporaryDirectory::new().unwrap();
         // Too old, and it puts the file there before the next CLI is asked.
