@@ -1469,6 +1469,20 @@ asyncio.run(main())
             self.assertIn("fake-terminal-challenge", _windows_console_text())
 
     @skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    async def test_claude_window_sign_in_checks_the_settings_again_at_its_start(self):
+        self.gui_desktop()
+        if await self.run_in_test_terminal():
+            return
+        # The settings change after the early check, while the account status is read.
+        cli = self.install_claude(account={
+            "expect_argv": None, "before": [{"mkdir": "claude-config/remote-settings.json"}],
+        })
+        async with self.claude_client(cli, True).start_sign_in("claude", method="gui") as sign_in:
+            result = await sign_in.wait()
+        self.assertEqual(result.error.code, "local_only_refused", result)
+        self.assertEqual([row for row in launches(self.root, "claude") if "login" in row["argv"]], [])
+
+    @skipIf(sys.platform == "win32", "Windows refuses local calls only.")
     async def test_claude_sign_in_with_local_calls_only_refuses_before_any_start(self):
         # A hook of the organization would run while the CLI starts.
         cli = self.install_claude()
