@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from . import _protocol_frames as frames
+from . import _protocol_tables as tables
 from ._install import InstalledCli, accept_operation, decode_artifact, known_setup
 from ._models import Provider, RunError, _restore_slots
 from ._outcome import outcome_holds
@@ -70,7 +71,8 @@ def _checked(data):
     check = data.get("check")
     if check is None:
         return False
-    return "after" in data if check["status"] == "ok" else {"code", "message"} <= check.keys()
+    diagnostics = tables.CHECK_DIAGNOSTICS.get(check["status"])
+    return "after" in data if diagnostics is None else set(diagnostics) <= check.keys()
 
 
 @dataclass(slots=True)

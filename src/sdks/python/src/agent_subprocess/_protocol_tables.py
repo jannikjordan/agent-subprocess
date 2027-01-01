@@ -106,6 +106,10 @@ REQUIRED_TURN_KINDS = frozenset({"agent_update", "agents_finished", "answer_delt
     "answer_snapshot", "approval_request", "approval_resolved", "approval_review_completed",
     "approval_review_started", "compaction", "tool_call", "turn_finished", "turn_started"})
 NULL_TURN_KINDS = frozenset({"command_result", "context", "session"})
+CHECK_DIAGNOSTICS = {
+    "unfit": frozenset({"code", "message"}),
+    "unproven": frozenset({"code", "message"}),
+}
 TOOL_DATA_BYTES = 1048576
 TOOL_DATA_FIELDS = {
     "approval_request": frozenset({"action.changes.*.diff", "action.command", "action.command_actions", "action.input", "action.network.host", "action.network.protocol", "action.permissions", "action.plan", "action.questions.*.header", "action.questions.*.options.*.description", "action.questions.*.options.*.label", "action.questions.*.question", "action.reason", "action.rule.text"}),
