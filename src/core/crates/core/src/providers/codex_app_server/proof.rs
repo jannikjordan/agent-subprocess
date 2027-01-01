@@ -43,9 +43,16 @@ pub(super) fn expected_config(settings: &[String]) -> Vec<(String, Value)> {
 
 /// Whether the effective configuration has every expected value.
 pub(super) fn echoes(config: &Value, expected: &[(String, Value)]) -> bool {
-    expected.iter().all(|(key, value)| {
-        key.split('.').try_fold(config, |table, part| table.get(part)) == Some(value)
-    })
+    expected.iter().all(|(key, value)| setting(config, key) == Some(value))
+}
+
+/// Whether the effective configuration reports every expected setting at all.
+pub(super) fn reported(config: &Value, expected: &[(String, Value)]) -> bool {
+    expected.iter().all(|(key, _)| setting(config, key).is_some())
+}
+
+fn setting<'a>(config: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.').try_fold(config, |table, part| table.get(part))
 }
 
 /// A value as the launch writes it: a literal string, or JSON.
@@ -130,9 +137,11 @@ pub(super) fn same_settings(settings: &Value, asked: &Value) -> bool {
         ("effort", asked["config"]["model_reasoning_effort"].clone()),
     ];
     settings["approvalPolicy"] == "never"
-        && settings["model"] == asked["model"]
+        // A thread that will get no prompt asks for no model and no effort.
+        && (asked["model"].is_null() || settings["model"] == asked["model"])
         && settings["modelProvider"] == "openai"
         && sandbox["type"] == "readOnly"
         && matches!(sandbox.get("networkAccess"), None | Some(Value::Bool(false)))
-        && optional.iter().all(|(key, value)| settings[*key].is_null() || &settings[*key] == value)
+        && optional.iter()
+            .all(|(key, value)| value.is_null() || settings[*key].is_null() || &settings[*key] == value)
 }

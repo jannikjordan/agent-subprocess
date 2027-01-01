@@ -10,6 +10,7 @@ use std::path::Path;
 mod adapter;
 mod answer;
 mod approvals;
+pub(crate) mod closed_check;
 mod events;
 mod file_scope;
 pub(crate) mod held;

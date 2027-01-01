@@ -54,6 +54,11 @@ pub(crate) trait Route {
     const IMAGE_INPUT: bool;
     /// Whether the model has to list image input.
     const NEEDS_IMAGES: bool = true;
+    /// Whether the turn only proves the thread: no account and no model is
+    /// judged, and no prompt is ever sent.
+    fn promptless(&self) -> bool {
+        false
+    }
     /// The longest record Codex sends on this route.
     fn record_limit(&self) -> usize;
     /// A model without image input, or without an effort to use.
@@ -178,6 +183,8 @@ enum Stage {
     Preparing,
     Released,
     Finished,
+    /// A promptless turn whose thread is proven.
+    Attested,
     Expired,
 }
 
@@ -255,6 +262,15 @@ impl<R: Route> HeldTurn<R> {
         rpc(&[experimental_initialize_request(1)])
     }
 
+    /// A turn without a prompt that only lets `route` prove its thread.
+    pub(crate) fn promptless(route: R) -> Self {
+        Self::new(String::new(), (None, None), "", route)
+    }
+
+    pub(crate) fn attested(&self) -> bool {
+        self.stage == Stage::Attested
+    }
+
     pub(crate) fn released(&self) -> bool {
         matches!(self.stage, Stage::Released | Stage::Finished)
     }
@@ -294,7 +310,9 @@ impl<R: Route> HeldTurn<R> {
         if let Some(failure) = self.route.forbidden(&message) {
             return Err(failure);
         }
-        account_drift(&self.plan, &message)?;
+        if !self.route.promptless() {
+            account_drift(&self.plan, &message)?;
+        }
         if R::CONFIRMS_DELIVERY && self.ahead_of_prompt(&message) {
             return Err(self.route.premature());
         }
@@ -334,6 +352,10 @@ impl<R: Route> HeldTurn<R> {
             _ => return Err(unexpected_response()),
         };
         if self.stage == Stage::Preparing && self.route.ready() {
+            if self.route.promptless() {
+                self.stage = Stage::Attested;
+                return Ok(Reply::Close);
+            }
             admit()?;
             check_deadline(deadline)?;
             return Ok(self.release(admit));
@@ -391,6 +413,11 @@ impl<R: Route> HeldTurn<R> {
         match self.stage {
             Stage::Initialize => {
                 self.route.initialized(result)?;
+                if self.route.promptless() {
+                    self.stage = Stage::Config;
+                    let config = self.request("config/read", self.route.config_params());
+                    return Ok(Reply::Send(rpc(&[initialized_notification(), config])));
+                }
                 self.stage = Stage::Account;
                 let account = self.request("account/read", json!({"refreshToken":false}));
                 Ok(Reply::Send(rpc(&[initialized_notification(), account])))
@@ -407,13 +434,13 @@ impl<R: Route> HeldTurn<R> {
                 self.route.config(result)?;
                 Ok(match self.route.screen() {
                     Some(Call(method, params)) => self.advance(Stage::Screen, method, params),
-                    None => self.list_models(),
+                    None => self.choose_model(),
                 })
             }
             Stage::Config => Err(self.route.unrouted()),
             Stage::Screen => {
                 self.route.screened(result)?;
-                Ok(self.list_models())
+                Ok(self.choose_model())
             }
             Stage::Models => {
                 // A short name fails as on the other routes; a named ID as before.
@@ -441,11 +468,16 @@ impl<R: Route> HeldTurn<R> {
                 self.bind(result)?;
                 Ok(Reply::Nothing)
             }
+            Stage::Attested => Err(unexpected_response()),
             Stage::Expired => Err(self.route.too_late()),
         }
     }
 
-    fn list_models(&mut self) -> Reply {
+    /// Read the model catalog first, unless no model will answer.
+    fn choose_model(&mut self) -> Reply {
+        if self.route.promptless() {
+            return self.open_thread();
+        }
         self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true))
     }
 
@@ -470,19 +502,26 @@ impl<R: Route> HeldTurn<R> {
                 None => "Codex does not list a default effort for its default model. Choose an effort.".to_owned(),
             }));
         };
-        let model = row.model.clone();
+        self.model = Some(row.model.clone());
+        self.effort = Some(effort);
+        Ok(self.open_thread())
+    }
+
+    fn open_thread(&mut self) -> Reply {
         let mut params = json!({
             "ephemeral":true, "environments":[], "sandbox":"read-only", "approvalPolicy":"never",
-            "modelProvider":"openai", "model":model, "config":{"model_reasoning_effort":effort},
+            "modelProvider":"openai",
         });
+        if let (Some(model), Some(effort)) = (&self.model, &self.effort) {
+            params["model"] = json!(model);
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
         if let Some(instructions) = self.route.thread_settings(&mut params) {
             params["baseInstructions"] = json!(instructions);
             params["developerInstructions"] = json!(instructions);
         }
-        self.model = Some(model);
-        self.effort = Some(effort);
         let method = self.route.open_method();
-        Ok(self.advance(Stage::Thread, method, params))
+        self.advance(Stage::Thread, method, params)
     }
 
     /// Bind the thread if it has the requested isolation, and return its model.
@@ -490,16 +529,18 @@ impl<R: Route> HeldTurn<R> {
         self.route.attest(opened)?;
         let thread = &opened["thread"];
         let id = thread["id"].as_str().filter(|id| !id.is_empty());
+        let chosen = self.route.promptless()
+            || (opened["model"].as_str() == self.model.as_deref()
+                && opened["reasoningEffort"].as_str() == self.effort.as_deref());
         let as_requested = self.route.kept_as_requested(thread)
             && opened["modelProvider"] == "openai"
-            && opened["model"].as_str() == self.model.as_deref()
-            && opened["reasoningEffort"].as_str() == self.effort.as_deref()
+            && chosen
             && opened["approvalPolicy"] == "never"
             && opened["sandbox"]["type"] == "readOnly";
-        let (Some(id), Some(model), true) = (id, &self.model, as_requested) else {
+        let (Some(id), true) = (id, as_requested) else {
             return Err(self.route.other_settings());
         };
         self.thread = id.to_owned();
-        Ok(model.clone())
+        Ok(self.model.clone().unwrap_or_default())
     }
 }

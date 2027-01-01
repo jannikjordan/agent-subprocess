@@ -5,7 +5,7 @@
 
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::proof::{
-    Servers, echoes, expected_config, no_requirements, pinned_features, same_settings,
+    Servers, echoes, expected_config, no_requirements, pinned_features, reported, same_settings,
     server_names, switch_off_servers,
 };
 use super::rpc::{Message, RemoteError};
@@ -93,6 +93,8 @@ pub(crate) struct LocalText {
     thread: String,
     /// The totals a resumed thread reports before its turn.
     restored: Option<Totals>,
+    /// The proof of an installed version, which gets no prompt.
+    qualifies: bool,
 }
 
 /// The held turn of one run of the mode.
@@ -102,23 +104,39 @@ pub(crate) fn held_turn(
     prompt: &str,
     run: Run<'_>,
 ) -> HeldTurn<LocalText> {
-    let settings = codex_local_only_settings(run.private);
-    HeldTurn::new(plan, selection, prompt, LocalText {
-        pinned: expected_features(&settings),
-        config: expected_config(&settings),
-        private: run.private.to_owned(),
-        store: Store::new(Provider::Codex, Some(run.account_folder.clone())),
-        account_folder: run.account_folder,
-        environment: run.environment,
-        output_schema: run.output_schema,
-        sqlite_home: Value::Null,
-        chat: run.chat,
-        asked: Value::Null,
-        servers: Vec::new(),
-        step: Step::Features,
-        thread: String::new(),
-        restored: None,
-    })
+    HeldTurn::new(plan, selection, prompt, LocalText::new(run, false))
+}
+
+/// The proof of a version: the checks of a run's thread and no prompt. An
+/// account that is signed out passes, and what the computer or the account set
+/// up says nothing about the version.
+pub(crate) fn qualification(private: &str, account_folder: PathBuf, environment: Vec<(OsString, OsString)>) -> HeldTurn<LocalText> {
+    let chat = Chat::Ephemeral;
+    let run = Run { chat, private, account_folder, environment, output_schema: None };
+    HeldTurn::promptless(LocalText::new(run, true))
+}
+
+impl LocalText {
+    fn new(run: Run<'_>, qualifies: bool) -> Self {
+        let settings = codex_local_only_settings(run.private);
+        Self {
+            pinned: expected_features(&settings),
+            config: expected_config(&settings),
+            private: run.private.to_owned(),
+            store: Store::new(Provider::Codex, Some(run.account_folder.clone())),
+            account_folder: run.account_folder,
+            environment: run.environment,
+            output_schema: run.output_schema,
+            sqlite_home: Value::Null,
+            chat: run.chat,
+            asked: Value::Null,
+            servers: Vec::new(),
+            step: Step::Features,
+            thread: String::new(),
+            restored: None,
+            qualifies,
+        }
+    }
 }
 
 /// A report that does not show what the mode needs. The prompt stays back.
@@ -153,30 +171,6 @@ fn known_layers(reply: &Value) -> Result<(), Failure> {
         Some(layers) if layers.iter().all(known) => Ok(()),
         Some(_) => Err(contradicted("Codex reports a configuration layer the mode does not know")),
         None => Err(unproven()),
-    }
-}
-
-/// Every pinned feature off, every other one that is on also on by default,
-/// and each switch the mode relies on listed.
-fn closed_features(reply: &Value, pinned: &BTreeMap<String, bool>) -> Result<(), Failure> {
-    let rows = reply["data"].as_array()
-        .filter(|_| reply.get("nextCursor").is_none_or(Value::is_null))
-        .ok_or_else(unproven)?;
-    let mut listed = BTreeMap::new();
-    for row in rows {
-        let name = row["name"].as_str().ok_or_else(unproven)?;
-        let enabled = row["enabled"].as_bool().ok_or_else(unproven)?;
-        let allowed = match pinned.get(name) {
-            Some(pin) => *pin == enabled,
-            None => !enabled || row["defaultEnabled"].as_bool().ok_or_else(unproven)?,
-        };
-        if !allowed || listed.insert(name, enabled).is_some() {
-            return Err(contradicted("a Codex feature is on that the mode does not allow"));
-        }
-    }
-    match codex_required_features().find(|name| !listed.contains_key(name)) {
-        Some(name) => Err(refused(FUNCTION, &format!("Codex does not report the switch features.{name}"))),
-        None => Ok(()),
     }
 }
 
@@ -258,6 +252,61 @@ fn activity(message: &Message) -> Option<Failure> {
 }
 
 impl LocalText {
+    /// `contradiction` where the report shows something, else it only lacks
+    /// the evidence. A run refuses both as a contradiction.
+    fn failed(&self, contradiction: bool, rule: &str) -> Failure {
+        if contradiction || !self.qualifies { contradicted(rule) } else { unproven() }
+    }
+
+    /// A refusal for what the computer or the account set up.
+    fn of_the_computer(&self, failure: Failure) -> Failure {
+        if self.qualifies { failure.not_contradicting() } else { failure }
+    }
+
+    /// Every pinned feature off, every other one that is on also on by
+    /// default, and each switch the mode relies on listed.
+    fn closed_features(&self, reply: &Value) -> Result<(), Failure> {
+        const ON: &str = "a Codex feature is on that the mode does not allow";
+        let rows = reply["data"].as_array()
+            .filter(|_| reply.get("nextCursor").is_none_or(Value::is_null))
+            .ok_or_else(unproven)?;
+        let mut listed = BTreeMap::new();
+        for row in rows {
+            let name = row["name"].as_str().ok_or_else(unproven)?;
+            let enabled = row["enabled"].as_bool().ok_or_else(unproven)?;
+            match self.pinned.get(name) {
+                Some(pin) if *pin != enabled => return Err(contradicted(ON)),
+                None if enabled && !row["defaultEnabled"].as_bool().ok_or_else(unproven)? => {
+                    return Err(self.of_the_computer(contradicted(ON)));
+                }
+                _ => {}
+            }
+            if listed.insert(name, enabled).is_some() {
+                return Err(self.failed(false, ON));
+            }
+        }
+        match codex_required_features().find(|name| !listed.contains_key(name)) {
+            Some(name) => {
+                let missing = refused(FUNCTION, &format!("Codex does not report the switch features.{name}"));
+                // A complete list without the switch is a version that lacks it.
+                Err(if self.qualifies { missing.contradicting() } else { missing })
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the thread reports everything its isolation is judged by.
+    fn reports_the_thread(opened: &Value) -> bool {
+        let thread = &opened["thread"];
+        thread["id"].is_string()
+            && thread["ephemeral"].is_boolean()
+            && thread["environments"].is_array()
+            && opened["modelProvider"].is_string()
+            && opened["approvalPolicy"].is_string()
+            && opened["sandbox"]["type"].is_string()
+            && opened["instructionSources"].is_array()
+    }
+
     fn servers_call(&self, cursor: Option<&str>) -> Call {
         Servers::call(&self.thread, cursor)
     }
@@ -275,6 +324,10 @@ impl Route for LocalText {
     const NEEDS_IMAGES: bool = false;
     const CONFIRMS_DELIVERY: bool = true;
 
+    fn promptless(&self) -> bool {
+        self.qualifies
+    }
+
     fn initialized(&mut self, reply: &Value) -> Result<(), Failure> {
         let home = reply["codexHome"].as_str().ok_or_else(unproven)?;
         self.store.verify_reported(Path::new(home))
@@ -285,7 +338,7 @@ impl Route for LocalText {
     }
 
     fn screened(&mut self, reply: &Value) -> Result<(), Failure> {
-        no_requirements(reply, FUNCTION)?;
+        no_requirements(reply, FUNCTION).map_err(|failure| self.of_the_computer(failure))?;
         let home = canonicalize(&self.account_folder).map_err(|_| unproven())?;
         verify_sqlite_home(reply, &self.sqlite_home, &self.environment, Path::new(&self.private), &home)
     }
@@ -311,7 +364,7 @@ impl Route for LocalText {
     }
 
     fn unrouted(&self) -> Failure {
-        contradicted("Codex does not route to the subscription")
+        self.of_the_computer(contradicted("Codex does not route to the subscription"))
     }
 
     fn rejected(&self, request: Rejected, error: &RemoteError) -> Failure {
@@ -321,6 +374,9 @@ impl Route for LocalText {
                 crate::providers::missing_session_failure(crate::providers::Provider::Codex, &error.message, id)
         {
             return failure;
+        }
+        if self.qualifies && error.is_unknown_method() {
+            return contradicted("Codex does not know a request that the proof needs");
         }
         recognized_error(&error.message)
             .filter(|failure| matches!(failure.code, "auth_required" | "quota_exceeded"))
@@ -335,15 +391,16 @@ impl Route for LocalText {
     }
 
     fn config(&mut self, reply: &Value) -> Result<(), Failure> {
-        known_layers(reply)?;
+        known_layers(reply).map_err(|failure| self.of_the_computer(failure))?;
         let config = &reply["config"];
         if !echoes(config, &self.config) {
-            return Err(contradicted("a Codex setting is not effective"));
+            let differs = reported(config, &self.config);
+            return Err(self.failed(differs, "a Codex setting is not effective"));
         }
         if REPLACING.iter().any(|key| !config[*key].is_null()) {
-            return Err(contradicted(
+            return Err(self.of_the_computer(contradicted(
                 "the Codex configuration replaces the instructions or the model list",
-            ));
+            )));
         }
         self.servers = server_names(config).ok_or_else(unproven)?;
         self.sqlite_home = config["sqlite_home"].clone();
@@ -411,10 +468,14 @@ impl Route for LocalText {
     }
 
     fn attest(&self, opened: &Value) -> Result<(), Failure> {
+        if self.qualifies && !Self::reports_the_thread(opened) {
+            return Err(unproven());
+        }
         if opened["thread"].get("environments") != Some(&json!([])) {
             return Err(contradicted("Codex opened the thread with an environment"));
         }
-        own_instructions(opened, &self.account_folder)?;
+        own_instructions(opened, &self.account_folder)
+            .map_err(|failure| self.of_the_computer(failure))?;
         let no_roots = opened.get("runtimeWorkspaceRoots")
             .is_none_or(|roots| roots.as_array().is_some_and(Vec::is_empty));
         // Asked for no tier, Codex may name the standard one.
@@ -435,15 +496,19 @@ impl Route for LocalText {
     }
 
     fn reply(&mut self, result: &Value) -> Result<Option<Call>, Failure> {
-        match &mut self.step {
+        match self.step {
             Step::Features => {
-                closed_features(result, &self.pinned)?;
+                self.closed_features(result)?;
                 self.step = Step::Servers(Servers::default());
                 Ok(Some(self.servers_call(None)))
             }
-            Step::Servers(servers) => {
-                let next = servers.page(result, &self.servers)
-                    .ok_or_else(|| contradicted("an MCP server is not disabled"))?;
+            Step::Servers(ref mut servers) => {
+                let Some(next) = servers.page(result, &self.servers) else {
+                    let on = result["data"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|row| row["runtimeStatus"].as_str().is_some_and(|status| status != "disabled"))
+                    });
+                    return Err(self.failed(on, "an MCP server is not disabled"));
+                };
                 match next {
                     Some(cursor) => Ok(Some(self.servers_call(Some(&cursor)))),
                     None => {
@@ -469,10 +534,10 @@ impl Route for LocalText {
     ) -> Result<(), Failure> {
         match method {
             "mcpServer/startupStatus/updated" if params["status"] != "disabled" => {
-                Err(contradicted("an MCP server is not disabled"))
+                Err(self.failed(params["status"].is_string(), "an MCP server is not disabled"))
             }
             "remoteControl/status/changed" if params["status"] != "disabled" => {
-                Err(contradicted("Codex reports remote control"))
+                Err(self.failed(params["status"].is_string(), "Codex reports remote control"))
             }
             "thread/settings/updated" if !same_settings(&params["threadSettings"], &self.asked) => {
                 Err(contradicted("Codex changed the settings of the thread"))
