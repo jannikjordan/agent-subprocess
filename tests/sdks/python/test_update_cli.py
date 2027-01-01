@@ -789,15 +789,17 @@ class UpdateStageTest(UpdateHostFixture):
 
     async def test_a_version_that_does_not_start_is_judged_only_if_it_is_still_there(self):
         for provider in _PROVIDERS:
-            for name, steps, meanwhile in (
-                ("gone, then back", lambda cli: [{"rename": [cli.binary.name, "old"]}],
-                 lambda cli: os.replace(cli.directory / "old", cli.binary)),
-                ("silent, then replaced", lambda cli: [cli.stage(None)], self.replace_binary),
+            gone = lambda cli: [{"rename": [cli.binary.name, "old"]}]
+            back = lambda cli: os.replace(cli.directory / "old", cli.binary)
+            for name, stage, steps, meanwhile in (
+                ("seen gone, back at once", "update-gone", gone, back),
+                ("gone, then back", "update-recheck", gone, back),
+                ("silent, then replaced", "update-recheck", lambda cli: [cli.stage(None)], self.replace_binary),
             ):
                 with self.subTest(provider=provider, case=name):
                     cli = self.official(provider)
                     cli.script("1.0.0", *steps(cli))
-                    with self.on_path(cli.directory), self.held("update-recheck") as gate:
+                    with self.on_path(cli.directory), self.held(stage) as gate:
                         task = asyncio.create_task(self.client.update_cli(provider))
                         await self.reach(gate)
                         meanwhile(cli)
