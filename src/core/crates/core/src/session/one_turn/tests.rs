@@ -2936,21 +2936,32 @@ async fn stalled_policy_cancel(case: &Case, request: RunFrame, fixture: Fixture)
             wait_file(&case.root.path().join("policy-running"))
                 .await
                 .unwrap();
-            stop.request(StopReason::Cancel);
-            wait_file(&case.root.path().join("policy-interrupted"))
-                .await
-                .unwrap();
-            // Advance to the input cutoff and let the child observe EOF before
-            // the rest of the close grace can expire.
+            // Only `advance` moves the close deadlines from here on, so a slow
+            // child cannot miss the end of its input.
             tokio::time::pause();
-            tokio::time::advance(CLOSE_GRACE / 2).await;
+            stop.request(StopReason::Cancel);
+            wait_on_paused_clock(case.root.path().join("policy-interrupted")).await;
+            // One tick more: a timer fires at the next whole millisecond.
+            tokio::time::advance(CLOSE_GRACE / 2 + Duration::from_millis(1)).await;
+            wait_on_paused_clock(case.root.path().join("policy-eof")).await;
             tokio::time::resume();
-            wait_file(&case.root.path().join("policy-eof"))
-                .await
-                .unwrap();
         })
         .await;
     assert_eq!(result["result"]["status"], "cancelled", "{result}");
+}
+
+/// Await a fixture-owned file while the paused clock stands still: a blocking
+/// task keeps it from advancing on its own, and the give-up is wall time.
+async fn wait_on_paused_clock(path: PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        let give_up = std::time::Instant::now() + FIXTURE_BUDGET;
+        while !path.exists() {
+            assert!(std::time::Instant::now() < give_up, "missing {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 mod auto_approve_claude;
