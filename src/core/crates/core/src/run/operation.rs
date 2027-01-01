@@ -214,14 +214,7 @@ pub(crate) async fn select_installation<'a>(
     let mut first_incompatible = None;
     let mut denial = None;
     let mut launch_error = None;
-    let candidates = || discovery::host_candidates(provider, platform);
-    #[cfg(test)]
-    let candidates = || {
-        TEST_DISCOVERY_CANDIDATES
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| candidates())
-    };
-    for binary in candidates() {
+    for binary in discovery_candidates(provider, platform) {
         let mut installation = candidate(vec![binary.into_os_string()]);
         match installation.check(launches).await {
             Ok(()) => {}
@@ -255,6 +248,15 @@ pub(crate) async fn select_installation<'a>(
         first_incompatible.get_or_insert(installation);
     }
     without_compatible(first_incompatible, denial.or(launch_error))
+}
+
+/// The host's CLIs in the order they are tried.
+pub(crate) fn discovery_candidates(provider: Provider, platform: Platform) -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Ok(candidates) = TEST_DISCOVERY_CANDIDATES.try_with(Clone::clone) {
+        return candidates;
+    }
+    discovery::host_candidates(provider, platform)
 }
 
 /// What discovery reports when no candidate is compatible.

@@ -48,7 +48,7 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
                     Err(Failure::cancelled().into())
                 } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
                     Err(Failure::timeout().into())
-                } else if let Err(failure) = gate.ask() {
+                } else if let Err(failure) = gate.ask(&spec) {
                     Err(failure.into())
                 } else {
                     sys::spawn(&spec, mode)
