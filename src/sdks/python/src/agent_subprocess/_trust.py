@@ -135,9 +135,11 @@ class TrustOperation(OperationFacts):
 
     def failure(self, error: RunError) -> Finished:
         possible = self.dispatched and self.action != "inspect" and not self.dry_run
+        # An argument the SDK could not encode never reached a core: say what it is.
+        own = not self.dispatched and error.code == "invalid_request"
         return Finished(WorkspaceTrustResult(
             self.operation_id, self.provider, "error",
             "unknown" if possible else "not_started",
             "unconfirmed" if self.dispatched else "stopped",
-            code=error.code, reason="workspace_trust_transport", message="The core could not complete the workspace trust operation.",
+            code=error.code, reason="workspace_trust_transport", message=error.message if own else "The core could not complete the workspace trust operation.",
         ))
