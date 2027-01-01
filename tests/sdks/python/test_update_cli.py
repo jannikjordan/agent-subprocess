@@ -970,6 +970,7 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
         self.assertEqual((result.error.code, result.error.reason),
                          ("installer_unavailable", "package_managed_installation"), result)
         self.assertEqual({call["argv"][0] for call in self.starts()}, {"--version"})
+        self.assertEqual(self.requests, [])
 
     async def test_a_configuration_of_the_computer_refuses_before_any_start(self):
         for path in (self.root / "codex-managed_config.toml", self.account / ".env"):
@@ -978,6 +979,7 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
                 result = await self.updated()
                 self.assertEqual(result.error.code, "local_only_refused", result)
                 self.assertFalse((self.cli.directory / "cli.jsonl").exists())
+                self.assertEqual(self.requests, [])
                 path.unlink()
 
     async def test_a_dotenv_that_appears_during_the_update_refuses_the_new_version_too(self):
