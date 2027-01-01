@@ -22,7 +22,9 @@
 //! `{"$template": name, ...}` (a recorded shape; the other keys are a JSON
 //! merge patch, RFC 7396, so `null` removes a key).
 
-use crate::command;
+mod command;
+mod features;
+
 use crate::scenario::Observer;
 use crate::stdio::{self, Stream};
 use crate::steps::{StepResult, common_step, count, status, stdout, wait_for_file, write_bytes};
@@ -288,8 +290,8 @@ impl Session<'_> {
             };
             let frame = self.expect(&pattern, exact, &defer, timeout(step)?)?;
             self.capture(step, &frame)?;
-            if let Some(command) = step.get("command") {
-                command::take(command, &frame, &mut self.vars);
+            if features::replaces_features(&frame) {
+                self.send(step, features::APPS_STARTING)?;
             }
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
@@ -452,20 +454,6 @@ impl Session<'_> {
     }
 
     /// Store the values `capture` names, by JSON pointer into the frame.
-    fn capture(&mut self, step: &Map<String, Value>, frame: &Value) -> Result<(), String> {
-        let Some(captures) = step.get("capture").and_then(Value::as_object) else {
-            return Ok(());
-        };
-        for (name, pointer) in captures {
-            let pointer = pointer.as_str().ok_or("capture pointers must be strings")?;
-            let value = frame
-                .pointer(pointer)
-                .ok_or_else(|| format!("frame {frame} has no {pointer}"))?;
-            self.vars.insert(name.clone(), value.clone());
-        }
-        self.observer
-            .record(json!({ "captured": step.get("capture") }))
-    }
 }
 
 fn timeout(step: &Map<String, Value>) -> Result<Duration, String> {

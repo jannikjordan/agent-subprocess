@@ -37,15 +37,14 @@ fn without_the_mode_no_operation_is_refused() {
 }
 
 #[test]
-fn the_table_offers_claude_runs_status_and_code_sign_in_only() {
+fn the_table_offers_runs_status_and_code_sign_in_only() {
     for local in ON {
         for provider in Provider::ALL {
             for operation in operations() {
-                let offered = provider == Provider::Claude
-                    && !matches!(
-                        operation,
-                        Operation::Chat | Operation::Trust | Operation::Install | Operation::Update
-                    );
+                let offered = !matches!(
+                    operation,
+                    Operation::Chat | Operation::Trust | Operation::Install | Operation::Update
+                );
                 let checked = check(local, provider, operation);
                 assert_eq!(checked.is_ok(), offered, "{provider:?} {operation:?}");
                 if let Err(failure) = checked {
@@ -58,9 +57,25 @@ fn the_table_offers_claude_runs_status_and_code_sign_in_only() {
 }
 
 #[test]
+fn codex_runs_serve_text_only() {
+    let base = Route { profile: Profile::PromptOnly, ..Route::default() };
+    let cases = [
+        (Route { profile: Profile::WorkspaceRead, ..base }, "shell tool"),
+        (Route { profile: Profile::AppTools, ..base }, "app tools"),
+        (Route { reports: true, ..base }, "reports"),
+        (Route { answer_deltas: true, ..base }, "answer deltas"),
+        (Route { turn_limit: true, ..base }, "turn limit"),
+    ];
+    for (route, reason) in cases {
+        let failure = check(ON[0], Provider::Codex, Operation::Run(route)).unwrap_err();
+        assert!(failure.message.contains(reason), "{route:?} {}", failure.message);
+        assert!(check(ON[0], Provider::Claude, Operation::Run(route)).is_ok(), "{route:?}");
+    }
+}
+
+#[test]
 fn the_reason_names_the_rule() {
     let reason = |provider, operation| check(ON[0], provider, operation).unwrap_err().message;
-    assert!(reason(Provider::Codex, operations()[0]).contains("Codex is not qualified"));
     assert!(reason(Provider::Claude, Operation::Chat).contains("interactive chat"));
 }
 

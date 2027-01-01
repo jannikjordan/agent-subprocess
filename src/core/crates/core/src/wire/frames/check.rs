@@ -100,6 +100,10 @@ impl CheckFrame {
             // No setting of a run asks for one.
             extra_arguments: self.selection.executable.as_ref().is_some_and(|words| words.len() > 1),
             api_key: set("auth").text() == Some("api_key"),
+            output_schema: !set("output_schema").is_null(),
+            reports: !set("reports").is_null(),
+            answer_deltas: set("answer_deltas").truthy(),
+            turn_limit: !set("max_turns").is_null(),
         })
     }
 }

@@ -35,6 +35,13 @@ impl StartGate {
         }))
     }
 
+    /// A Codex start of an offered operation. The mode's environment and pins
+    /// close it and there is no source on disk to look at first, so it always
+    /// agrees. It counts as a checked start, unlike a start without a gate.
+    pub(crate) fn closed_by_launch() -> Self {
+        Self(Some(Box::new(|| Ok(()))))
+    }
+
     /// A start in a test that is not about the mode.
     #[cfg(test)]
     pub(crate) fn off() -> Self {

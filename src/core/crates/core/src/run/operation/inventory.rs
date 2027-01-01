@@ -196,7 +196,7 @@ async fn provider_info_with_models(
                 stop,
                 deadline,
             );
-            let environment = claude_environment(&folder, profiles.as_ref(), local_only);
+            let environment = probe_environment(&folder, profiles.as_ref(), provider, local_only);
             (CHILD_ENVIRONMENT.scope(environment, folder.keep(probes)).await, Some(folder))
         }
         Err(error) => (Err(error), None),
@@ -232,22 +232,23 @@ async fn provider_info_with_models(
     if let Some(folder) = folder {
         let asked = (executable, local_only);
         let facts = app_tools_facts(&mut info, operation, asked, &help, stop, deadline);
-        let environment = claude_environment(&folder, profiles.as_ref(), local_only);
+        let environment = probe_environment(&folder, profiles.as_ref(), provider, local_only);
         CHILD_ENVIRONMENT.scope(environment, folder.keep(facts)).await;
     }
     info
 }
 
-/// The bound folder's environment, restricted for Claude in "local only".
-fn claude_environment(
+/// The bound folder's environment, restricted in "local only".
+fn probe_environment(
     folder: &crate::account::folder::Binding,
     profiles: Option<&ProfileDirectory>,
+    provider: Provider,
     local_only: LocalOnly,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut environment = folder.environment.clone();
+    crate::providers::restrict_environment(&mut environment, provider, local_only);
     // Present exactly for a Claude entry in the mode.
     if let Some(profiles) = profiles {
-        crate::providers::restrict_environment(&mut environment, local_only);
         super::isolate_profile(&mut environment, profiles);
     }
     environment

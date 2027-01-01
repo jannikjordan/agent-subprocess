@@ -379,6 +379,22 @@ async fn an_entry_that_cannot_be_removed_starts_no_compaction() {
     assert_eq!(launches(&fake).len(), before);
 }
 
+/// Codex runs in the mode, its compaction does not.
+#[tokio::test]
+async fn codex_is_not_compacted_in_the_mode_either() {
+    let fake = chat(true, |_| ()).await;
+    let before = launches(&fake).len();
+    let mut frame = compact_frame(&fake);
+    frame["provider"] = json!("codex");
+    for local_only in [true, false] {
+        let result = dispatch(&fake, frame.clone(), local_only).await;
+        assert_eq!(result["error"]["code"], "unsupported_setting", "{result}");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.contains("not offered for Codex yet"), "{result}");
+    }
+    assert_eq!(launches(&fake).len(), before);
+}
+
 #[tokio::test]
 async fn a_frame_that_asks_for_more_is_refused_unstarted() {
     let fake = chat(false, |_| ()).await;

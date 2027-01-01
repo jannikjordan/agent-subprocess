@@ -15,7 +15,9 @@ mod file_scope;
 pub(crate) mod held;
 pub(crate) mod image_generation;
 pub(crate) mod images;
+pub(crate) mod local_only;
 mod path_uri;
+pub(crate) mod proof;
 mod reviews;
 #[allow(
     dead_code,

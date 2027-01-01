@@ -4,8 +4,10 @@
 use super::facts::Facts;
 use super::{Query, Status};
 use crate::account::auth::{claude_plan_account, claude_subscription_plan};
+use crate::account::host_auth::Method;
 use crate::base::failure::{Error, Failure};
 use crate::rules::api_key;
+use crate::providers::Provider;
 use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::rules::run_rules::table;
 use crate::system::policy::LocalOnly;
@@ -45,12 +47,14 @@ fn verdict(
     query: &Query,
     row: &Status,
 ) -> Result<(), Failure> {
-    let asked = operation(query, row.name);
+    let asked = operation(facts.provider, query, row.name);
     let run = matches!(asked, Operation::Run(_));
     check(local, facts.provider, asked)?;
     // The plan is read before a run only, and only where the row is open yet.
     match &facts.plan {
-        Some(plan) if local.is_on() && run && row.available => {
+        Some(plan)
+            if local.is_on() && run && row.available && facts.provider == Provider::Claude =>
+        {
             claude_subscription_plan(claude_plan_account(plan), local)
                 .map(drop)
                 .map_err(Error::into_failure)
@@ -60,9 +64,9 @@ fn verdict(
 }
 
 /// The request a row of this question stands for.
-fn operation(query: &Query, name: &str) -> Operation {
+fn operation(provider: Provider, query: &Query, name: &str) -> Operation {
     match query {
-        Query::Auth => sign_in(name),
+        Query::Auth => sign_in(provider, name),
         Query::Legacy(query) => Operation::Run(route(
             (&query.permissions, &query.selected),
             false,
@@ -77,13 +81,13 @@ fn operation(query: &Query, name: &str) -> Operation {
     }
 }
 
-fn sign_in(name: &str) -> Operation {
+fn sign_in(provider: Provider, name: &str) -> Operation {
     let extra_arguments = false;
     match name {
         "auth_status" => Operation::Probe { extra_arguments },
         "sign_out" => Operation::SignOut { extra_arguments },
         _ => Operation::SignIn {
-            by_code: name == "code_sign_in",
+            by_code: name == Method::by_code(provider).feature(),
             extra_arguments,
         },
     }
@@ -110,6 +114,10 @@ fn route(
             || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name),
         extra_arguments: false,
         api_key: has(api_key::FEATURE),
+        output_schema: has("output_schema"),
+        reports: has("reports"),
+        answer_deltas: has("answer_deltas"),
+        turn_limit: has("max_turns"),
     }
 }
 

@@ -19,6 +19,8 @@ pub(crate) mod guard;
 mod check;
 mod details;
 mod probe;
+mod screen;
+pub(crate) use screen::FUNCTION as ACCOUNT_CALL;
 pub use check::*;
 pub(crate) use details::SignInDetails;
 pub use probe::*;

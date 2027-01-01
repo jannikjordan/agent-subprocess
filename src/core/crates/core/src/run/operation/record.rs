@@ -64,6 +64,14 @@ impl SchemaRun {
         }
     }
 
+    /// The answer of a turn that reports its result, not records.
+    fn answered(&mut self, payload: Option<String>, stop: &Stop, deadline: Instant) {
+        self.saw_record = true;
+        if self.terminal_at.is_none() {
+            self.terminal(payload, stop, deadline);
+        }
+    }
+
     fn terminal(&mut self, payload: Option<String>, stop: &Stop, deadline: Instant) {
         self.terminal_at = Some(Instant::now());
         if let Some(payload) = payload {
@@ -212,6 +220,24 @@ fn validate_output(
 }
 
 impl RunState<'_> {
+    pub(super) fn check_answered_schema(&mut self, stop: &Stop, deadline: Instant) {
+        if let Some(schema) = &mut self.schema
+            && self.decoder.terminal
+        {
+            schema.answered(self.decoder.schema_payload.take(), stop, deadline);
+        }
+    }
+
+    /// Take a resumed chat's entry away the moment its proof is contradicted,
+    /// so that neither a stop nor a crash can keep it.
+    pub(super) fn retract_if_contradicted(&mut self, failure: Option<&Failure>) {
+        let contradicted = failure.or(self.decoder.error.as_ref()).is_some_and(Failure::contradicts_the_proof);
+        if contradicted && let (Some(chat), Some(claim)) = (&self.chat, &self.claim) {
+            // The result reports a failed removal, which finish tries again.
+            let _ = chat.forget_contradicted(claim);
+        }
+    }
+
     pub(super) fn codex_turn(&mut self, update: codex_app_server::held::TurnUpdate) -> std::result::Result<(), Failure> {
         let before = self.decoder.usage_summary;
         let event = self.decoder.codex_turn(update)?;

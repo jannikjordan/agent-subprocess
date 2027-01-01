@@ -9,6 +9,8 @@ use crate::system::policy::{LocalOnly, Source};
 
 mod closed;
 #[cfg(unix)]
+mod codex;
+#[cfg(unix)]
 mod compact;
 #[cfg(unix)]
 mod gates;

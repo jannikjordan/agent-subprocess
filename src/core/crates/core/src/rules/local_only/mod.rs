@@ -31,6 +31,16 @@ pub(crate) fn refused(function: &str, rule: &str) -> Failure {
     )
 }
 
+/// Whether `code` is a refusal that these rules worded, which a caller passes on.
+pub(crate) fn is_refusal(code: &str) -> bool {
+    matches!(code, "local_only_refused" | "local_only_required" | "policy_invalid")
+}
+
+/// A CLI that does not know a switch the mode relies on.
+pub(crate) fn unknown_switch(function: &str, switch: &str) -> Failure {
+    refused(function, &format!("Codex does not know the switch features.{switch}"))
+}
+
 /// The application requires the host's policy and the host has not set it.
 pub(crate) fn required() -> Failure {
     Failure::new(

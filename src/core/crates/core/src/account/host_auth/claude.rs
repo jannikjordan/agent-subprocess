@@ -158,7 +158,7 @@ impl Context {
         if explicit {
             env.push((STORE.into(), home.as_os_str().into()));
         }
-        restrict_environment(&mut env, local_only);
+        restrict_environment(&mut env, Provider::Claude, local_only);
         let profiles = (local_only != LocalOnly::Off).then(ProfileDirectory::new).transpose()?;
         if let Some(profiles) = &profiles {
             operation::isolate_profile(&mut env, profiles);

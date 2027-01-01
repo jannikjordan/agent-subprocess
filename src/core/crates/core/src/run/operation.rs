@@ -38,6 +38,8 @@ pub(crate) use inventory::inventory;
 pub(crate) use inventory::failed_inventory;
 pub use inventory::{ProviderInfo, finish_inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
+#[cfg(test)]
+pub(crate) use outcome::TEST_KILLED_BEFORE_FINISH;
 pub use outcome::RunOutcome;
 use record::RunState;
 pub(crate) use request::configured_feature_refusal;
@@ -296,6 +298,16 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
     }
 }
 
+/// `env` with what "local calls only" adds for `provider`.
+fn restricted(
+    mut env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    provider: Provider,
+    local_only: LocalOnly,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    crate::providers::restrict_environment(&mut env, provider, local_only);
+    env
+}
+
 /// Run one provider session and return its outcome.
 pub(crate) async fn run(
     request: RunFrame,
@@ -341,16 +353,16 @@ pub(crate) async fn run(
         let image_route = new_admission(&request)?;
         let folder = crate::account::folder::environment(request.provider, stop, deadline).await?;
         if request.provider != Provider::Claude {
+            let env = restricted(folder.environment.clone(), request.provider, local_only);
             let execution = folder.keep(execute(run, &mut state, image_route));
-            return crate::system::process::CHILD_ENVIRONMENT.scope(folder.environment.clone(), execution).await;
+            return crate::system::process::CHILD_ENVIRONMENT.scope(env, execution).await;
         }
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
-        let mut env = crate::system::process::CHILD_ENVIRONMENT
-            .sync_scope(folder.environment.clone(), || isolated_claude_environment(profiles));
-        crate::providers::restrict_environment(&mut env, local_only);
+        let isolated = || restricted(isolated_claude_environment(profiles), request.provider, local_only);
+        let mut env = crate::system::process::CHILD_ENVIRONMENT.sync_scope(folder.environment.clone(), isolated);
         if image_route.is_some() {
             let (name, value) = claude_session::images::NO_COMPACTION;
             env.push((name.into(), value.into()));
@@ -881,7 +893,7 @@ mod tests {
                             Session::Ephemeral,
                         );
                         run.add_opt_in_option(provider, opt_in);
-                        let account = account_launch(provider, root.path()).unwrap();
+                        let account = account_launch(provider, root.path(), crate::system::policy::LocalOnly::Off).unwrap();
                         let direct = find_installation(
                             false,
                             provider,

@@ -15,10 +15,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Set where a test lets the removal of an entry fail, and with `true`
+    /// the writing of its marker too.
+    pub(crate) static TEST_REMOVAL_FAILS: bool;
+}
+/// What is left in an entry that was taken back and could not be removed.
+const RETRACTED: &[u8] = b"retracted";
 /// A damaged or grown file is not read further.
 const MAX_ENTRY_BYTES: u64 = 1024;
 #[cfg(unix)]
 const UNREMOVED: &str = "The record that lets local calls only resume this chat could not be removed.";
+const UNTAKEN: &str = "The record that lets local calls only resume this chat could not be taken back.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -89,6 +98,9 @@ impl StartedChat {
         };
         let (path, expected) = self.entry(id)?;
         let found = read(&path).map_err(|_| not_started_here())?;
+        if found == RETRACTED {
+            let _ = std::fs::remove_file(&path);
+        }
         let found: Entry = serde_json::from_slice(&found).map_err(|_| not_started_here())?;
         if found == expected { Ok(()) } else { Err(not_started_here()) }
     }
@@ -145,9 +157,10 @@ impl StartedChat {
 
     /// A run that resumed this chat saw its proof contradicted: the mode vouches
     /// for it no longer. The run keeps its refusal if the entry stays.
-    pub(crate) fn forget_contradicted(&self, claim: &Claim) {
-        if self.resumed.is_some() {
-            let _ = self.store.forget(claim);
+    pub(crate) fn forget_contradicted(&self, claim: &Claim) -> Result<(), Failure> {
+        match self.resumed {
+            Some(_) => self.store.forget(claim),
+            None => Ok(()),
         }
     }
 
@@ -189,15 +202,19 @@ impl Store {
     /// none, nothing is written.
     #[cfg(unix)]
     pub(super) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
-        let kept = || Failure::new("core_error", UNREMOVED);
-        let directory = self.claim_directory().map_err(|_| kept())?;
+        // Without the folder the entry can be neither removed nor emptied.
+        let directory = self.claim_directory().map_err(|_| left(UNTAKEN))?;
         let path = directory.join(&claim.entry);
-        match std::fs::remove_file(&path) {
+        match remove(&path) {
             Ok(()) => Ok(()),
             // Only a verifiably missing entry is as good as a removed one.
             Err(_) => match std::fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                _ => Err(kept()),
+                _ => {
+                    // An emptied entry resumes nothing, and the next start of
+                    // the chat tries the removal again.
+                    Err(left(if retract(&path).is_ok() { UNREMOVED } else { UNTAKEN }))
+                }
             },
         }
     }
@@ -217,6 +234,13 @@ impl Store {
         let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
         claim_directory_in(anchor, &base)
     }
+}
+
+/// An entry that stayed, told in the result and in the log.
+#[cfg(unix)]
+fn left(text: &'static str) -> Failure {
+    eprintln!("{text}");
+    Failure::new("core_error", text)
 }
 
 pub(super) fn name(provider: Provider, store: &Identity, id: &str) -> String {
@@ -297,6 +321,33 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn remove(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if TEST_REMOVAL_FAILS.try_with(|_| ()).is_ok() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::remove_file(path)
+}
+
+/// Overwrite an entry that could not be removed, without following a link.
+#[cfg(unix)]
+fn retract(path: &Path) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(test)]
+    if TEST_REMOVAL_FAILS.try_with(|marker_too| *marker_too).unwrap_or(false) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    file.write_all(RETRACTED)?;
+    file.sync_all()
 }
 
 // Windows has no "local calls only" yet.

@@ -2,7 +2,6 @@
 //! scenario file, the steps both understand, stdio handling, process
 //! lineage, the protocol schemas and the scripted interactive session. `executable` serves the test suites.
 
-mod command;
 pub mod executable;
 pub mod lineage;
 pub mod scenario;

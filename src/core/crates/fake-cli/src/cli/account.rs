@@ -42,7 +42,26 @@ pub(crate) fn codex_account(context: &Context, scenario: &Value, args: &[String]
         &initialized,
         &json!({ "method": "initialized" }),
     )?;
-    let read = read_message(&mut input)?;
+    let mut read = read_message(&mut input)?;
+    // "Local calls only" asks for the requirements before anything else.
+    if read["method"] == "configRequirements/read" {
+        let requirements = account.get("requirements").cloned().unwrap_or(Value::Null);
+        let refused = !requirements.is_null();
+        let reply = json!({ "id": read["id"], "result": { "requirements": requirements } });
+        write_json(&mut output, &reply);
+        if refused {
+            expect_eof(&mut input)?;
+            return exit_code(account, 0);
+        }
+        read = read_message(&mut input)?;
+    }
+    // A catalog read lists the models in the place of the account.
+    if read["method"] == "model/list" {
+        let result = account.get("models").cloned().unwrap_or_else(|| json!({ "data": [] }));
+        write_json(&mut output, &json!({ "id": read["id"], "result": result }));
+        expect_eof(&mut input)?;
+        return exit_code(account, 0);
+    }
     expect_field(&read, "method", &json!("account/read"))?;
     expect_field(&read, "params", &json!({ "refreshToken": false }))?;
     answer_probe(

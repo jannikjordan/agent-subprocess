@@ -93,6 +93,12 @@ pub struct RunOutcome {
     pub(super) staging: Option<Staging>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Set where a test looks at what a process killed before its result keeps.
+    pub(crate) static TEST_KILLED_BEFORE_FINISH: ();
+}
+
 impl RunOutcome {
     pub(crate) async fn settle(&mut self, writer: &Writer, stop: &Stop, deadline: Instant) -> Option<Failure> {
         if !self.image_run {
@@ -119,15 +125,19 @@ impl RunOutcome {
     ) {
         drop(self.private_file);
         // While the claim is held, so that nobody else has this chat.
-        if self.error.as_ref().is_some_and(Failure::contradicts_the_proof)
-            && let (Some(chat), Some(claim)) = (&self.chat, &self.claim)
+        let mut failure = self.error;
+        let retry = failure.as_ref().is_some_and(Failure::contradicts_the_proof);
+        #[cfg(test)]
+        let retry = retry && TEST_KILLED_BEFORE_FINISH.try_with(|_| ()).is_err();
+        if retry
+            && let (Some(chat), Some(claim), Some(refusal)) = (&self.chat, &self.claim, &mut failure)
+            && let Err(kept) = chat.forget_contradicted(claim)
         {
-            chat.forget_contradicted(claim);
+            refusal.message = format!("{} {}", refusal.message, kept.message);
         }
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
-        // Before any return, and before the result, so that the next call finds no writer.
         let release_error = release_claim(self.chat.as_ref(), self.claim, cleanup.is_none());
         if self.early_reported {
             return;
@@ -137,7 +147,7 @@ impl RunOutcome {
         } else {
             None
         };
-        let mut error = self.error
+        let mut error = failure
             .or_else(|| image_cleanup_error.map(|_| image_input::cleanup_failed()))
             .or(cleanup).or(profile_cleanup).or(release_error);
         if self.app_tools && error.is_none() {
@@ -165,11 +175,10 @@ impl RunOutcome {
             }
         }
         // Nothing can fail the run from here on, so only now is its chat kept.
-        let id = self.decoder.native_session_id.as_deref();
         if error.is_none()
             && let Some(chat) = self.chat.as_ref().filter(|chat| !chat.suspended())
         {
-            chat.keep_new(id, stop, deadline);
+            chat.keep_new(self.decoder.native_session_id.as_deref(), stop, deadline);
         }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -209,7 +218,8 @@ impl RunOutcome {
     }
 }
 
-/// Release the writer claim. A compacted chat gets its entry back under it
+/// Release the writer claim before any return and before the result, so that
+/// the next call finds no writer. A compacted chat gets its entry back under it
 /// first, unless a process that did not end can still rewrite it.
 fn release_claim(chat: Option<&StartedChat>, claim: Option<Claim>, ended: bool) -> Option<Failure> {
     match (chat.filter(|chat| chat.suspended()), claim) {

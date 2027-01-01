@@ -46,7 +46,10 @@ class Refused(unittest.IsolatedAsyncioTestCase):
                                           "CLAUDE_CONFIG_DIR": self.folder})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.executables = dict.fromkeys(PROVIDERS, str(launcher))
+        self.launcher = str(launcher)
+        # Codex has no settings on disk that stop it, so its program takes an
+        # extra argument, which the mode refuses.
+        self.executables = {"claude": self.launcher, "codex": (self.launcher, "-x")}
 
     def client(self, **options) -> Client:
         return Client(executables=self.executables, **(options or {"local_only": True}))
@@ -90,7 +93,7 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         entries = await self.client().list_providers(include_usage=True, include_models=True, operation="run")
         self.assertEqual([(entry.provider, entry.error.code) for entry in entries],
                          [("codex", CODE), ("claude", CODE)])
-        self.assertIn("Codex is not qualified", entries[0].error.message)
+        self.assertIn("extra arguments", entries[0].error.message)
         for entry in entries:
             statuses = entry.feature_status(permissions="prompt_only", session=None, resume=False,
                                             selected=(), operation="run")
@@ -107,15 +110,18 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         self.assert_nothing_started()
 
     async def test_feature_status_gives_the_reason_of_the_start(self):
-        entries = await self.client().list_providers(operation="run")
+        # Codex text runs are offered, so its program is one word and the listing starts it.
+        client = Client(executables={"codex": self.launcher}, local_only=True)
+        entries = await client.list_providers(operation="run")
         entry = next(entry for entry in entries if entry.provider == "codex")
-        result = await self.client().run(RunRequest("codex", self.folder, Prompt.text("Hi")))
-        asked = (entry.feature_status(operation="run"), entry.feature_status(selected=("reports",)),
-                 entry.feature_status(operation="run", selected=("max_turns",)))
-        for statuses in asked:
-            # The row `interactive` stands for a chat, which is refused for its own rule.
-            reasons = {(status.code, status.message) for status in statuses if status.name != "interactive"}
-            self.assertEqual(reasons, {(CODE, result.error.message)})
+        self.assertNotEqual(entry.error.code, CODE, entry.error)
+        self.marker.unlink()
+        for asked, run in (({"permissions": "workspace_read"}, {"permissions": "workspace_read"}),
+                           ({"selected": ("max_turns",)}, {"max_turns": 1})):
+            with self.subTest(**asked):
+                result = await client.run(RunRequest("codex", self.folder, Prompt.text("Hi"), **run))
+                rows = {status.name: status for status in entry.feature_status(operation="run", **asked)}
+                self.assertEqual((rows["text"].code, rows["text"].message), (CODE, result.error.message))
         self.assert_nothing_started()
 
     async def test_the_check_before_a_run_answers_as_the_start(self):

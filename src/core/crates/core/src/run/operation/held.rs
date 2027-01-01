@@ -3,7 +3,8 @@
 
 use crate::system::process::StartGate;
 use crate::account::auth::AuthSource;
-use crate::account::local_only::admit_start;
+use crate::account::local_only::{admit_start, codex_start};
+use crate::rules::local_only::refused;
 use crate::providers::claude_session::guarded::Hold;
 use crate::providers::claude_session::proof::Proof;
 use crate::system::policy::LocalOnly;
@@ -173,7 +174,9 @@ async fn run_held<H: HeldPrompt>(
     let mut on_record = |line: &[u8]| {
         let mut turn = turn.lock().unwrap();
         let (held, state) = &mut *turn;
-        record(held, line, state)
+        let reply = record(held, line, state);
+        state.retract_if_contradicted(reply.as_ref().err());
+        reply
     };
     let settle = |primary: Option<&Failure>, exit: Option<&Exit>| {
         let turn = turn.lock().unwrap();
@@ -294,6 +297,66 @@ pub(super) async fn send_generation(
     // the error, so a note about a left over folder stays.
     state.staging = staging;
     checked
+}
+
+/// Run a Codex text turn of "local calls only", in the private folder `probe`.
+/// Its prompt waits until Codex has reported that everything is closed.
+pub(super) async fn send_local_text(
+    run: Run<'_>,
+    held: codex_app_server::held::HeldTurn<codex_app_server::local_only::LocalText>,
+    probe: &Path,
+    settled: Settled,
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let Run { stop, deadline, .. } = run;
+    let (command, admit, readings) = admit_prompt(run, settled);
+    let gate = local_start(run.local_only, state);
+    let mut held = held;
+    let writer = state.writer;
+    let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
+    let turn = run_held(run, &mut held, (&command, probe, gate), state, Some(&mut started), &readings,
+        |held, line, state| {
+            let reply = held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update));
+            state.check_answered_schema(stop, deadline);
+            reply
+        });
+    let exit = turn.await;
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    state.resolved_model = held.resolved_model().map(str::to_owned);
+    let exit = exit.map_err(|error| {
+        error.code().and_then(|code| held.limited(code, &state.decoder, stop)).map_or(error, Into::into)
+    })?;
+    if !held.released() {
+        return Err(ended_unproven(&state.decoder, &exit).into());
+    }
+    // As on Claude's route: a record lost at the end can contradict the proof.
+    if let Some(failure) = cut_short(&exit, true) {
+        return Err(failure.into());
+    }
+    settle_plain(run, state, exit).await
+}
+
+/// A Codex that ended before it proved everything. A timeout and a sign-in
+/// failure stand; a switch the CLI does not know is named.
+fn ended_unproven(decoder: &Decoder, exit: &Exit) -> Failure {
+    if let Some(failure) = exit.incomplete() {
+        return failure;
+    }
+    if let Some(switch) = crate::providers::unknown_required_switch(&exit.stderr) {
+        return crate::rules::local_only::unknown_switch("This run", switch);
+    }
+    decoder.recognize_run_stderr(&exit.stderr)
+        .unwrap_or_else(|| refused("This run", "Codex ended before it proved that everything is closed"))
+}
+
+/// The start of a process of the mode, whose resumed chat is confirmed right
+/// before it: on the spawner thread, so that nothing comes between.
+fn local_start(local_only: LocalOnly, state: &RunState<'_>) -> StartGate {
+    let start = codex_start(local_only);
+    match state.chat.clone() {
+        Some(chat) => start.and(Box::new(move || chat.confirm())),
+        None => start,
+    }
 }
 
 /// Run a Claude prompt that its own process holds until the usage guard

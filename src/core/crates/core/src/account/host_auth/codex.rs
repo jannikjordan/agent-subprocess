@@ -1,7 +1,7 @@
 //! Codex account operations over one contained App Server per exchange.
 
 use crate::system::policy::LocalOnly;
-use crate::system::process::StartGate;
+use crate::account::local_only::codex_start;
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status, interruption};
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
@@ -211,6 +211,7 @@ impl Context {
             env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
             env.push(("CODEX_HOME".into(), home));
         }
+        crate::providers::restrict_environment(&mut env, Provider::Codex, local_only);
         let home = Provider::Codex.store(&env, &host_cwd).ok_or_else(failed)?;
         let store = Store::new(Provider::Codex, Some(home.clone()));
         let prepare = process::bounded_fs(
@@ -248,7 +249,8 @@ impl Context {
         mut use_candidate: impl AsyncFnMut(Bound<'_>, Instant) -> Result<T>,
     ) -> Result<T> {
         let cwd = self.directory.path();
-        let launch = codex_auth_launch(config_path(cwd)?);
+        let mut launch = codex_auth_launch(config_path(cwd)?);
+        crate::providers::restrict_codex_launch(&mut launch, self.local_only);
         process::CHILD_ENVIRONMENT
             .scope(
                 self.env.clone(),
@@ -258,7 +260,7 @@ impl Context {
                     cwd,
                     stop,
                     deadline,
-                    (detected, crate::system::policy::LocalOnly::Off),
+                    (detected, self.local_only),
                     async |mut installation, probe_deadline| {
                         installation.check(&[&launch]).await?;
                         if !installation.compatible() {
@@ -369,7 +371,7 @@ async fn exchange(
         .verify_store("auth-verify-launch", move || store.verify_launch_path())
         .await?;
     process::with_auth_child(
-        (spec, StartGate::never_in_local_only(bound.context.local_only, "Codex sign-in")),
+        (spec, codex_start(bound.context.local_only)),
         operation.stop,
         probe_deadline,
         |input, output| async move {
@@ -397,6 +399,9 @@ async fn exchange(
                 writer,
                 early: VecDeque::new(),
             };
+            if bound.context.local_only != LocalOnly::Off {
+                probe.until(connection.require_unmanaged()).await??;
+            }
             operation.check()?;
             if operation.action == Action::SignIn {
                 ready()?;
