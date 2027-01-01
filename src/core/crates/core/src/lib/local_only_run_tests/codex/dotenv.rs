@@ -198,14 +198,7 @@ async fn a_file_that_appears_refuses_every_later_start() {
             };
             let at = format!("{operation:?} before {label} ({index} of {starts:?})");
             assert_eq!(processes, index, "{at}: {result}");
-            // The listing's version probe is optional and drops its refusal: the
-            // version is missing and what was read before stays.
-            if matches!(operation, Listing) && *label == "version" {
-                assert_eq!(result["version"], Value::Null, "{at}: {result}");
-                operation.assert_answered(&result);
-            } else {
-                assert!(result.to_string().contains(NAMED), "{at}: {result}");
-            }
+            assert!(result.to_string().contains(NAMED), "{at}: {result}");
             assert!(!result.to_string().contains(account_folder(&fake).to_str().unwrap()), "{at}: {result}");
         }
     }
