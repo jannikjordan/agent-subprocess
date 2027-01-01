@@ -359,7 +359,7 @@ impl<R: Route> HeldTurn<R> {
             return false;
         }
         match message {
-            Message::Response { id, .. } => self.answers(id),
+            Message::Response { id, .. } | Message::Error { id, .. } => self.answers(id),
             Message::Notification { method, .. } => {
                 ["turn/", "item/", "thread/tokenUsage/"].iter().any(|kind| method.starts_with(kind))
             }

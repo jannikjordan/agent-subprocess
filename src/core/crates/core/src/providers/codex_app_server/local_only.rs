@@ -477,7 +477,8 @@ impl Route for LocalText {
             "thread/settings/updated" if !same_settings(&params["threadSettings"], &self.asked) => {
                 Err(contradicted("Codex changed the settings of the thread"))
             }
-            "turn/started" if !released => {
+            // A resumed thread reports its usage before the turn, and nothing else of one.
+            _ if !released && (method.starts_with("turn/") || method.starts_with("item/")) => {
                 Err(contradicted("Codex started a turn before the checks"))
             }
             "thread/tokenUsage/updated" if !released && params["threadId"] == thread => {
