@@ -81,6 +81,14 @@ A Codex run gets an App Server thread without an environment. There is no place 
 
 A run or account call with Codex does not start on a computer with a managed Codex configuration file, because that wins over the switches. This is `/etc/codex/managed_config.toml`, and on macOS a managed preference file of `com.openai.codex`.
 
+Nothing of Codex starts while there is a `.env` in the Codex account folder: `CODEX_HOME`, else `.codex` in your home folder.
+
+- This refuses runs, account calls, model reading and version checks.
+- Codex loads that file before anything else. Its lines can set `PATH`, proxies and certificate files, which the core otherwise keeps under control.
+- The core never reads the file and looks again before each start.
+- A file, a folder, any link and a path that cannot be looked at count, so remove or rename it.
+- Codex does not load a `.env` of the workspace or working directory.
+
 Before the thread opens, Codex reports the account folder it uses, its configuration layers, settings and managed requirements. Then it reports features and MCP servers. A report that is missing or not as the mode set it keeps the prompt back.
 
 - Every feature that starts a process, loads code or connects elsewhere is off, and Codex has to report it. A CLI that does not know or report one of these switches is refused, and the refusal names the switch.
@@ -171,8 +179,8 @@ The entry keeps foreign sessions out. It is no protection against code that runs
 - On macOS, a helper process that detaches completely cannot be proven ended.
 - The guarantee covers the functions listed here as they were qualified. A newer CLI that does not give the proof the mode needs is refused.
 - A core that predates the mode refuses a client that sets one of the options.
-- Before each start of Claude Code the library reads the organization cache and the managed settings, and checks them again.
-- A write by the same user between that check and the CLI's own read is not detected.
+- Before each start of Claude Code the library reads the organization cache and the managed settings, and checks them again. Before each start of Codex it looks for `.env` in the account folder.
+- A write by the same user between such a check and the CLI's own read is not detected, so a program of that user can still put a `.env` there.
 - Account calls (status, usage, models, sign-out, sign-in) have the check before the start, but not the proof that a run gives before its prompt.
 - A report that contradicts the proof fails the run and keeps no entry. The entry goes the moment the report is read. If it cannot be removed it is emptied and resumes nothing.
 - A reply that only leaves out a part of the proof fails the run too, but says nothing against the chat: its entry stays.

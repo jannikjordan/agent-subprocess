@@ -42,8 +42,12 @@ class Refused(unittest.IsolatedAsyncioTestCase):
         # Cached organization settings refuse every Claude process the mode would
         # start, so that the offered Claude calls end before the launcher too.
         Path(self.folder, "remote-settings.json").write_text('{"hooks": {}}')
+        # An account folder of its own, so that none of the host counts.
+        self.codex_home = Path(self.folder, "codex")
+        self.codex_home.mkdir()
         patcher = patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(real_core()),
-                                          "CLAUDE_CONFIG_DIR": self.folder})
+                                          "CLAUDE_CONFIG_DIR": self.folder,
+                                          "CODEX_HOME": str(self.codex_home)})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.launcher = str(launcher)
@@ -68,6 +72,20 @@ class Refused(unittest.IsolatedAsyncioTestCase):
                     elsewhere = (provider, options.get("permissions")) == ("claude", "workspace_read")
                     code = "unsupported_setting" if elsewhere and sys.platform != "darwin" else CODE
                     self.assertEqual((result.status, result.error.code), ("failed", code))
+        self.assert_nothing_started()
+
+    async def test_a_dotenv_file_in_the_codex_account_folder(self):
+        Path(self.codex_home, ".env").write_text("PATH=/planted\n")
+        self.executables["codex"] = self.launcher
+        client = self.client()
+        results = [
+            (await client.run(RunRequest("codex", self.folder, Prompt.text("Hi")))).error,
+            (await client.sign_out("codex")).error,
+        ]
+        for error in results:
+            self.assertEqual(error.code, CODE)
+            self.assertIn("`.env` in the Codex account folder", error.message)
+            self.assertNotIn(str(self.codex_home), error.message)
         self.assert_nothing_started()
 
     async def test_a_chat(self):
