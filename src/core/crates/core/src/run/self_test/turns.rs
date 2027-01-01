@@ -9,7 +9,7 @@ use crate::install::host_install::bounded;
 use crate::providers::Provider;
 use crate::run::operation::{probe_directory, run_to_end};
 use crate::system::policy::LocalOnly;
-use crate::system::process::{Stop, check_deadline};
+use crate::system::process::Stop;
 use crate::wire::protocol::{Inbound, RunFrame, RunIdentity, RunResult, Writer, parse_frame};
 use serde_json::{Value, json};
 use std::collections::hash_map::RandomState;
@@ -93,14 +93,9 @@ impl Runs<'_> {
         Ok(self.frame(LOOK, settings)?.selector_failure.map(|failure| *failure))
     }
 
-    /// Send one prompt, unless the test is over.
-    async fn send(&mut self, prompt: &str, settings: Settings<'_>, report: &mut Report) -> Result<std::result::Result<Turn, Finding>> {
-        if self.stop.is_set() {
-            return Ok(Err(Finding::refused(&Failure::cancelled())));
-        }
-        if let Err(failure) = check_deadline(self.deadline) {
-            return Ok(Err(Finding::refused(&failure)));
-        }
+    /// Send one prompt in a run of its own. A stop or an expired deadline is
+    /// that run's failure.
+    async fn send(&mut self, prompt: &str, settings: Settings<'_>, report: &mut Report) -> Result<Turn> {
         let frame = self.frame(prompt, settings)?;
         // Nothing reads this writer: it only keeps the run's result.
         let writer = Writer::new();
@@ -112,7 +107,7 @@ impl Runs<'_> {
         if let Some(model) = &turn.result.actual_model {
             report.model = Some(model.clone());
         }
-        Ok(Ok(turn))
+        Ok(turn)
     }
 }
 
@@ -221,10 +216,7 @@ async fn send(
         let chat = Settings { persistent: plan.resumed, ..Settings::default() };
         let first = runs.send(&prompt, chat, report).await?;
         if plan.closed {
-            let finding = match &first {
-                Ok(turn) => verdict::closed(turn, secret, provider, local),
-                Err(finding) => finding.clone(),
-            };
+            let finding = verdict::closed(&first, secret, provider, local);
             over = finding.ends_the_test().then(|| finding.clone());
             report.set(Feature::PromptOnly, finding);
         }
@@ -239,10 +231,7 @@ async fn send(
             Some(finding) => finding,
             None => {
                 let settings = Settings { schema: true, ..Settings::default() };
-                match runs.send(STRUCTURED, settings, report).await? {
-                    Ok(turn) => verdict::structured(&turn),
-                    Err(finding) => finding,
-                }
+                verdict::structured(&runs.send(STRUCTURED, settings, report).await?)
             }
         };
         report.set(Feature::OutputSchema, finding);
@@ -253,14 +242,10 @@ async fn send(
 /// The second turn of the chat, and what it says about `persistent`.
 async fn resumed(
     runs: &mut Runs<'_>,
-    first: std::result::Result<Turn, Finding>,
+    first: Turn,
     kept: &str,
     report: &mut Report,
 ) -> Result<Finding> {
-    let first = match first {
-        Ok(turn) => turn,
-        Err(finding) => return Ok(finding),
-    };
     if let Some(finding) = verdict::failure_of(&first) {
         return Ok(finding);
     }
@@ -268,8 +253,5 @@ async fn resumed(
         return Ok(Finding::broken("no_session_id", "The first turn named no chat to continue."));
     };
     let settings = Settings { persistent: true, resume: Some(session), ..Settings::default() };
-    Ok(match runs.send(RECALL, settings, report).await? {
-        Ok(turn) => verdict::remembered(&turn, kept),
-        Err(finding) => finding,
-    })
+    Ok(verdict::remembered(&runs.send(RECALL, settings, report).await?, kept))
 }
