@@ -140,6 +140,10 @@ class Compact(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
         # Nothing is left holding the chat once the core has ended the process.
+        # Another launcher: Windows keeps the first one until its process is gone.
+        again = self.folder / "again"
+        again.mkdir()
+        self.launcher = again / self.launcher.name
         client = self.install(script(self.session))
         async with asyncio.timeout(20):
             while (result := await self.compact(client)).error and result.error.code == "session_busy":
