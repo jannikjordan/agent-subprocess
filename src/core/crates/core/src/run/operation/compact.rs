@@ -49,7 +49,6 @@ pub(super) fn settle(
 mod tests {
     use super::super::RunOutcome;
     use super::super::outcome::release_claim;
-    use super::*;
     use crate::providers::{Decoder, Permission, Provider};
     use crate::system::claims::{Claim, StartedChat, Store, TEST_UNLOCK_FAILS};
     use crate::system::platform::create_private_directory;
