@@ -383,7 +383,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
     async def test_claude_gui_success_without_terminal_or_login_output(self):
         await self.gui_success(local_only=False)
 
-    @unittest.skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    @skipIf(sys.platform == "win32", "Windows refuses local calls only.")
     async def test_claude_gui_success_with_local_calls_only(self):
         await self.gui_success(local_only=True)
 
@@ -1442,7 +1442,7 @@ asyncio.run(main())
     async def test_claude_terminal_success(self):
         await self.terminal_success(local_only=False)
 
-    @unittest.skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    @skipIf(sys.platform == "win32", "Windows refuses local calls only.")
     async def test_claude_terminal_success_with_local_calls_only(self):
         await self.terminal_success(local_only=True)
 
@@ -1468,7 +1468,7 @@ asyncio.run(main())
         if os.name == "nt":
             self.assertIn("fake-terminal-challenge", _windows_console_text())
 
-    @unittest.skipIf(sys.platform == "win32", "Windows refuses local calls only.")
+    @skipIf(sys.platform == "win32", "Windows refuses local calls only.")
     async def test_claude_sign_in_with_local_calls_only_refuses_before_any_start(self):
         # A hook of the organization would run while the CLI starts.
         cli = self.install_claude()
