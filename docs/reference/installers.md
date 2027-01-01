@@ -103,13 +103,15 @@ before the first prompt and no proof that a run succeeds. The sign-in is not par
 - With [local calls only](local-only.md#updates), Claude also shows without a prompt that it is
   closed. A contradiction is `unfit`, an account that cannot show it is `unproven`.
 - `unfit` means a missing option, a contradiction of that proof, a launcher that is gone, or two
-  starts that named no version while the version before had started.
+  starts that ended without a version while the version before had started.
 - Where the old file is still there, it is asked again. If it is silent too, the status is `unproven`.
 - The account, the network, a full disk, a missing permission or a stop never give `unfit`.
+- A version probe that hangs gives `unproven`.
 - A new version that the system refuses to start, or that the deadline cut off, has no
   version to report. The call then fails as it did before, without `check`.
 - `after` is `None` when there is no version to name. `outcome` is still `updated`, or `unchanged` for the same file.
-- `check` looks at the file that `after` names. A file that changes during the check gives `installer_verification_failed`.
+- `check` looks at the file that `after` names. A file that changes during the check, or a launcher
+  that comes back while it is judged gone, gives `installer_verification_failed`.
 - The library restores nothing. `before` names the version from before the update. The vendor may remove that file later.
 - The check gets at most half of the time the call has left. A deadline that ends earlier gives `timeout`, as before.
 
