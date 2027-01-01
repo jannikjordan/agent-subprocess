@@ -17,6 +17,8 @@ pub struct Failure {
     resets_at: Option<Box<str>>,
     /// The CLI reported something that contradicts the proof of "local calls only".
     contradiction: bool,
+    /// The refusal holds for every CLI of the account, whichever is tried.
+    account_wide: bool,
 }
 
 impl Failure {
@@ -28,6 +30,7 @@ impl Failure {
             setting: None,
             resets_at: None,
             contradiction: false,
+            account_wide: false,
         }
     }
 
@@ -38,6 +41,15 @@ impl Failure {
 
     pub(crate) fn contradicts_the_proof(&self) -> bool {
         self.contradiction
+    }
+
+    pub(crate) fn account_wide(mut self) -> Self {
+        self.account_wide = true;
+        self
+    }
+
+    pub(crate) fn is_account_wide(&self) -> bool {
+        self.account_wide
     }
 
     /// The request asks for something this route cannot do.

@@ -28,16 +28,22 @@ fn soon() -> Instant {
     Instant::now() + Duration::from_secs(8)
 }
 
-/// Codex has nothing on disk to look at first: its launch closes it.
+/// `operation` with an account folder of its own, so that none of the host counts.
+async fn in_folder<T>(folder: &Path, operation: impl Future<Output = T>) -> T {
+    let mut environment = crate::providers::child_environment();
+    environment.push(("CODEX_HOME".into(), folder.into()));
+    crate::system::process::CHILD_ENVIRONMENT.scope(environment, operation).await
+}
+
+/// A Codex start looks only at its account folder and the managed sources.
 #[tokio::test]
 async fn the_codex_account_and_model_reads_are_offered_in_the_mode() {
     let (_, on, off) = ran(async |argv, cwd, local_only| {
         let (_handle, stop) = stop_channel();
-        crate::account::auth::check_subscription(
+        let check = crate::account::auth::check_subscription(
             Provider::Codex, argv, cwd, &stop, soon(), false, local_only,
-        )
-        .await
-        .is_err()
+        );
+        in_folder(cwd, check).await.is_err()
     })
     .await;
     assert_eq!((on, off), (true, true));
@@ -45,9 +51,8 @@ async fn the_codex_account_and_model_reads_are_offered_in_the_mode() {
     let (refused, on, off) = ran(async |argv, cwd, local_only| {
         let (_handle, stop) = stop_channel();
         let bound = (&stop, soon(), local_only);
-        crate::account::auth::codex_family_id(argv, cwd, ("family", None), bound)
-            .await
-            .is_err()
+        let read = crate::account::auth::codex_family_id(argv, cwd, ("family", None), bound);
+        in_folder(cwd, read).await.is_err()
     })
     .await;
     // The marker answers nothing, so the read fails, after it has started.
