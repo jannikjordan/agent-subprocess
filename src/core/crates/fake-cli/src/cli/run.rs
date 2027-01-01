@@ -84,7 +84,8 @@ fn by_prompt(context: &Context, cases: &[Value], args: &[String]) -> Outcome {
         .find(|case| case["contains"].as_str().is_none_or(|part| prompt.contains(part)))
         .ok_or("no case for this prompt")?;
     let mut steps = case["steps"].to_string();
-    if let Some((_, rest)) = prompt.split_once(CODE_WORD) {
+    let kept_by_cli = !args.iter().any(|arg| arg == "--ephemeral" || arg == "--no-session-persistence");
+    if let Some((_, rest)) = prompt.split_once(CODE_WORD).filter(|_| kept_by_cli) {
         let word: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
         if let Some(chat) = named_chat(&steps) {
             fs::write(kept(context, chat)?, word).map_err(|error| format!("remember: {error}"))?;

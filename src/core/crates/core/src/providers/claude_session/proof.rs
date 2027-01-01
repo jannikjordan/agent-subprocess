@@ -290,7 +290,9 @@ impl Proof {
 
     /// Check the reply to `mcp_status` of a run without app servers.
     pub(crate) fn no_servers(&self, reply: &Value) -> Result<(), Failure> {
-        self.verdict(&[(member(reply, "mcpServers").map(empty_list), "an MCP server is loaded")])
+        let servers = member(reply, "mcpServers");
+        let checked = self.verdict(&[(servers.map(empty_list), "an MCP server is loaded")]);
+        offering(checked, servers.is_some_and(loaded))
     }
 
     /// Check a `system/init` record, the first report after the prompt.
@@ -301,7 +303,9 @@ impl Proof {
         let tools = names(&record["tools"]).is_some_and(|tools| {
             tools.iter().all(|tool| self.tools.iter().any(|allowed| allowed == tool))
         });
-        self.require(
+        let offered = loaded(&record["mcp_servers"])
+            || names(&record["tools"]).is_some_and(|_| !tools);
+        let checked = self.require(
             tools
                 && empty_list(&record["mcp_servers"])
                 && record["permissionMode"] == "dontAsk"
@@ -311,7 +315,8 @@ impl Proof {
                     record["apiKeySource"] == "none"
                 },
             "Claude reported tools, servers or a mode that the run did not ask for",
-        )
+        );
+        offering(checked, offered)
     }
 
     /// What `system/init` says about commands, skills, agents and plugins. A
@@ -450,6 +455,16 @@ fn distinct<'a>(mut names: impl Iterator<Item = &'a Value>) -> bool {
 fn names(value: &Value) -> Option<Vec<&str>> {
     let list = value.as_array()?;
     distinct(list.iter()).then(|| list.iter().filter_map(Value::as_str).collect())
+}
+
+/// Whether a list names something. A missing list names nothing.
+fn loaded(list: &Value) -> bool {
+    list.as_array().is_some_and(|list| !list.is_empty())
+}
+
+/// Mark a refusal of a proof where the CLI showed a tool or a server it offers.
+fn offering(checked: Result<(), Failure>, offered: bool) -> Result<(), Failure> {
+    checked.map_err(|failure| if offered { failure.defect() } else { failure })
 }
 
 #[cfg(test)]

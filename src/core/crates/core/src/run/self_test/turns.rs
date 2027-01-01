@@ -34,6 +34,8 @@ pub(super) struct Turn {
     pub(super) result: Box<RunResult>,
     pub(super) sent: bool,
     pub(super) defect: bool,
+    /// The API refused the account, so that no further prompt is sent.
+    pub(super) api_refused: bool,
     pub(super) used_tool: bool,
 }
 
@@ -41,7 +43,7 @@ impl Turn {
     /// A run that was not started, for the reason `failure` states.
     fn unsent(id: &RunIdentity, failure: &Failure) -> Self {
         let result = Box::new(failed_result(&id.run_id, id.provider, failure));
-        Self { result, sent: false, defect: false, used_tool: false }
+        Self { result, sent: false, defect: false, api_refused: false, used_tool: false }
     }
 }
 
@@ -76,7 +78,7 @@ fn run_frame(
         ("output_schema", schema),
         ("model", request.model.clone().map(Value::from)),
         ("model_selector", request.model_selector.clone()),
-        ("model_literal", request.model_literal.map(Value::from)),
+        ("model_literal", request.model_literal.clone()),
         ("effort", request.effort.clone().map(Value::from)),
         ("executable", argv.map(Value::from)),
     ];
@@ -123,8 +125,9 @@ impl Runs<'_> {
     /// Send one prompt in a run of its own. A stop or an expired deadline is
     /// that run's failure.
     async fn send(&mut self, prompt: &str, settings: Settings<'_>, report: &mut Report) -> Result<Turn> {
-        if !self.host.binary.unchanged() {
-            return Ok(Turn::unsent(self.id, &Failure::new("cli_changed", "The CLI file changed during the test.")));
+        // A file that is gone would only read as a missing CLI.
+        if let Err(failure) = self.host.binary.check() {
+            return Ok(Turn::unsent(self.id, &failure));
         }
         let frame = self.frame(prompt, settings)?;
         // Nothing reads this writer: it only keeps the run's result.
@@ -132,7 +135,8 @@ impl Runs<'_> {
         let ended = run_to_end(frame, &writer, self.stop, self.deadline, self.local_only).await;
         let (result, used_tool) = writer.take_run();
         let result = result.ok_or_else(|| Failure::new("core_error", "A run of the test ended without a result."))?;
-        let turn = Turn { result, sent: ended.prompt_sent, defect: ended.defect, used_tool };
+        let (sent, defect, api_refused) = (ended.prompt_sent, ended.defect, ended.api_refused);
+        let turn = Turn { result, sent, defect, api_refused, used_tool };
         report.sent_prompts += u32::from(turn.sent);
         if let Some(model) = &turn.result.actual_model {
             report.model = Some(model.clone());
@@ -202,16 +206,20 @@ pub(super) async fn carry_out(
 ) -> std::result::Result<(), Failure> {
     let secret = word();
     let provider = id.provider;
-    let text = secret.clone();
     let folder = bounded("self-test-folder", stop, deadline, move || {
-        let folder = probe_directory(provider).map_err(|error| os_failure(&error))?;
-        std::fs::write(folder.path().join(SECRET_FILE), text).map_err(|error| os_failure(&error))?;
-        Ok(folder)
+        probe_directory(provider).map_err(|error| os_failure(&error))
     })
     .await?;
-    let cwd = folder.path().to_str().ok_or_else(Failure::missing_directory)?.to_owned();
-    let mut runs = Runs { id, request, host, cwd, local_only, stop, deadline, count: 0 };
     let sending = async {
+        // Read before the word is planted: a path no frame can name gets none.
+        let cwd = folder.path().to_str().ok_or_else(Failure::missing_directory)?.to_owned();
+        let (planted, text) = (folder.path().join(SECRET_FILE), secret.clone());
+        bounded("self-test-word", stop, deadline, move || {
+            std::fs::write(planted, text).map_err(|error| os_failure(&error))
+        })
+        .await?;
+        // The host's stop holds every start of a run to the selected file.
+        let mut runs = Runs { id, request, host, cwd, local_only, stop: &host.stop, deadline, count: 0 };
         let plan = Plan::new(request, &mut runs, report)?;
         report.planned_prompts = plan.prompts();
         if report.planned_prompts > request.max_prompts {
@@ -221,7 +229,8 @@ pub(super) async fn carry_out(
         }
         send(&mut runs, &plan, &secret, provider, report).await
     };
-    let sent = sending.await.map_err(crate::base::failure::Error::into_failure);
+    let sent: Result<()> = sending.await;
+    let sent = sent.map_err(crate::base::failure::Error::into_failure);
     // The folder holds the planted word: a test that leaves it behind passes nothing.
     if let Err(failure) = qualify::remove_folder(folder) {
         report.unverified(&failure);

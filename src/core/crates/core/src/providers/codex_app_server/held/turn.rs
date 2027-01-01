@@ -59,7 +59,8 @@ impl<R: Route> HeldTurn<R> {
                 }
             }
             "error" if in_turn && params["willRetry"] == false => {
-                let failure = self.route.turn_error(&params["error"]).unwrap_or_else(turn_failed);
+                let failure = self.route.turn_error(&params["error"]).unwrap_or_else(turn_failed)
+                    .with_api_status(http_status(&params["error"]));
                 self.turn_error.get_or_insert(failure);
             }
             "turn/completed" => return self.complete(params, publish),
@@ -151,7 +152,8 @@ impl<R: Route> HeldTurn<R> {
         let known = self.turn_error.take();
         self.stage = Stage::Finished;
         if outcome != "completed" || known.is_some() || !error.is_null() {
-            let failure = self.route.turn_error(error).or(known).unwrap_or_else(turn_failed);
+            let failure = self.route.turn_error(error).or(known).unwrap_or_else(turn_failed)
+                .with_api_status(http_status(error));
             publish(TurnUpdate::Failed(failure))?;
             return Ok(Reply::Close);
         }

@@ -183,7 +183,7 @@ async fn run_held<H: HeldPrompt>(
         let turn = turn.lock().unwrap();
         turn.0.unsettled(run, &turn.1.decoder, primary, exit, readings);
     };
-    let (hold, held_stop) = crate::system::process::stop_channel();
+    let (hold, held_stop) = stop.own_channel();
     let prompt = PromptWrite { sent: Arc::clone(run.sent), whole_input: false };
     let child = Box::pin(crate::system::process::run_child_with_settlement(
         (invocation, gate.counting(prompt), opened), &mut on_record, &held_stop, deadline, on_started, &settle,

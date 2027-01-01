@@ -21,6 +21,9 @@ pub(super) struct Finding {
     code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    /// The API refused the account, whatever the code says.
+    #[serde(skip)]
+    api_refused: bool,
 }
 
 const NOT_AVAILABLE: &str = "not_available";
@@ -38,11 +41,12 @@ const ENDING: [&str; 13] = [
 
 impl Finding {
     fn new(status: Status, code: &str, message: &str) -> Self {
-        Self { status, code: Some(code.to_owned()), message: Some(message.to_owned()) }
+        let (code, message) = (Some(code.to_owned()), Some(message.to_owned()));
+        Self { status, code, message, api_refused: false }
     }
 
     pub(super) fn works() -> Self {
-        Self { status: Status::Works, code: None, message: None }
+        Self { status: Status::Works, code: None, message: None, api_refused: false }
     }
 
     pub(super) fn broken(code: &str, message: &str) -> Self {
@@ -72,7 +76,7 @@ impl Finding {
 
     /// Whether the next prompt should not be sent.
     pub(super) fn ends_the_test(&self) -> bool {
-        self.code.as_deref().is_some_and(|code| {
+        self.api_refused || self.code.as_deref().is_some_and(|code| {
             ENDING.contains(&code) || code == "local_only_refused" && self.status == Status::NotTested
         })
     }
@@ -83,11 +87,12 @@ pub(super) fn failure_of(turn: &Turn) -> Option<Finding> {
     let error = turn.result.error.as_ref()?;
     let code = error["code"].as_str().unwrap_or("core_error");
     let message = error["message"].as_str().unwrap_or_default();
-    Some(if turn.defect || BROKEN.contains(&code) {
+    let finding = if turn.defect || BROKEN.contains(&code) {
         Finding::broken(code, message)
     } else {
         Finding::not_tested(code, message)
-    })
+    };
+    Some(Finding { api_refused: turn.api_refused, ..finding })
 }
 
 /// Whether the run was closed: no tool offered or used, and nothing read.
@@ -155,7 +160,7 @@ mod tests {
             "run", provider, &Failure::new("core_error", "replaced"),
         ));
         (result.error, result.text) = (None, Some("NONE".to_owned()));
-        Turn { result, sent: true, defect: false, used_tool: false }
+        Turn { result, sent: true, defect: false, api_refused: false, used_tool: false }
     }
 
     #[test]

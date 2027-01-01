@@ -19,6 +19,8 @@ pub struct Failure {
     contradiction: bool,
     /// The CLI itself showed the defect this failure is about.
     defect: bool,
+    /// The provider's API refused the account, whatever the code and text say.
+    api_refused: bool,
     /// The refusal holds for every CLI of the account, whichever is tried.
     account_wide: bool,
 }
@@ -33,6 +35,7 @@ impl Failure {
             resets_at: None,
             contradiction: false,
             defect: false,
+            api_refused: false,
             account_wide: false,
         }
     }
@@ -54,6 +57,32 @@ impl Failure {
     pub(crate) fn defect(mut self) -> Self {
         self.defect = true;
         self
+    }
+
+    /// Take the mark back where the evidence is not complete.
+    pub(crate) fn without_defect(mut self) -> Self {
+        self.defect = false;
+        self
+    }
+
+    /// The failure of another chat than the one asked for. A missing ID shows nothing.
+    pub(crate) fn differing_chat(self, reported: Option<&str>, asked: Option<&str>) -> Self {
+        let differs = reported
+            .filter(|reported| !reported.is_empty())
+            .zip(asked)
+            .is_some_and(|(reported, asked)| reported != asked);
+        if differs { self.defect() } else { self }
+    }
+
+    /// Keep what the API's status says about the account: another prompt would
+    /// meet the same refusal.
+    pub(crate) fn with_api_status(mut self, status: Option<u64>) -> Self {
+        self.api_refused |= matches!(status, Some(401 | 402 | 403 | 429));
+        self
+    }
+
+    pub(crate) fn is_api_refusal(&self) -> bool {
+        self.api_refused
     }
 
     pub(crate) fn shows_a_defect(&self) -> bool {
@@ -252,3 +281,18 @@ pub fn os_failure(error: &io::Error) -> Failure {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_differing_chat_is_a_defect() {
+        let cases = [(Some("b"), Some("a"), true), (Some("a"), Some("a"), false), (Some(""), Some("a"), false),
+            (None, Some("a"), false), (Some("b"), None, false)];
+        for (reported, asked, defect) in cases {
+            let failure = Failure::protocol("Other.").differing_chat(reported, asked);
+            assert_eq!(failure.shows_a_defect(), defect, "{reported:?} {asked:?}");
+        }
+    }
+}

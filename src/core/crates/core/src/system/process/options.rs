@@ -111,7 +111,11 @@ pub enum Reply {
     Send(Vec<u8>),
     /// Check the admission proof at each actual write, including the JSON terminator.
     SendGuarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
-    /// Wait for the decision without holding up the output, then send as `SendGuarded`.
+    /// `SendGuarded` for the frame that carries the prompt of a held run. Only
+    /// such a frame, and a prompt that is the whole input, count as sent.
+    SendPrompt(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Wait for the decision without holding up the output, then send the prompt
+    /// it released as `SendPrompt`.
     Prepare(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Close the process's stdin.
     Close,

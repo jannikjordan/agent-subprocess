@@ -19,6 +19,7 @@ pub(super) enum Input {
     /// The flag is set once the bytes are written completely.
     Announced(Vec<u8>, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Guarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Prompt(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Prepared(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Close,
 }
@@ -188,6 +189,10 @@ pub(super) async fn write_input(
                 written.store(true, std::sync::atomic::Ordering::Release);
             }
             Input::Guarded(data, mut gate, delivered) => {
+                write_guarded(&mut stdin, &data, &mut gate, None).await?;
+                delivered.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Input::Prompt(data, mut gate, delivered) => {
                 write_guarded(&mut stdin, &data, &mut gate, prompt.as_ref()).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -274,7 +279,11 @@ pub(super) async fn read_records(
             }
             // An empty buffer after the last newline is not a record.
             if !record.is_empty() && (mode == RecordMode::Text || !is_blank(&record)) {
-                handle_record(&record, on_record, replies.as_ref())?;
+                // A kill, a cut or a full disk leaves such a record, so it shows no defect.
+                handle_record(&record, on_record, replies.as_ref()).map_err(|error| match error {
+                    Error::Fail(failure) => failure.without_defect().into(),
+                    other => other,
+                })?;
             }
             return Ok(false);
         }
@@ -333,6 +342,10 @@ fn handle_record(
             }
             Reply::SendGuarded(data, gate, delivered) => {
                 replies.send(Input::Guarded(data, gate, delivered))
+                    .map_err(|_| pipe_closed())?;
+            }
+            Reply::SendPrompt(data, gate, delivered) => {
+                replies.send(Input::Prompt(data, gate, delivered))
                     .map_err(|_| pipe_closed())?;
             }
             Reply::Prepare(prepared, delivered) => {

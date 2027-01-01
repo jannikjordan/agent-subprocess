@@ -61,9 +61,16 @@ pub(crate) struct Request {
     #[serde(default, deserialize_with = "launcher")]
     executable: Option<Vec<String>>,
     model: Option<String>,
+    /// Read as given, null included: the run frame's parser judges them.
+    #[serde(default, deserialize_with = "given")]
     model_selector: Option<Value>,
-    model_literal: Option<bool>,
+    #[serde(default, deserialize_with = "given")]
+    model_literal: Option<Value>,
     effort: Option<String>,
+}
+
+fn given<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(input).map(Some)
 }
 
 fn feature_list<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Feature>, D::Error> {
@@ -193,7 +200,11 @@ mod tests {
     #[test]
     fn a_model_setting_no_run_can_carry_is_refused_before_anything_starts() {
         let id = RunIdentity { run_id: "op".to_owned(), provider: Provider::Claude };
-        for (more, readable) in [(json!({}), true), (json!({"model_selector": 5}), false)] {
+        // An explicit null is as wrong as another type.
+        let refused = [json!({"model_selector": 5}), json!({"model_selector": null}), json!({"model_literal": null})];
+        let read = [json!({}), json!({"model": null, "effort": null})];
+        let cases = read.map(|more| (more, true)).into_iter().chain(refused.map(|more| (more, false)));
+        for (more, readable) in cases {
             let request: Request = serde_json::from_value(frame(json!(["prompt_only"]), more.clone())).unwrap();
             assert_eq!(turns::readable(&id, &request).is_ok(), readable, "{more}");
         }

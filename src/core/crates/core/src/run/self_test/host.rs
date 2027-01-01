@@ -14,6 +14,7 @@ use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{CHILD_ENVIRONMENT, Stop, restricted_environment, settle_orphans};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::time::Instant;
 
@@ -23,7 +24,9 @@ pub(super) struct Host {
     pub(super) check: Option<Check>,
     /// The launcher every prompt is sent with.
     pub(super) argv: Vec<String>,
-    pub(super) binary: Binary,
+    pub(super) binary: Arc<Binary>,
+    /// The stop of the test, which holds every later start to the selected file.
+    pub(super) stop: Stop,
 }
 
 /// The executable that was selected and checked, as it was then.
@@ -40,9 +43,12 @@ impl Binary {
         Self { path, stamp }
     }
 
-    /// Whether the file is still the one that was selected.
-    pub(super) fn unchanged(&self) -> bool {
-        self.stamp.is_some() && stamp(&self.path) == self.stamp
+    /// Refuse a file that is no longer the one that was selected.
+    pub(super) fn check(&self) -> Result<(), Failure> {
+        if self.stamp.is_some() && stamp(&self.path) == self.stamp {
+            return Ok(());
+        }
+        Err(Failure::new("cli_changed", "The CLI file changed during the test."))
     }
 }
 
@@ -103,15 +109,24 @@ async fn asked(
     .map_err(Error::into_failure)?;
     let argv = installation.argv.iter().map(|word| word.to_str().map(str::to_owned));
     let argv: Vec<String> = argv.collect::<Option<_>>().ok_or_else(Failure::cli_missing)?;
-    let binary = Binary::of(PathBuf::from(&installation.argv[0]));
-    let version = installation.version_facts().await.map_err(Error::into_failure)?.version();
-    let check = if executable.is_some_and(|words| words.len() > 1) {
-        None
+    let binary = Arc::new(Binary::of(PathBuf::from(&installation.argv[0])));
+    let held = Arc::clone(&binary);
+    let stop = stop.holding(Arc::new(move || held.check()));
+    let version = installation.under(&stop).version_facts().await.map_err(Error::into_failure)?.version();
+    let fitted = if executable.is_some_and(|words| words.len() > 1) {
+        Ok(None)
     } else {
-        let check = fits(provider, &binary.path, cwd, local_only, (stop, deadline)).await?;
-        Some(if version.is_some() { check } else { check.without_a_version() })
+        fits(provider, &binary.path, cwd, local_only, (&stop, deadline)).await.map(Some)
     };
-    Ok(Host { version, check, argv, binary })
+    // A file that changed meanwhile is certified nothing, whatever the
+    // qualification said. The first run then reports the change.
+    let (version, check) = if binary.check().is_err() {
+        (None, None)
+    } else {
+        let check = fitted?.map(|check| if version.is_some() { check } else { check.without_a_version() });
+        (version, check)
+    };
+    Ok(Host { version, check, argv, binary, stop })
 }
 
 /// The check of [`qualify::fits`], which for Codex in "local calls only" needs

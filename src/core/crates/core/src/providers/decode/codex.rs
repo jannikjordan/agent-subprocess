@@ -160,9 +160,9 @@ impl Decoder {
             _ => true,
         };
         if !ordered {
-            return Err(Failure::protocol(
-                "Codex did not establish the current structured-output turn.",
-            ));
+            let reported = token(event.get("thread_id")).filter(|id| is_session_id(id));
+            return Err(Failure::protocol("Codex did not establish the current structured-output turn.")
+                .differing_chat(reported.as_deref(), self.resume.as_deref()));
         }
         Ok(())
     }

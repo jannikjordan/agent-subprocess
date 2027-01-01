@@ -119,6 +119,8 @@ pub(crate) struct Ended {
     pub(crate) prompt_sent: bool,
     /// The failure shows a defect of the CLI.
     pub(crate) defect: bool,
+    /// The provider's API refused the account.
+    pub(crate) api_refused: bool,
 }
 
 /// Run, settle and finish one run: the one way for a `run` frame and for `self_test`.
@@ -132,9 +134,10 @@ pub(crate) async fn run_to_end(
     let sent = Arc::new(AtomicBool::new(false));
     let mut outcome = run(request, writer, stop, deadline, (local_only, &sent)).await;
     let defect = outcome.error.as_ref().is_some_and(Failure::shows_a_defect);
+    let api_refused = outcome.error.as_ref().is_some_and(Failure::is_api_refusal);
     let cleanup = outcome.settle(writer, stop, deadline).await;
     outcome.finish(writer, stop, cleanup, deadline);
-    Ended { prompt_sent: sent.load(Ordering::SeqCst), defect }
+    Ended { prompt_sent: sent.load(Ordering::SeqCst), defect, api_refused }
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.

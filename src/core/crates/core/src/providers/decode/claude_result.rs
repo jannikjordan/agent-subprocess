@@ -44,6 +44,8 @@ impl Decoder {
         // Asked before the record is read: a plain run takes its session ID over.
         let own = self.is_own_record(event);
         let decoded = self.check_claude_result(event)?;
+        let status = event.get("api_error_status").and_then(Value::as_u64);
+        self.error = self.error.take().map(|failure| failure.with_api_status(status));
         // Where the session's own failed result ends the run, the category says
         // more than its sentence about the key.
         if self.error.is_some()
@@ -128,7 +130,7 @@ impl Decoder {
         if !self.claude_initialized {
             let message = "Claude did not report its tool capabilities.";
             return Err(if self.native_web_search {
-                self.restricted_tool_failure(message, Some(CLAUDE_WEB_SEARCH), "capability_missing")
+                self.restricted_failure(message, Some(CLAUDE_WEB_SEARCH), "capability_missing")
             } else {
                 Failure::protocol(message)
             });

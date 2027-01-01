@@ -215,3 +215,95 @@ async fn an_organization_plan_or_cache_starts_no_run() {
     assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
     assert!(fake.observations().is_empty(), "no process may start");
 }
+
+/// The run as the self test drives it, and whether its prompt counts as sent.
+#[cfg(unix)]
+async fn ended(fake: &Fake, request: RunFrame, stop: &process::Stop) -> (crate::run::operation::Ended, Value) {
+    process::start_test_spawner();
+    let writer = Writer::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    let local_only = LocalOnly::On(Source::Client);
+    let run = crate::run::operation::run_to_end(request, &writer, stop, deadline, local_only);
+    let ended = process::CHILD_ENVIRONMENT.scope(guarded_environment(fake), run).await;
+    (ended, writer.take_finished_for_test().expect("expected terminal frame")["result"].clone())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_prompt_frame_of_a_held_run_counts_as_sent() {
+    let (fake, request) = proven("max", |_| {});
+    let (_handle, stop) = process::stop_channel();
+    let (run, result) = ended(&fake, request, &stop).await;
+    assert!(run.prompt_sent, "{result}");
+    // Another session in the result is a defect, a missing one only lacks the evidence.
+    for (session, defect) in [(json!("00000000-0000-4000-8000-0000000000cc"), true), (Value::Null, false)] {
+        let (fake, request) = proven("max", |script| {
+            let sent = script.iter_mut().find(|step| step["send"]["type"] == "result").unwrap();
+            sent["send"]["session_id"] = session;
+        });
+        let (run, result) = ended(&fake, request, &stop).await;
+        assert_eq!((result["status"].as_str(), run.defect), (Some("failed"), defect), "{result}");
+    }
+    // A tool the CLI offers, and a mode it changes after the prompt, are its own doing.
+    let offers = |script: &mut Vec<Value>| {
+        let init = script.iter_mut().find(|step| step["send"]["subtype"] == "init").unwrap();
+        init["send"]["tools"] = json!(["Read"]);
+    };
+    let changes = |script: &mut Vec<Value>| {
+        let at = script.iter().position(|step| step["send"]["subtype"] == "init").unwrap();
+        script.insert(at + 1, json!({"send":{"type":"system", "subtype":"status",
+            "permissionMode":"default", "session_id":native::result(json!("id"), 1, "")["session_id"]}}));
+    };
+    let silent = |script: &mut Vec<Value>| {
+        let init = script.iter_mut().find(|step| step["send"]["subtype"] == "init").unwrap();
+        init["send"].as_object_mut().unwrap().remove("tools");
+    };
+    type Change<'a> = &'a dyn Fn(&mut Vec<Value>);
+    let cases: [(Change, bool); 3] = [(&offers, true), (&changes, true), (&silent, false)];
+    for (change, defect) in cases {
+        let (fake, request) = proven("max", change);
+        let (run, result) = ended(&fake, request, &stop).await;
+        assert_eq!((result["status"].as_str(), run.defect), (Some("failed"), defect), "{result}");
+    }
+    // The proof fails after its own guarded requests were written.
+    let (fake, request) = proven("max", |script| {
+        reply_of(script, 5)["mcpServers"] = json!([{"name":"other", "status":"connected"}]);
+    });
+    let (run, result) = TEST_ACCEPTANCE_LIMIT.scope(Duration::from_secs(3), ended(&fake, request, &stop)).await;
+    assert_eq!(result["error"]["code"], "local_only_refused", "{result}");
+    assert!(!run.prompt_sent, "{result}");
+    assert!(run.defect, "a loaded server is an offered tool: {result}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_start_of_a_held_run_passes_the_check_of_the_stop() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (fake, request) = proven("max", |_| {});
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (_handle, stop) = process::stop_channel();
+    let counting = Arc::clone(&calls);
+    let (run, result) = ended(&fake, request, &stop.holding(Arc::new(move || {
+        counting.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }))).await;
+    assert!(run.prompt_sent, "{result}");
+    let started = fake.observations().iter().filter(|row| row["argv"].is_array()).count();
+    assert_eq!(calls.load(Ordering::SeqCst), started);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_the_check_refuses_runs_nothing() {
+    use std::sync::Arc;
+    let (fake, request) = proven("max", |_| {});
+    let (_handle, stop) = process::stop_channel();
+    let refusing = stop.holding(Arc::new(|| {
+        Err(crate::base::failure::Failure::new("cli_changed", "Changed."))
+    }));
+    let (run, result) = ended(&fake, request, &refusing).await;
+    assert_eq!(result["error"]["code"], "cli_changed", "{result}");
+    assert!(!run.prompt_sent, "{result}");
+    assert!(fake.observations().is_empty(), "no process may start");
+}

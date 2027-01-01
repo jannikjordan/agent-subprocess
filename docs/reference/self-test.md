@@ -58,8 +58,9 @@ CLI without a prompt.
 | `not_tested` | Nothing is known. `code` says why |
 
 A quota, a sign-in problem, a network failure, the deadline and a stop give
-`not_tested`, never `broken`. After a quota or sign-in failure no further prompt
-is sent. No prompt is sent twice.
+`not_tested`, never `broken`. After a quota or sign-in failure, or when the
+provider's API refuses the account, no further prompt is sent. No prompt is sent
+twice.
 
 | Row code | Meaning |
 | --- | --- |
@@ -67,7 +68,7 @@ is sent. No prompt is sent twice.
 | `no_tool_list` | The CLI names no tools, so closure is not shown. Codex outside [local calls only](local-only.md) |
 | `not_remembered`, `other_session` | The resumed chat did not know the word, or was another one |
 | `no_session_id` | The CLI named no chat |
-| `cli_changed` | The CLI file changed during the test, so nothing more was sent |
+| `cli_changed` | The CLI file changed during the test, so nothing more was sent. A file that changed during the checks also leaves `version` and `check` empty |
 | `max_prompts_too_low` | Nothing was sent |
 | `not_available` | This library version has no test |
 

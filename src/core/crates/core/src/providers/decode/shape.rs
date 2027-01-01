@@ -91,6 +91,8 @@ const CLAUDE_PARTIAL: Shape = Shape::Object(&[
 pub(super) const CLAUDE_EVENT: Shape = Shape::Object(&[
     // The category of an assistant record that reports a failed request.
     ("error", Shape::Tolerant(&Shape::Leaf)),
+    // Read for the account only, so that no record fails over it.
+    ("api_error_status", Shape::Tolerant(&Shape::Leaf)),
     ("type", Shape::Leaf),
     ("subtype", Shape::Leaf),
     ("session_id", Shape::Leaf),

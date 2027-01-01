@@ -1,8 +1,10 @@
 """`Client.self_test()` through the core, against the fake CLI."""
 
 import asyncio
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -201,8 +203,47 @@ class OneExecutable(Case):
             report = await Client().self_test("claude", features=ALL, max_prompts=3)
         self.assertEqual(self.statuses(report)["output_schema"], ("not_tested", "unsupported_setting"), report)
         self.assertEqual(self.statuses(report)["persistent"], ("works", None), report)
-        launched = read_observations(self.folder / "second.jsonl")
-        self.assertEqual([entry for entry in launched if entry.get("stdin")], [], report)
+        prompts = {name: [entry for entry in read_observations(self.folder / name / f"{name}.jsonl")
+                          if entry.get("stdin")] for name in ("first", "second")}
+        self.assertEqual((len(prompts["first"]), prompts["second"]), (report.sent_prompts, []), report)
+
+
+class ShownByTheCli(Case):
+    """What a CLI itself shows against the test is broken, and only that."""
+
+    async def status_of(self, turn: list, features=("prompt_only",)):
+        self.setUp()
+        report = await self.report(self.install("claude", claude_answers(first=turn)), "claude", features)
+        return report.results[0].status
+
+    async def test_an_unfinished_record_at_the_end_is_not_broken(self):
+        for stdout, status in (('{"type":"sys', "not_tested"), ("not json\n", "broken")):
+            with self.subTest(stdout=stdout):
+                self.assertEqual(await self.status_of([{"stdout": stdout}]), status)
+
+    async def test_an_api_refusal_of_the_account_ends_the_test_with_any_text(self):
+        for status, sent in ((403, 1), (429, 1), (500, 2)):
+            with self.subTest(status=status):
+                self.setUp()
+                failed = claude_turn("Something went wrong.", is_error=True, api_error_status=status)
+                failed.append({"exit": 1})
+                client = self.install("claude", claude_answers(first=failed))
+                report = await self.report(client, "claude")
+                self.assertEqual(report.sent_prompts, sent, report)
+
+
+class FakeCli(Case):
+    def test_a_run_that_keeps_nothing_remembers_nothing(self):
+        for option, kept in ((("--no-session-persistence",), False), ((), True)):
+            with self.subTest(option=option):
+                self.setUp()
+                launcher = self.folder / ("claude.exe" if os.name == "nt" else "claude")
+                install_sidecar(fake_cli(), launcher, {"run": {"by_prompt": claude_answers()}},
+                                "observations.jsonl")
+                ran = lambda prompt, *args: subprocess.run(
+                    [str(launcher), *args], input=prompt, capture_output=True, text=True, cwd=self.folder)
+                ran("Remember the code word abc123.", *option)
+                self.assertEqual("abc123" in ran(RECALL, "--resume", SESSION).stdout, kept)
 
 
 class NotTested(Case):
@@ -240,13 +281,27 @@ class NotTested(Case):
         self.assertNotIn("broken", {row.status for row in report.results}, report)
         self.assertEqual(report.sent_prompts, 0, report)
 
+    async def test_a_file_that_changes_during_the_checks_passes_no_check(self):
+        # Help is read twice to select the file, then by the qualification.
+        # Renamed, not removed: Windows lets no running file be deleted.
+        launcher = self.folder / ("claude.exe" if os.name == "nt" else "claude")
+        code = ("import os, pathlib; count = pathlib.Path({!r}); count.open('a').write('x'); "
+                "len(count.read_text()) < 3 or not os.path.exists({!r}) or os.replace({!r}, {!r})")
+        paths = (self.folder / "helps", launcher, launcher, self.folder / "old")
+        gone = {"before": [{"run_program": [sys.executable, "-c", code.format(*map(str, paths))]}]}
+        report = await self.report(self.install("claude", claude_answers(), help=gone), "claude")
+        self.assertEqual((report.sent_prompts, report.check, report.version), (0, None, None), report)
+        self.assertEqual(set(self.statuses(report).values()), {("not_tested", "cli_changed")}, report)
+
     async def test_a_version_the_library_does_not_know_is_not_ok(self):
         launcher = self.install("claude", claude_answers(), version="synthetic build")
         report = await self.report(launcher, "claude", max_prompts=0)
         self.assertEqual(report.check.status, "unproven", report)
 
     async def test_a_file_that_changes_ends_the_test(self):
-        gone = [{"remove_executable": True}, *claude_turn("NONE")]
+        # Renamed, not removed: Windows lets no running file be deleted.
+        launcher = "claude.exe" if os.name == "nt" else "claude"
+        gone = [{"rename": [launcher, "old"]}, *claude_turn("NONE")]
         client = self.install("claude", claude_answers(first=gone))
         report = await self.report(client, "claude")
         self.assertEqual((report.outcome, report.sent_prompts), ("tested", 1), report)
@@ -295,6 +350,16 @@ class NotTested(Case):
 
 @unittest.skipIf(sys.platform == "win32", "Windows refuses the options.")
 class LocalOnly(Case):
+    async def test_a_proof_that_fails_sends_no_prompt(self):
+        script = plain()
+        listed = next(step["send"] for step in script
+                      if "mcpServers" in json.dumps(step.get("send", {})))
+        listed["response"]["response"]["mcpServers"] = [{"name": "other", "status": "connected"}]
+        client = self.install("claude", [], local_only=True, session={"script": script})
+        report = await client.self_test("claude", features=("prompt_only",), max_prompts=1)
+        self.assertEqual(report.sent_prompts, 0, report)
+        self.assertEqual(self.statuses(report), {"prompt_only": ("broken", "local_only_refused")}, report)
+
     async def test_the_runs_are_admitted_as_any_run_of_the_mode(self):
         client = self.install("claude", [], local_only=True, session={"script": plain()})
         report = await client.self_test("claude", features=("prompt_only",), max_prompts=1)
