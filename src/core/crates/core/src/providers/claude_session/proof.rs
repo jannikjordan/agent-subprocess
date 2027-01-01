@@ -256,8 +256,11 @@ impl Proof {
                 .is_some_and(|(names, own)| names.iter().all(|name| own.contains(*name))),
             _ => empty_list(value),
         };
+        let unambiguous = !matches!(self.kind, Kind::Compact { .. })
+            || super::codec::offers(record, "compact") == Some(true);
         self.require(
-            listed(&record["slash_commands"])
+            unambiguous
+                && listed(&record["slash_commands"])
                 && listed(&record["skills"])
                 && names(&record["agents"]).is_some()
                 && plugins.is_some_and(|plugins| distinct(plugins.iter().map(|plugin| &plugin["name"]))),

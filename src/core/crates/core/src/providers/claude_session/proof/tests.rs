@@ -417,6 +417,25 @@ fn the_report_after_the_command_names_only_what_was_listed() {
     }
 }
 
+/// Bundled skills carry the names of built-in commands and pass. A skill named
+/// `compact`, or the command not listed exactly once, leaves it open what runs.
+#[test]
+fn a_skill_named_compact_is_refused_beside_the_bundled_ones() {
+    let proof = Proof::compact(&argv(), false);
+    let mut reply = compact_reply();
+    reply["commands"].as_array_mut().unwrap().push(json!({"name":"batch","builtin":true}));
+    proof.initialized(&reply).unwrap();
+    let report = json!({"slash_commands":["batch","compact"],"skills":["batch"],"agents":[],
+        "plugins":[],"tools":[],"mcp_servers":[],"permissionMode":"dontAsk","apiKeySource":"none"});
+    proof.report(&report).unwrap();
+    for (name, value) in [("skills", json!(["batch", "compact"])), ("slash_commands", json!(["batch"])),
+        ("slash_commands", json!(["compact", "batch", "compact"]))] {
+        let mut report = report.clone();
+        report[name] = value.clone();
+        assert!(proof.report(&report).is_err(), "{name} {value}");
+    }
+}
+
 #[test]
 fn a_compaction_without_the_mode_takes_the_flag_settings_alone() {
     let flags: Value = serde_json::from_str(r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false}"#).unwrap();

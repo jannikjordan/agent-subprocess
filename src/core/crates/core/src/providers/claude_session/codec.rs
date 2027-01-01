@@ -34,6 +34,16 @@ pub(super) fn answers_to<'a>(commands: &'a Value, name: &'a str) -> impl Iterato
     })
 }
 
+/// Whether a `system/init` offers the command: listed once, and no skill has
+/// its name. Only this name is held apart from the skills, because the CLI
+/// lists its bundled skills under the names of its own built-in commands.
+/// `None` for a record that lists no commands.
+pub(super) fn offers(init: &Value, name: &str) -> Option<bool> {
+    let listed = init["slash_commands"].as_array()?.iter().filter(|listed| *listed == name).count();
+    let skill = init["skills"].as_array().is_some_and(|skills| skills.iter().any(|skill| skill == name));
+    Some(listed == 1 && !skill)
+}
+
 /// Exactly one command answers to the name, and it is the CLI's own.
 pub(super) fn supports_builtin(commands: &Value, name: &str) -> bool {
     let mut candidates = answers_to(commands, name);

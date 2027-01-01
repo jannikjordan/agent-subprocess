@@ -3,7 +3,7 @@
 
 use super::resume::entries;
 use crate::run::operation::TEST_KILLED_BEFORE_FINISH;
-use super::routes::{claims, dispatch, run_frame};
+use super::routes::{claims, dispatch, dispatch_heard, run_frame};
 use super::*;
 use crate::run_test_hooks::BEFORE_SPAWN;
 
@@ -296,6 +296,43 @@ async fn a_boundary_of_another_chat_is_no_success() {
         script[BOUNDARY]["send"]["session_id"] = json!("00000000-0000-4000-8000-0000000000bb");
     };
     assert_failed("another chat", ("provider_error", "protocol_error"), false, other).await;
+}
+
+/// What an ordinary run without the mode would let pass ends a compaction.
+#[tokio::test]
+async fn a_compaction_is_checked_like_the_mode() {
+    type Change = fn(&mut Vec<Value>);
+    let other: Change = |script| script.insert(SUCCEEDED, json!({"send":{"type":"assistant",
+        "session_id":"00000000-0000-4000-8000-0000000000bb",
+        "message":{"role":"assistant","content":[]}}}));
+    let tool: Change = |script| script.insert(SUCCEEDED, json!({"send":{"type":"tool_progress",
+        "session_id":native::SESSION, "tool_name":"Bash", "tool_use_id":"synthetic"}}));
+    for change in [other, tool] {
+        for local_only in [false, true] {
+            let fake = chat(local_only, change).await;
+            let result = compact(&fake, local_only).await;
+            assert_eq!(result["status"], "failed", "{local_only}: {result}");
+        }
+    }
+}
+
+/// What the CLI says while it compacts is no answer of a run.
+#[tokio::test]
+async fn a_compaction_publishes_no_answer_and_no_usage() {
+    for local_only in [false, true] {
+        let fake = chat(local_only, |script| {
+            script[SUCCEEDED]["send"]["compact_result"] = json!("failed");
+            script.remove(BOUNDARY);
+            script.last_mut().unwrap()["send"]["result"] = json!(NOTHING);
+        })
+        .await;
+        let (result, events) = dispatch_heard(&fake, compact_frame(&fake), local_only).await;
+        assert_eq!(result["error"]["code"], "provider_error", "{result}");
+        let told = events.iter().filter(|event| {
+            ["answer_snapshot", "answer_delta", "usage"].iter().any(|kind| event["kind"] == *kind)
+        });
+        assert_eq!(told.count(), 0, "{local_only}: {events:?}");
+    }
 }
 
 /// A CLI that answers the command with its model: a turn was spent.

@@ -124,7 +124,8 @@ async fn prepare<'a>(
     }
     if request.provider == Provider::Claude {
         restrict_launch(&mut launch, local_only);
-        if local_only != LocalOnly::Off {
+        // A compaction rewrites a stored chat: nothing unexpected may pass.
+        if local_only != LocalOnly::Off || request.compact {
             state.decoder.require_closed();
         }
     }

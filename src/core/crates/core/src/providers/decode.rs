@@ -85,6 +85,8 @@ pub struct Decoder {
     resume: Option<String>,
     /// Every record has to name the session of the start.
     one_session: bool,
+    /// A compaction has no answer: what the CLI says in one is not published.
+    without_answer: bool,
 }
 
 /// A member that counts only as text. Missing, null and any other type all
@@ -183,6 +185,7 @@ impl Decoder {
             persistent: false,
             resume: None,
             one_session: false,
+            without_answer: false,
         }
     }
 
@@ -199,6 +202,11 @@ impl Decoder {
     /// In "local calls only" the ID of the proven start is the only one.
     pub(crate) fn one_session(mut self, enabled: bool) -> Self {
         self.one_session = enabled;
+        self
+    }
+
+    pub(crate) fn without_answer(mut self, enabled: bool) -> Self {
+        self.without_answer = enabled;
         self
     }
 
@@ -399,7 +407,9 @@ impl Decoder {
             self.report_record = ReportRecord::default();
             return Ok(None);
         }
-        Ok(decoded)
+        Ok(decoded.filter(|(kind, _)| {
+            !(self.without_answer && matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta))
+        }))
     }
 
     fn complete(&mut self) -> Result<(), Failure> {

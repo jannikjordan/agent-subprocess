@@ -106,8 +106,9 @@ There is no answer and no usage. It costs at least one model request of your pla
 - The CLI runs in a fresh process with every protection of a `prompt_only` run, except that this one launch takes the CLI's own commands. The core writes `/compact` itself. In every other run, `/compact` as a prompt stays blocked.
 - Before the command goes out, the CLI has to show that every command it offers is its own and that exactly one answers to `compact`.
 - It also has to show that only the library's flag settings are in force and no MCP server is connected. Without local calls only, a machine with managed settings is therefore refused.
-- A foreign command or skill refuses with `unsupported_setting`.
-- Success needs the CLI's record of a manual compaction of this chat, a clean end of the process and no stop. Context usage is never used to judge it.
+- A foreign command or skill refuses with `unsupported_setting`, and so does a skill named `compact`.
+- Success needs the CLI's record of a manual compaction of this chat and then the result of this command with no model turn, a clean end of the process and no stop. Replayed records and records after the result count for nothing. Context usage is never used to judge it.
+- The run is checked as strictly as one with local calls only: an event of an unknown kind, progress of a tool or another session ends it.
 - Should a CLI answer the command as a prompt, the result fails. It says that this cost a model request and that the text now stands in the chat.
 - While another run holds the chat, it returns `session_busy`, and the other way round.
 - Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.

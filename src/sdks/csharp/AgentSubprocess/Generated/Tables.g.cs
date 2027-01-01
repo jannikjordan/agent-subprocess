@@ -592,6 +592,7 @@ internal static class Limits
     public const long MaxReportStringBytes = 1024;
     public const long MaxContentBytes = 262144;
     public const long MaxNoticeMessageBytes = 4096;
+    public const long MaxCompactionMessageBytes = 4096;
     public const long MaxQuestionTools = 1024;
     public const long MaxRunTags = 16;
     public const long MaxRunTagKeyBytes = 64;

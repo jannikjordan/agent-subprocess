@@ -1,6 +1,7 @@
 """`Client.compact()` through the core, against the fake CLI."""
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from _binaries import fake_cli, real_core
 from _repository import CURRENT
 from _scenarios import install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client, CompactResult
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.inbound import InboundFrames
 
 ACCOUNT = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
 FLAGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fastMode": False}
@@ -142,6 +145,26 @@ class Compact(unittest.IsolatedAsyncioTestCase):
             while (result := await self.compact(client)).error and result.error.code == "session_busy":
                 await asyncio.sleep(0.05)
         self.assertEqual(result.status, "succeeded", result.error)
+
+
+class CompactionFrames(unittest.TestCase):
+    """The result of a compaction as the core may not send it."""
+
+    def finish(self, **result) -> None:
+        frames = InboundFrames("run", "claude")
+        frames.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.25.0",
+                                  "features": list(CURRENT)}).encode())
+        frames.accept(json.dumps({"type": "finished", "result": {
+            "run_id": "run", "provider": "claude", **result}}).encode())
+
+    def test_only_a_failure_carries_a_bounded_sentence(self):
+        error = {"code": "provider_error", "message": "Claude did not compact the chat."}
+        failed = {"status": "failed", "text": None, "error": error}
+        self.finish(**failed, compact_message="é" * 2048)
+        for bad in ({**failed, "compact_message": "é" * 2049}, {**failed, "compact_message": None},
+                    {"status": "succeeded", "text": "", "error": None, "compact_message": NOTHING}):
+            with self.subTest(bad=str(bad)[:80]), self.assertRaises(WireError):
+                self.finish(**bad)
 
 
 class OlderCore(unittest.IsolatedAsyncioTestCase):

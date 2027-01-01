@@ -44,7 +44,7 @@
     "request_too_large": "The {request} request is too large.",
     "command_too_large": "The session command is too large."
   },
-  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024, "run_tags": 16, "run_tag_key_bytes": 64, "run_tag_value_bytes": 256, "run_tags_bytes": 2048, "compaction_places": 32, "prompt_bytes": 1048576, "exact_containers": 32, "exact_values": 65536, "exact_number_bytes": 64, "exact_digits": 34, "exact_exponent": 999, "exact_adjusted": 18, "exact_negative_adjusted": 308},
+  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "compaction_message_bytes": 4096, "question_tools": 1024, "run_tags": 16, "run_tag_key_bytes": 64, "run_tag_value_bytes": 256, "run_tags_bytes": 2048, "compaction_places": 32, "prompt_bytes": 1048576, "exact_containers": 32, "exact_values": 65536, "exact_number_bytes": 64, "exact_digits": 34, "exact_exponent": 999, "exact_adjusted": 18, "exact_negative_adjusted": 308},
   "x-status-of-code": {"timeout": "timed_out", "cancelled": "cancelled"},
   "x-opt-in": {
     "event_kinds": {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},
@@ -424,7 +424,7 @@
       ],
       "properties": {
         "auth_source": {"$ref": "#/$defs/auth_source"},
-        "compact_message": {"type": "string", "maxLength": 4096, "description": "The CLI's own sentence for a compaction that failed, only for a run with compact. It can quote content. Without control characters, at most 4096 bytes."},
+        "compact_message": {"type": "string", "maxLength": 4096, "x-max-bytes": "compaction_message_bytes", "description": "The CLI's own sentence for a compaction that failed, only for a run with compact. It can quote content. Without control characters, at most 4096 bytes."},
         "usage_readings": {
           "description": "Verified readings for requested windows, session then weekly.",
           "type": "array", "x-unique": true, "x-unique-items": true, "minItems": 1, "maxItems": 2,
@@ -536,7 +536,8 @@
               "error": {
                 "type": "null"
               }
-            }
+            },
+            "not": {"required": ["compact_message"]}
           },
           "else": {
             "not": {"anyOf": [{"required": ["structured_output"]}, {"required": ["artifacts"]}]},

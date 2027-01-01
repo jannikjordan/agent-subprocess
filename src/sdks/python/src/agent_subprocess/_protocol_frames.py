@@ -356,7 +356,7 @@ RUN_FINISHED = {
         _is_object,
         inner={
             'auth_source': Field(_one_of('subscription', 'api_key'), required=False, unique=True),
-            'compact_message': Field(_text(0, 4096), required=False),
+            'compact_message': Field(_content(4096), required=False),
             'usage_readings': Field(
                 _array(least=1, most=2),
                 required=False,
