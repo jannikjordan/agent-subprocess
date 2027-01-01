@@ -18,6 +18,7 @@ from _policy_cells import load_generator
 _load = load_generator().load
 _COMMON = _load("common")
 _CONTENT_BYTES = _COMMON["x-limits"]["content_bytes"]
+_COMPACTION_BYTES = _COMMON["x-limits"]["compaction_message_bytes"]
 _INSTALL = _load("install-cli")["$defs"]
 _WIRE_ID = re.compile(_COMMON["$defs"]["wire_id"]["pattern"])
 _COUNTS = _COMMON["$defs"]["run_usage"]["properties"]
@@ -88,6 +89,10 @@ EXCEPTIONS = [
     *_all("x-max-bytes: a byte limit that the schema does not state", "session_event",
           "data.text data.action.command data.action.changes.*.diff data.action.plan data.action.rule.text data.entries.*.text data.result data.task",
           _too_long, lambda value, _: "x"),
+    # Only the sentence of a compaction: its data alone names a trigger.
+    Allowed("x-max-bytes: a byte limit that the schema does not state", "session_event", "data.message",
+            lambda value, parent: "trigger" in parent and isinstance(value, str)
+            and len(value.encode("utf-8")) > _COMPACTION_BYTES, lambda value, _: "x"),
     Allowed("x-integer whole: at most the unsigned 64-bit maximum", "finished", "providers.*.models.*.context_window",
             lambda value, _: isinstance(value, int) and value >= 2**64, lambda value, _: 1, None),
     Allowed("x-names: a feature some registry knows", "status", "features.*.name",
