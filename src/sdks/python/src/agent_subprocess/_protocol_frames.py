@@ -936,8 +936,8 @@ SELF_TEST_FINISHED = {
                 },
                 unique=True,
             ),
-            'planned_prompts': Field(_whole(0), unique=True),
-            'sent_prompts': Field(_whole(0), unique=True),
+            'planned_prompts': Field(_whole(0, 2147483647), unique=True),
+            'sent_prompts': Field(_whole(0, 2147483647), unique=True),
             'results': Field(
                 _is_list,
                 inner=(

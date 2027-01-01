@@ -615,8 +615,8 @@ internal static class Frames
             [
                 new Rule("if", new Rule("member", "status", new Rule("in", "unfit", "unproven")), new Rule("requires", "code", "message"), new Rule("all")),
             ]), Unique: true),
-            ["planned_prompts"] = new(new("whole", 0m, null), Unique: true),
-            ["sent_prompts"] = new(new("whole", 0m, null), Unique: true),
+            ["planned_prompts"] = new(new("whole", 0m, 2147483647m), Unique: true),
+            ["sent_prompts"] = new(new("whole", 0m, 2147483647m), Unique: true),
             ["results"] = new(new("is_list"), Inner: new Items(new Table(new Dictionary<string, Field>
             {
                 ["feature"] = new(new("one_of", "prompt_only", "output_schema", "persistent", "app_tools", "image_input"), Unique: true),

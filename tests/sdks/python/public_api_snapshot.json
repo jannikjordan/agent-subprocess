@@ -144,12 +144,12 @@
     },
     "SelfTestReport": {
       "kind": "class",
-      "doc": "A snapshot of one host and account.\n\n`planned_prompts` is what the features need and `sent_prompts` what the core\nwas about to write to the CLI. The CLI can turn one prompt into more\nrequests to the model. `outcome` is `error` when the test did not run to\nits end, and `error` says why.",
+      "doc": "A snapshot of one host and account.\n\n`planned_prompts` is what the features need and `sent_prompts` how many the\ncore began to write to the CLI, `None` when no result says so. The CLI can\nturn one prompt into more requests to the model. `outcome` is `error` when\nthe test did not run to its end, and `error` says why.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], outcome: str, results: tuple[agent_subprocess.SelfTestResult, ...] = (), planned_prompts: int = 0, sent_prompts: int = 0, local_only: bool = False, system: str | None = None, version: str | None = None, model: str | None = None, check: agent_subprocess.VersionCheck | None = None, error: agent_subprocess.RunError | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, results: tuple[agent_subprocess.SelfTestResult, ...] = (), planned_prompts: int = 0, sent_prompts: int | None = None, local_only: bool = False, system: str | None = None, version: str | None = None, model: str | None = None, check: agent_subprocess.VersionCheck | None = None, error: agent_subprocess.RunError | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -181,8 +181,8 @@
           },
           {
             "name": "sent_prompts",
-            "type": "int",
-            "default": "0",
+            "type": "int | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           },
