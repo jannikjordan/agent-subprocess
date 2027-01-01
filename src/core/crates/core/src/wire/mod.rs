@@ -1,7 +1,7 @@
 //! The wire protocol between an SDK and the core: frames in, events out.
 
 mod events;
-mod fields;
+pub(crate) mod fields;
 mod frames;
 mod members;
 mod output;

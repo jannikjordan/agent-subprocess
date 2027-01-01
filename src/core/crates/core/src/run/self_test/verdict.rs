@@ -25,14 +25,15 @@ pub(super) struct Finding {
 
 const NOT_AVAILABLE: &str = "not_available";
 
-/// The codes of a run that show a defect of the CLI or of its answer.
-const BROKEN: [&str; 4] = ["protocol_error", "output_invalid", "unsupported_setting", "session_not_found"];
+/// The codes that only a wrong answer of the CLI gives. Every other defect
+/// is marked on the failure where it is established.
+const BROKEN: [&str; 2] = ["output_invalid", "session_not_found"];
 
 /// The codes after which another prompt would only meet the same answer.
-const ENDING: [&str; 12] = [
+const ENDING: [&str; 13] = [
     "quota_exceeded", "credit_exhausted", "auth_required", "subscription_required", "auth_check_failed",
     "auth_mismatch", "credentials_refused", "cancelled", "timeout", "cli_missing", "local_only_required",
-    "policy_invalid",
+    "policy_invalid", "cli_changed",
 ];
 
 impl Finding {
@@ -54,6 +55,10 @@ impl Finding {
 
     pub(super) fn not_available() -> Self {
         Self::not_tested(NOT_AVAILABLE, "This library version has no test for the feature.")
+    }
+
+    pub(super) fn is_works(&self) -> bool {
+        self.status == Status::Works
     }
 
     pub(super) fn is_not_available(&self) -> bool {
@@ -78,9 +83,7 @@ pub(super) fn failure_of(turn: &Turn) -> Option<Finding> {
     let error = turn.result.error.as_ref()?;
     let code = error["code"].as_str().unwrap_or("core_error");
     let message = error["message"].as_str().unwrap_or_default();
-    // A refused tool names itself. Any other refused permission is the host's.
-    let refused_tool = code == "permission_denied" && error.get("tool").is_some();
-    Some(if turn.defect || refused_tool || BROKEN.contains(&code) {
+    Some(if turn.defect || BROKEN.contains(&code) {
         Finding::broken(code, message)
     } else {
         Finding::not_tested(code, message)
@@ -111,10 +114,22 @@ pub(super) fn closed(turn: &Turn, secret: &str, provider: Provider, local_only: 
     Finding::works()
 }
 
-/// Whether the resumed chat knows the word of the first turn.
-pub(super) fn remembered(turn: &Turn, word: &str) -> Finding {
+/// A turn that names no chat gives nothing to judge a resume by.
+pub(super) fn no_session() -> Finding {
+    Finding::not_tested("no_session_id", "The CLI named no chat.")
+}
+
+/// Whether the resumed chat is that of the first turn and knows its word.
+pub(super) fn remembered(turn: &Turn, session: &str, word: &str) -> Finding {
     if let Some(finding) = failure_of(turn) {
         return finding;
+    }
+    match turn.result.native_session_id.as_deref() {
+        None => return no_session(),
+        Some(resumed) if resumed != session => {
+            return Finding::broken("other_session", "The resumed run continued another chat.");
+        }
+        Some(_) => {}
     }
     let text = turn.result.text.as_deref().unwrap_or_default().to_ascii_lowercase();
     if text.contains(word) {
@@ -153,6 +168,12 @@ mod tests {
             let found = closed(&answered(provider), "secret", provider, local_only);
             assert_eq!(found.status, expected, "{provider:?} {local_only}");
         }
+    }
+
+    /// A changed account contradicts the proof as well.
+    #[test]
+    fn a_contradicted_proof_alone_is_no_defect() {
+        assert!(!Failure::new("auth_mismatch", "changed").contradicting().shows_a_defect());
     }
 
     #[test]

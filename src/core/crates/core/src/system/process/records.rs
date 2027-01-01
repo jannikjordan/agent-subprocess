@@ -3,7 +3,7 @@
 use crate::base::failure::{Error, Failure, Result};
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
@@ -148,11 +148,33 @@ impl<R: AsyncRead + Unpin> AsyncRead for CompletionRead<R> {
     }
 }
 
+/// Whether the bytes of the prompt were about to reach the CLI.
+#[derive(Clone)]
+pub(crate) struct PromptWrite {
+    pub(crate) sent: Arc<AtomicBool>,
+    /// The process gets the prompt as its whole input, not as a held frame.
+    pub(crate) whole_input: bool,
+}
+
+tokio::task_local! {
+    pub(crate) static PROMPT_WRITE: PromptWrite;
+}
+
+/// Note a write of the prompt: the one place for both routes.
+fn writing_prompt(as_input: bool) {
+    let _ = PROMPT_WRITE.try_with(|prompt| {
+        if !as_input || prompt.whole_input {
+            prompt.sent.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
 pub(super) async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) -> Result<()> {
     let Some(mut stdin) = stdin else { return Ok(()) };
     while let Some(input) = receiver.recv().await {
         match input {
             Input::Data(data) => {
+                writing_prompt(true);
                 // A startup failure may close stdin before the CLI reports its cause.
                 if stdin.write_all(&data).await.is_err() || stdin.flush().await.is_err() {
                     break;
@@ -196,6 +218,7 @@ pub(super) async fn write_guarded(
         while offset < end {
             let count = std::future::poll_fn(|cx| {
                 gate()?;
+                writing_prompt(false);
                 Pin::new(&mut *stdin).poll_write(cx, &frame[offset..end]).map_err(Error::from)
             }).await?;
             if count == 0 || (end == frame.len() && count != end - offset) {
@@ -352,5 +375,55 @@ pub(super) async fn read_stderr(
         if let Some(progress) = progress {
             progress.mark();
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_write_tests {
+    use super::*;
+
+    async fn sent(whole_input: bool, work: impl Future<Output = ()>) -> bool {
+        let prompt = PromptWrite { sent: Arc::default(), whole_input };
+        let sent = Arc::clone(&prompt.sent);
+        PROMPT_WRITE.scope(prompt, work).await;
+        sent.load(Ordering::SeqCst)
+    }
+
+    async fn held(open: bool) {
+        let mut gate = move || if open { Ok(()) } else { Err(Failure::cancelled()) };
+        let _ = write_guarded(&mut tokio::io::sink(), b"{}\n", &mut gate).await;
+    }
+
+    #[tokio::test]
+    async fn a_held_prompt_counts_once_its_gate_lets_it_be_written() {
+        assert!(!sent(false, held(false)).await, "stopped between admission and writing");
+        assert!(sent(false, held(true)).await);
+    }
+
+    #[tokio::test]
+    async fn the_input_counts_only_where_it_is_the_prompt() {
+        assert!(!sent(false, async { writing_prompt(true) }).await, "the handshake of a held run");
+        assert!(sent(true, async { writing_prompt(true) }).await);
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_does_not_start_was_sent_nothing() {
+        crate::system::process::start_test_spawner();
+        let folder = std::env::temp_dir();
+        let argv = [folder.join("no-such-cli").into_os_string()];
+        let (_handle, stop) = crate::system::process::stop_channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = sent(true, async {
+            let invocation = crate::system::process::Invocation {
+                argv: &argv, cwd: &folder, input: b"prompt".to_vec(), interactive: false,
+                records: RecordMode::Json, label: "run",
+            };
+            let gate = crate::system::process::StartGate::off();
+            let mut record = |_: &[u8]| Ok(Reply::Nothing);
+            let run = crate::system::process::run_child((invocation, gate), &mut record, &stop, deadline, None);
+            assert!(run.await.is_err());
+        })
+        .await;
+        assert!(!started);
     }
 }

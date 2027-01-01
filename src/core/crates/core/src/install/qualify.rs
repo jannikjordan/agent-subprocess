@@ -15,6 +15,7 @@ use crate::system::process::Stop;
 use serde::Serialize;
 use std::io;
 use std::path::{Path, PathBuf};
+use crate::system::platform::TemporaryDirectory;
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -32,7 +33,7 @@ const UNCLAIMED: &str = "The account folder of the proof was not claimed.";
 /// The limit of `message` in the result schemas.
 const MAX_MESSAGE: usize = 256;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Check {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,6 +60,15 @@ impl Check {
         Self::new(Status::Unproven, failure.code, failure.message.clone())
     }
 
+    /// A CLI that names no version the library knows is never `ok`.
+    pub(crate) fn without_a_version(self) -> Self {
+        if !matches!(self.status, Status::Ok) {
+            return self;
+        }
+        let message = "The CLI named no version the library knows.";
+        Self::new(Status::Unproven, "provider_error", message)
+    }
+
     /// The launcher is gone or reaches no file.
     pub(crate) fn gone() -> Self {
         Self::new(Status::Unfit, "cli_missing", "The update left no executable behind.")
@@ -74,6 +84,16 @@ impl Check {
     pub(crate) fn no_start() -> Self {
         let message = "The new version did not start or reported no version.";
         Self::new(Status::Unfit, "provider_error", message)
+    }
+}
+
+/// Remove a private folder of a check and see that it is gone.
+pub(crate) fn remove_folder(folder: TemporaryDirectory) -> Result<(), Failure> {
+    let path = folder.path().to_owned();
+    drop(folder);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Failure::new("core_error", "The probe folder could not be removed.")),
     }
 }
 
@@ -144,15 +164,7 @@ pub(crate) async fn fits(
         Ok::<_, Error>(None)
     };
     let outcome = probed.await.map_err(Error::into_failure);
-    let removed = bounded("qualify-removal", stop, deadline, move || {
-        let path = folder.path().to_owned();
-        drop(folder);
-        match path.symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            _ => Err(Failure::new("core_error", "The probe folder could not be removed.")),
-        }
-    })
-    .await;
+    let removed = bounded("qualify-removal", stop, deadline, move || remove_folder(folder)).await;
     // A removal that failed takes an `ok` away and nothing that was found.
     let outcome = match outcome {
         Ok(None) => removed.map(|()| None),

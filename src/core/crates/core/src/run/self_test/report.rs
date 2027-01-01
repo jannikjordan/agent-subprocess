@@ -69,6 +69,15 @@ impl Report {
         }
     }
 
+    /// What ran cannot be vouched for: no row stays `works`.
+    pub(super) fn unverified(&mut self, failure: &Failure) {
+        for row in &mut self.results {
+            if row.finding.is_works() {
+                row.finding = Finding::not_tested(failure.code, &failure.message);
+            }
+        }
+    }
+
     /// The test as a whole did not run to its end. A row that has a finding keeps it.
     pub(super) fn fail(&mut self, failure: &Failure) {
         self.outcome = "error";

@@ -13,7 +13,8 @@ async def works(model: str) -> bool:
     # Ask your user here: each planned prompt costs usage of the plan.
     report = await client.self_test(
         "claude", features=features, max_prompts=plan.planned_prompts, model=model)
-    return all(row.status == "works" for row in report.results)
+    passed = {row.feature for row in report.results if row.status == "works"}
+    return report.outcome == "tested" and passed >= set(features)
 ```
 
 `max_prompts=0` sends nothing. It gives the plan and the check of the installed
@@ -43,9 +44,9 @@ CLI without a prompt.
 
 | `SelfTestReport` field | Meaning |
 | --- | --- |
-| `results` | One row per feature, with `feature`, `status`, `code` and `message` |
+| `results` | One row per asked feature, also when refused, with `feature`, `status`, `code` and `message` |
 | `planned_prompts` | What the features need |
-| `sent_prompts` | Prompts the library was about to write to the CLI |
+| `sent_prompts` | Prompts the library began to write to the CLI. `None` when no result says so |
 | `outcome`, `error` | `error` when the test did not run to its end |
 | `provider`, `version`, `system`, `model`, `local_only` | What was tested |
 | `check` | The [check without a prompt](installers.md#check-of-the-new-version). `None` for an `executable` with extra arguments |
@@ -64,12 +65,21 @@ is sent. No prompt is sent twice.
 | --- | --- |
 | `file_read`, `tool_offered` | The closed run was not closed |
 | `no_tool_list` | The CLI names no tools, so closure is not shown. Codex outside [local calls only](local-only.md) |
-| `not_remembered`, `no_session_id` | The chat could not be continued |
+| `not_remembered`, `other_session` | The resumed chat did not know the word, or was another one |
+| `no_session_id` | The CLI named no chat |
+| `cli_changed` | The CLI file changed during the test, so nothing more was sent |
 | `max_prompts_too_low` | Nothing was sent |
 | `not_available` | This library version has no test |
 
 Other codes are [error codes](errors.md) of the run. A setting that is not offered
 here, such as a resume in some setups, gives `not_tested` and costs no prompt.
+
+Every prompt uses the CLI that was selected and checked first. A feature that
+only another installed version offers is `not_tested`.
+
+`broken` needs proof from the CLI itself: a tool it offered or used, a record that
+is none, a wrong answer or another chat. Missing proof, a lost connection or
+unreadable help give `not_tested`.
 
 ## Local calls only
 

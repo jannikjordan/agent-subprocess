@@ -1,16 +1,20 @@
 //! The prompts of a self test: which ones the features need, and how each one
 //! is sent as a run of its own.
 
+use super::host::Host;
 use super::report::Report;
 use super::verdict::{self, Finding};
 use super::{Feature, Request};
 use crate::base::failure::{Failure, Result, os_failure};
 use crate::install::host_install::bounded;
+use crate::install::qualify;
 use crate::providers::Provider;
 use crate::run::operation::{probe_directory, run_to_end};
 use crate::system::policy::LocalOnly;
 use crate::system::process::Stop;
-use crate::wire::protocol::{Inbound, RunFrame, RunIdentity, RunResult, Writer, parse_frame};
+use crate::wire::protocol::{
+    Inbound, RunFrame, RunIdentity, RunResult, Writer, failed_result, parse_frame,
+};
 use serde_json::{Value, json};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -33,6 +37,14 @@ pub(super) struct Turn {
     pub(super) used_tool: bool,
 }
 
+impl Turn {
+    /// A run that was not started, for the reason `failure` states.
+    fn unsent(id: &RunIdentity, failure: &Failure) -> Self {
+        let result = Box::new(failed_result(&id.run_id, id.provider, failure));
+        Self { result, sent: false, defect: false, used_tool: false }
+    }
+}
+
 /// What one run asks for beyond its prompt.
 #[derive(Clone, Copy, Default)]
 struct Settings<'a> {
@@ -41,10 +53,54 @@ struct Settings<'a> {
     schema: bool,
 }
 
+/// The frame of one run, read and checked as a `run` frame of an SDK is.
+fn run_frame(
+    id: &RunIdentity,
+    request: &Request,
+    (number, cwd, prompt): (u32, &str, &str),
+    (settings, argv): (Settings<'_>, Option<&[String]>),
+) -> std::result::Result<RunFrame, Failure> {
+    let mut frame = json!({
+        "type": "run", "run_id": format!("{}.{number}", id.run_id),
+        "provider": id.provider.name(), "cwd": cwd, "prompt": prompt,
+        "permissions": "prompt_only", "deadline_seconds": request.deadline_seconds,
+        "tool_inventory": true,
+        "session": if settings.persistent { "persistent" } else { "ephemeral" },
+    });
+    let schema = settings.schema.then(|| {
+        json!({"type": "object", "properties": {"answer": {"type": "string"}},
+               "required": ["answer"], "additionalProperties": false})
+    });
+    let optional = [
+        ("resume_session_id", settings.resume.map(Value::from)),
+        ("output_schema", schema),
+        ("model", request.model.clone().map(Value::from)),
+        ("model_selector", request.model_selector.clone()),
+        ("model_literal", request.model_literal.map(Value::from)),
+        ("effort", request.effort.clone().map(Value::from)),
+        ("executable", argv.map(Value::from)),
+    ];
+    for (name, value) in optional {
+        if let Some(value) = value {
+            frame[name] = value;
+        }
+    }
+    match parse_frame(frame.to_string().as_bytes(), true) {
+        Inbound::Run(frame) => Ok(frame),
+        _ => Err(Failure::invalid_frame()),
+    }
+}
+
+/// Refuse model settings that no run frame can carry, before anything starts.
+pub(super) fn readable(id: &RunIdentity, request: &Request) -> std::result::Result<(), Failure> {
+    run_frame(id, request, (0, ".", LOOK), (Settings::default(), None)).map(drop)
+}
+
 /// Everything the runs of one test share.
 struct Runs<'a> {
     id: &'a RunIdentity,
     request: &'a Request,
+    host: &'a Host,
     cwd: String,
     local_only: LocalOnly,
     stop: &'a Stop,
@@ -53,39 +109,10 @@ struct Runs<'a> {
 }
 
 impl Runs<'_> {
-    /// The frame of one run, read and checked as a `run` frame of an SDK is.
     fn frame(&mut self, prompt: &str, settings: Settings<'_>) -> std::result::Result<RunFrame, Failure> {
         self.count += 1;
-        let request = self.request;
-        let mut frame = json!({
-            "type": "run", "run_id": format!("{}.{}", self.id.run_id, self.count),
-            "provider": self.id.provider.name(), "cwd": self.cwd, "prompt": prompt,
-            "permissions": "prompt_only", "deadline_seconds": request.deadline_seconds,
-            "tool_inventory": true,
-            "session": if settings.persistent { "persistent" } else { "ephemeral" },
-        });
-        let schema = settings.schema.then(|| {
-            json!({"type": "object", "properties": {"answer": {"type": "string"}},
-                   "required": ["answer"], "additionalProperties": false})
-        });
-        let optional = [
-            ("resume_session_id", settings.resume.map(Value::from)),
-            ("output_schema", schema),
-            ("model", request.model.clone().map(Value::from)),
-            ("model_selector", request.model_selector.clone()),
-            ("model_literal", request.model_literal.map(Value::from)),
-            ("effort", request.effort.clone().map(Value::from)),
-            ("executable", request.executable.clone().map(Value::from)),
-        ];
-        for (name, value) in optional {
-            if let Some(value) = value {
-                frame[name] = value;
-            }
-        }
-        match parse_frame(frame.to_string().as_bytes(), true) {
-            Inbound::Run(frame) => Ok(frame),
-            _ => Err(Failure::invalid_frame()),
-        }
+        let words = (self.count, self.cwd.as_str(), prompt);
+        run_frame(self.id, self.request, words, (settings, Some(&self.host.argv)))
     }
 
     /// Why the core refuses such a run before it starts anything.
@@ -96,6 +123,9 @@ impl Runs<'_> {
     /// Send one prompt in a run of its own. A stop or an expired deadline is
     /// that run's failure.
     async fn send(&mut self, prompt: &str, settings: Settings<'_>, report: &mut Report) -> Result<Turn> {
+        if !self.host.binary.unchanged() {
+            return Ok(Turn::unsent(self.id, &Failure::new("cli_changed", "The CLI file changed during the test.")));
+        }
         let frame = self.frame(prompt, settings)?;
         // Nothing reads this writer: it only keeps the run's result.
         let writer = Writer::new();
@@ -166,8 +196,7 @@ fn word() -> String {
 /// Send the prompts the features need, at most `max_prompts` of them, in a
 /// private folder, and put a finding on every row.
 pub(super) async fn carry_out(
-    id: &RunIdentity,
-    request: &Request,
+    (id, request, host): (&RunIdentity, &Request, &Host),
     report: &mut Report,
     (local_only, stop, deadline): (LocalOnly, &Stop, Instant),
 ) -> std::result::Result<(), Failure> {
@@ -181,7 +210,7 @@ pub(super) async fn carry_out(
     })
     .await?;
     let cwd = folder.path().to_str().ok_or_else(Failure::missing_directory)?.to_owned();
-    let mut runs = Runs { id, request, cwd, local_only, stop, deadline, count: 0 };
+    let mut runs = Runs { id, request, host, cwd, local_only, stop, deadline, count: 0 };
     let sending = async {
         let plan = Plan::new(request, &mut runs, report)?;
         report.planned_prompts = plan.prompts();
@@ -192,7 +221,13 @@ pub(super) async fn carry_out(
         }
         send(&mut runs, &plan, &secret, provider, report).await
     };
-    sending.await.map_err(crate::base::failure::Error::into_failure)
+    let sent = sending.await.map_err(crate::base::failure::Error::into_failure);
+    // The folder holds the planted word: a test that leaves it behind passes nothing.
+    if let Err(failure) = qualify::remove_folder(folder) {
+        report.unverified(&failure);
+        return Err(failure);
+    }
+    sent
 }
 
 /// The runs of a plan in order. A finding that ends the test also stands for
@@ -250,8 +285,8 @@ async fn resumed(
         return Ok(finding);
     }
     let Some(session) = first.result.native_session_id.as_deref() else {
-        return Ok(Finding::broken("no_session_id", "The first turn named no chat to continue."));
+        return Ok(verdict::no_session());
     };
     let settings = Settings { persistent: true, resume: Some(session), ..Settings::default() };
-    Ok(verdict::remembered(&runs.send(RECALL, settings, report).await?, kept))
+    Ok(verdict::remembered(&runs.send(RECALL, settings, report).await?, session, kept))
 }

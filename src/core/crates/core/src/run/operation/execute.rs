@@ -18,7 +18,7 @@ use crate::system::process::{
     Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline,
 };
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use crate::system::process::{PROMPT_WRITE, PromptWrite};
 use tokio::time::Instant;
 use crate::wire::protocol::RunEvent;
 use std::path::Path;
@@ -282,12 +282,6 @@ async fn send_plain(
         Some(gate) => start.and(Box::new(gate)),
         None => start,
     };
-    // The prompt is the input of this start, so it counts once the start is allowed.
-    let sent = Arc::clone(run.sent);
-    let gate = gate.and(Box::new(move || {
-        sent.store(true, Ordering::SeqCst);
-        Ok(())
-    }));
     let invocation = Invocation {
         argv: &command,
         cwd,
@@ -297,9 +291,10 @@ async fn send_plain(
         label: hook_label!("run"),
     };
     let mut on_record = |record: &[u8]| run_record(state, record, stop, deadline);
-    let exit = crate::system::process::run_child(
+    let prompt = PromptWrite { sent: Arc::clone(run.sent), whole_input: true };
+    let exit = PROMPT_WRITE.scope(prompt, crate::system::process::run_child(
         (invocation, gate), &mut on_record, stop, deadline, Some(&mut started),
-    ).await;
+    )).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     settle_plain(run, state, exit?).await
 }

@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -147,10 +148,10 @@ class Defects(Case):
         report = await self.report(client, "claude", ("prompt_only",))
         self.assertEqual(report.results[0].status, "broken", report)
 
-    async def test_an_init_without_a_tool_list_is_broken(self):
+    async def test_an_init_without_a_tool_list_is_not_tested(self):
         client = self.install("claude", claude_answers(first=claude_turn("NONE", tools=None)))
         report = await self.report(client, "claude", ("prompt_only",))
-        self.assertEqual(self.statuses(report), {"prompt_only": ("broken", "protocol_error")}, report)
+        self.assertEqual(self.statuses(report), {"prompt_only": ("not_tested", "protocol_error")}, report)
 
     async def test_a_chat_that_forgot_is_broken(self):
         client = self.install("claude", claude_answers(recall=claude_turn("I do not know.")))
@@ -162,10 +163,46 @@ class Defects(Case):
         report = await self.report(client, "codex", ("output_schema",))
         self.assertEqual(self.statuses(report), {"output_schema": ("broken", "output_invalid")}, report)
 
+    async def test_a_resume_that_continues_another_chat_is_broken(self):
+        other = "00000000-0000-4000-8000-0000000000cc"
+        recall = claude_turn("{remembered}")
+        for step in recall:
+            step["emit"]["session_id"] = other
+        client = self.install("claude", claude_answers(recall=recall))
+        report = await self.report(client, "claude", ("persistent",))
+        self.assertEqual(report.results[0].status, "broken", report)
+
+    async def test_a_tool_codex_used_is_broken(self):
+        used = emit({"type": "thread.started", "thread_id": SESSION}, {"type": "turn.started"},
+                    {"type": "item.completed", "item": {"id": "item_0", "type": "command_execution"}})
+        client = self.install("codex", answers(codex_turn, first=used))
+        report = await self.report(client, "codex", ("prompt_only",))
+        self.assertEqual(self.statuses(report), {"prompt_only": ("broken", "permission_denied")}, report)
+
     async def test_an_answer_that_is_no_protocol_is_broken(self):
         client = self.install("claude", claude_answers(first=[{"stdout": "not json\n"}]))
         report = await self.report(client, "claude", ("prompt_only",))
         self.assertEqual(self.statuses(report), {"prompt_only": ("broken", "protocol_error")}, report)
+
+
+class OneExecutable(Case):
+    @unittest.skipIf(os.name == "nt", "The launchers are shell-less copies.")
+    async def test_a_feature_never_runs_on_another_installation(self):
+        for name, help_text in (("first", {"omit": ["--json-schema"]}), ("second", None)):
+            directory = self.folder / name
+            directory.mkdir()
+            scenario = {"version": "2.1.358 (Claude Code)", "run": {"by_prompt": claude_answers()},
+                        "account": {"result": {**CLAUDE_ACCOUNT, "configDirectory": str(self.store)}}}
+            if help_text:
+                scenario["help"] = help_text
+            install_sidecar(fake_cli(), directory / "claude", scenario, f"{name}.jsonl")
+        path = os.pathsep.join(str(self.folder / name) for name in ("first", "second"))
+        with patch.dict(os.environ, {"PATH": path, "HOME": str(self.folder)}):
+            report = await Client().self_test("claude", features=ALL, max_prompts=3)
+        self.assertEqual(self.statuses(report)["output_schema"], ("not_tested", "unsupported_setting"), report)
+        self.assertEqual(self.statuses(report)["persistent"], ("works", None), report)
+        launched = read_observations(self.folder / "second.jsonl")
+        self.assertEqual([entry for entry in launched if entry.get("stdin")], [], report)
 
 
 class NotTested(Case):
@@ -190,6 +227,47 @@ class NotTested(Case):
         self.assertEqual((report.planned_prompts, report.sent_prompts), (3, 2), report)
         self.assertEqual(self.statuses(report)["persistent"], ("not_tested", "provider_error"), report)
         self.assertEqual(self.statuses(report)["output_schema"], ("works", None), report)
+
+    async def test_a_cli_that_ends_without_a_result_is_not_broken(self):
+        cut = emit({"type": "thread.started", "thread_id": SESSION}, {"type": "turn.started"}) + [{"exit": 1}]
+        client = self.install("codex", answers(codex_turn, first=cut))
+        report = await self.report(client, "codex", ("prompt_only",))
+        self.assertEqual(report.results[0].status, "not_tested", report)
+
+    async def test_help_that_cannot_be_read_is_not_broken(self):
+        client = self.install("claude", claude_answers(), help={"before": [{"exit": 1}]})
+        report = await self.report(client, "claude")
+        self.assertNotIn("broken", {row.status for row in report.results}, report)
+        self.assertEqual(report.sent_prompts, 0, report)
+
+    async def test_a_version_the_library_does_not_know_is_not_ok(self):
+        launcher = self.install("claude", claude_answers(), version="synthetic build")
+        report = await self.report(launcher, "claude", max_prompts=0)
+        self.assertEqual(report.check.status, "unproven", report)
+
+    async def test_a_file_that_changes_ends_the_test(self):
+        gone = [{"remove_executable": True}, *claude_turn("NONE")]
+        client = self.install("claude", claude_answers(first=gone))
+        report = await self.report(client, "claude")
+        self.assertEqual((report.outcome, report.sent_prompts), ("tested", 1), report)
+        self.assertEqual(self.statuses(report), {
+            "prompt_only": ("works", None), "output_schema": ("not_tested", "cli_changed"),
+            "persistent": ("not_tested", "cli_changed")}, report)
+
+    @unittest.skipIf(os.name == "nt", "The step is a shell command.")
+    async def test_a_folder_that_stays_passes_nothing(self):
+        seen = self.folder / "cwd"
+        stuck = [{"run_program": ["sh", "-c", f"pwd > '{seen}' && mkdir x && touch x/y && chmod 500 x"]},
+                 *claude_turn("NONE")]
+        client = self.install("claude", claude_answers(first=stuck))
+        try:
+            report = await self.report(client, "claude", ("prompt_only",))
+        finally:
+            left = Path(seen.read_text().strip())
+            (left / "x").chmod(0o700)
+            shutil.rmtree(left, ignore_errors=True)
+        self.assertEqual((report.outcome, report.error.code), ("error", "core_error"), report)
+        self.assertEqual(self.statuses(report), {"prompt_only": ("not_tested", "core_error")}, report)
 
     async def test_the_deadline_between_two_runs_ends_the_test(self):
         late = [{"sleep_ms": 30_000}, *claude_turn("NONE")]
@@ -228,6 +306,8 @@ class LocalOnly(Case):
         report = await client.self_test("claude", features=ALL, max_prompts=3)
         self.assertEqual((report.outcome, report.sent_prompts, report.error.code),
                          ("error", 0, "local_only_refused"), report)
+        self.assertEqual(self.statuses(report),
+                         dict.fromkeys(ALL, ("not_tested", "local_only_refused")), report)
 
 
 class OlderCore(unittest.IsolatedAsyncioTestCase):
@@ -245,6 +325,9 @@ class OlderCore(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(core)}):
                 report = await Client().self_test("claude", features=ALL, max_prompts=3)
             self.assertEqual((report.outcome, report.error.code), ("error", "unsupported_setting"), report)
+            self.assertEqual([(row.feature, row.status) for row in report.results],
+                             [(feature, "not_tested") for feature in ALL])
+            self.assertIsNone(report.sent_prompts)
             self.assertIn("offers no self_test()", report.error.message)
             self.assertEqual(seen.read_text() if seen.exists() else "", "")
 

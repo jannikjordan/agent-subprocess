@@ -87,13 +87,14 @@ impl Decoder {
         reason: &'static str,
     ) -> Failure {
         if self.closed && !self.native_web_search {
-            return refused("This Claude run", message.trim_end_matches('.')).contradicting();
+            return refused("This Claude run", message.trim_end_matches('.')).contradicting().defect();
         }
         if !self.native_web_search {
-            return Failure::new("permission_denied", message).offering_a_tool();
+            return Failure::new("permission_denied", message).defect();
         }
         let tool = tool_label(name);
-        Failure::new("permission_denied", format!("{message} Tool: {tool}.")).with_native_tool(
+        let failure = Failure::new("permission_denied", format!("{message} Tool: {tool}.")).defect();
+        failure.with_native_tool(
             tool,
             reason,
             "Review the CLI's effective tools and permissions before retrying.",

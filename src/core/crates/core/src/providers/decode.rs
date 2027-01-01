@@ -144,7 +144,7 @@ fn tool_label(name: Option<&str>) -> &str {
 }
 
 fn invalid_record() -> Failure {
-    Failure::protocol("The CLI sent an invalid event record.")
+    Failure::protocol("The CLI sent an invalid event record.").defect()
 }
 
 fn claude_turn_failed() -> Failure {

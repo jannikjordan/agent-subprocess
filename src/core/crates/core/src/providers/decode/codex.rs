@@ -17,6 +17,7 @@ pub(crate) fn foreign_tool() -> Failure {
         "permission_denied",
         "Codex used a tool outside the requested profile.",
     )
+    .defect()
 }
 
 impl Decoder {

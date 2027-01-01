@@ -32,17 +32,17 @@ class SelfTestResult:
 class SelfTestReport:
     """A snapshot of one host and account.
 
-    `planned_prompts` is what the features need and `sent_prompts` what the core
-    was about to write to the CLI. The CLI can turn one prompt into more
-    requests to the model. `outcome` is `error` when the test did not run to
-    its end, and `error` says why.
+    `planned_prompts` is what the features need and `sent_prompts` how many the
+    core began to write to the CLI, `None` when no result says so. The CLI can
+    turn one prompt into more requests to the model. `outcome` is `error` when
+    the test did not run to its end, and `error` says why.
     """
 
     provider: Provider
     outcome: str
     results: tuple[SelfTestResult, ...] = ()
     planned_prompts: int = 0
-    sent_prompts: int = 0
+    sent_prompts: int | None = None
     local_only: bool = False
     system: str | None = None
     version: str | None = None
@@ -67,6 +67,10 @@ class SelfTestOperation(OperationFacts):
     operation_id: str = field(default_factory=lambda: uuid4().hex)
     greeted: bool = False
     terminal: bool = False
+
+    def __post_init__(self):
+        # Read once: the frame and a failed report both name them.
+        self.features = tuple(self.features)
 
     def frame(self, seconds: float) -> bytes:
         _provider(self.provider, launch=True)
@@ -100,4 +104,6 @@ class SelfTestOperation(OperationFacts):
         ))
 
     def failure(self, error: RunError) -> Finished:
-        return Finished(SelfTestReport(self.provider, "error", error=error))
+        rows = tuple(SelfTestResult(feature, "not_tested", error.code, error.message)
+                     for feature in dict.fromkeys(self.features))
+        return Finished(SelfTestReport(self.provider, "error", rows, error=error))

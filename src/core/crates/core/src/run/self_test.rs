@@ -7,14 +7,16 @@ mod turns;
 mod verdict;
 
 use crate::base::failure::Failure;
+use crate::wire::fields::{deadline, executable};
 use crate::rules::local_only::{Operation, Profile, Route};
 use crate::run::operation::{check_executable, deadline_after};
 use crate::system::policy::LocalOnly;
 use crate::system::process::Stop;
 use crate::wire::protocol::RunIdentity;
 use report::Report;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 /// The `hello` feature of the operation.
@@ -30,16 +32,62 @@ pub(crate) enum Feature {
     ImageInput,
 }
 
+/// The most features and prompts the schema allows.
+const MOST_FEATURES: usize = 16;
+const MOST_PROMPTS: u32 = i32::MAX as u32;
+
+/// A `self_test` frame within the limits of its schema: anything else does not
+/// deserialize, so nothing starts for it.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    #[serde(rename = "type")]
+    _kind: String,
+    #[serde(rename = "operation_id")]
+    _id: String,
+    #[serde(rename = "provider")]
+    _provider: String,
+    /// Read by the stdin reader, as is the next.
+    #[serde(default, rename = "local_only")]
+    _local_only: bool,
+    #[serde(default, rename = "require_local_only")]
+    _require_local_only: bool,
+    #[serde(deserialize_with = "feature_list")]
     features: Vec<Feature>,
+    #[serde(deserialize_with = "prompt_limit")]
     max_prompts: u32,
+    #[serde(deserialize_with = "seconds")]
     deadline_seconds: f64,
+    #[serde(default, deserialize_with = "launcher")]
     executable: Option<Vec<String>>,
     model: Option<String>,
     model_selector: Option<Value>,
     model_literal: Option<bool>,
     effort: Option<String>,
+}
+
+fn feature_list<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Feature>, D::Error> {
+    let features = Vec::deserialize(input)?;
+    within((1..=MOST_FEATURES).contains(&features.len()), features)
+}
+
+fn prompt_limit<'de, D: Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    let prompts = u32::deserialize(input)?;
+    within(prompts <= MOST_PROMPTS, prompts)
+}
+
+fn seconds<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    let frame = Map::from_iter([("deadline_seconds".to_owned(), Value::deserialize(input)?)]);
+    deadline(&frame).map_err(|()| D::Error::custom("deadline_seconds"))
+}
+
+fn launcher<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    let value = Value::deserialize(input)?;
+    executable(Some(&value)).map_err(|()| D::Error::custom("executable"))
+}
+
+fn within<T, E: Error>(holds: bool, value: T) -> Result<T, E> {
+    if holds { Ok(value) } else { Err(E::custom("outside the limits")) }
 }
 
 impl Request {
@@ -72,9 +120,10 @@ impl Feature {
     }
 }
 
-/// The report of a request that was refused before anything started.
-pub(crate) fn refused(id: &RunIdentity, failure: &Failure) -> Value {
-    let mut report = Report::new(id, LocalOnly::Off, None);
+/// The report of a request that was refused before anything started, with a
+/// row for every feature it asked for.
+pub(crate) fn refused(id: &RunIdentity, request: Option<&Request>, failure: &Failure) -> Value {
+    let mut report = Report::new(id, LocalOnly::Off, request);
     report.fail(failure);
     report.into_value()
 }
@@ -88,16 +137,17 @@ pub(crate) async fn run(
     local_only: LocalOnly,
 ) -> Value {
     let Some(request) = request else {
-        return refused(&id, &Failure::invalid_frame());
+        return refused(&id, None, &Failure::invalid_frame());
     };
     let mut report = Report::new(&id, local_only, Some(&request));
     let deadline = deadline_after(request.deadline_seconds, start);
     let tested = async {
         check_executable(request.executable.as_deref())?;
+        turns::readable(&id, &request)?;
         let host = host::look(id.provider, &request, local_only, stop, deadline).await?;
-        report.version = host.version;
-        report.check = host.check;
-        turns::carry_out(&id, &request, &mut report, (local_only, stop, deadline)).await
+        report.version.clone_from(&host.version);
+        report.check.clone_from(&host.check);
+        turns::carry_out((&id, &request, &host), &mut report, (local_only, stop, deadline)).await
     };
     if let Err(failure) = tested.await {
         report.fail(&failure);
@@ -108,17 +158,53 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::Provider;
     use serde_json::json;
+
+    fn frame(features: Value, more: Value) -> Value {
+        let mut frame = json!({"type": "self_test", "operation_id": "op", "provider": "claude",
+                               "features": features, "max_prompts": 3, "deadline_seconds": 1});
+        for (name, value) in more.as_object().unwrap() {
+            frame[name] = value.clone();
+        }
+        frame
+    }
+
+    #[test]
+    fn a_frame_outside_the_schema_does_not_deserialize() {
+        let one = || json!(["prompt_only"]);
+        for (features, more) in [
+            (json!([]), json!({})),
+            (json!(vec!["persistent"; 17]), json!({})),
+            (one(), json!({"max_prompts": 2_147_483_648_u32})),
+            (one(), json!({"deadline_seconds": 0})),
+            (one(), json!({"deadline_seconds": -1})),
+            (one(), json!({"executable": []})),
+            (one(), json!({"executable": [""]})),
+            (one(), json!({"executable": null})),
+            (one(), json!({"unknown": 1})),
+        ] {
+            let frame = frame(features, more);
+            assert!(serde_json::from_value::<Request>(frame.clone()).is_err(), "{frame}");
+        }
+        assert!(serde_json::from_value::<Request>(frame(one(), json!({}))).is_ok());
+    }
+
+    #[test]
+    fn a_model_setting_no_run_can_carry_is_refused_before_anything_starts() {
+        let id = RunIdentity { run_id: "op".to_owned(), provider: Provider::Claude };
+        for (more, readable) in [(json!({}), true), (json!({"model_selector": 5}), false)] {
+            let request: Request = serde_json::from_value(frame(json!(["prompt_only"]), more.clone())).unwrap();
+            assert_eq!(turns::readable(&id, &request).is_ok(), readable, "{more}");
+        }
+    }
 
     /// "Local calls only" is asked about the runs the test will make. No rule
     /// reads `output_schema` today, so only this holds the route to them.
     #[test]
     fn the_admitted_route_is_that_of_its_runs() {
         for (features, output_schema) in [(json!(["output_schema"]), true), (json!(["persistent"]), false)] {
-            let request: Request = serde_json::from_value(
-                json!({"features": features, "max_prompts": 3, "deadline_seconds": 1}),
-            )
-            .unwrap();
+            let request: Request = serde_json::from_value(frame(features, json!({}))).unwrap();
             let expected = Route { profile: Profile::PromptOnly, output_schema, ..Route::default() };
             let Operation::Run(route) = request.operation() else { panic!("not judged as a run") };
             assert_eq!(route, expected);
