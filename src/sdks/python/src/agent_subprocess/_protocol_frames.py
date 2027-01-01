@@ -1681,7 +1681,7 @@ SESSION_DATA = {
     'compaction': {
         'status': Field(_one_of('started', 'completed', 'failed', 'interrupted')),
         'trigger': Field(_optional(_one_of('requested', 'automatic'))),
-        'message': Field(_is_optional_str),
+        'message': Field(_optional(_content(4096))),
     },
 }
 COMMANDS_DONE = {

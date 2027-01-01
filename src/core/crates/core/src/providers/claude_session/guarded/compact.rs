@@ -5,6 +5,7 @@ use super::super::codec::prompt_match;
 use super::super::compaction_records::{Records, Requested, is_record, of_prompt};
 use crate::providers::session_events::prefix;
 use crate::rules::run_rules::COMPACTION_MESSAGE_BYTES;
+use crate::run::run_usage::claude_invocation;
 use serde_json::Value;
 
 pub(crate) struct Verdict {
@@ -34,7 +35,8 @@ impl Verdict {
     }
 
     pub(super) fn record(&mut self, frame: &Value, prompt: &str) {
-        if self.closed || frame["isReplay"] == true {
+        // A replay marker, however it is written, keeps a record from counting.
+        if self.closed || !frame.as_object().is_some_and(claude_invocation) {
             return;
         }
         if frame["type"] == "result" {
@@ -160,11 +162,16 @@ mod tests {
 
     #[test]
     fn a_replayed_record_proves_nothing() {
-        for at in 0..4 {
+        for (at, marker) in (0..4).flat_map(|at| {
+            [json!(true), json!("true"), json!(1), Value::Null].map(|marker| (at, marker))
+        }) {
             let mut frames = finished();
-            frames[at]["isReplay"] = json!(true);
-            assert!(!verdict(&frames).compacted(), "{at}");
+            frames[at]["isReplay"] = marker.clone();
+            assert!(!verdict(&frames).compacted(), "{at} {marker}");
         }
+        let mut live = finished();
+        live.iter_mut().for_each(|frame| frame["isReplay"] = json!(false));
+        assert!(verdict(&live).compacted());
     }
 
     #[test]

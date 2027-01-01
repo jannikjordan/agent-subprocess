@@ -89,7 +89,7 @@ impl Decoder {
         if !(self.output_schema || self.reports.is_some()) {
             self.native_session_id = result_id.or(self.native_session_id.take());
         }
-        self.usage = usage(event.get("usage"));
+        self.usage = (!self.compaction).then(|| usage(event.get("usage"))).flatten();
         if let Some(failure) = schema_failure {
             self.error = Some(failure);
             return Ok(None);

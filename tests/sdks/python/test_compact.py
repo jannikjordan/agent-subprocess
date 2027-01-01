@@ -13,7 +13,7 @@ from unittest.mock import patch
 from _binaries import fake_cli, real_core
 from _repository import CURRENT
 from _scenarios import install_sidecar, read_observations, workspace_directory
-from agent_subprocess import Client, CompactResult
+from agent_subprocess import Client, CompactResult, _protocol_frames
 from agent_subprocess._codec.errors import WireError
 from agent_subprocess._codec.inbound import InboundFrames
 
@@ -169,6 +169,11 @@ class CompactionFrames(unittest.TestCase):
                     {"status": "succeeded", "text": "", "error": None, "compact_message": NOTHING}):
             with self.subTest(bad=str(bad)[:80]), self.assertRaises(WireError):
                 self.finish(**bad)
+
+    def test_the_sentence_of_a_chat_event_has_the_same_bound(self):
+        check = _protocol_frames.SESSION_DATA["compaction"]["message"].check
+        self.assertTrue(check(None) and check("é" * 2048))
+        self.assertFalse(check("é" * 2049))
 
 
 class OlderCore(unittest.IsolatedAsyncioTestCase):

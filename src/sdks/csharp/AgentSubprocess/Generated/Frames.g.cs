@@ -1019,7 +1019,7 @@ internal static class Frames
         {
             ["status"] = new(new("one_of", "started", "completed", "failed", "interrupted")),
             ["trigger"] = new(new("optional", new Check("one_of", "requested", "automatic"))),
-            ["message"] = new(new("is_optional_str")),
+            ["message"] = new(new("optional", new Check("content", 4096m))),
         }),
     });
 

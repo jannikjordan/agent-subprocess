@@ -85,8 +85,9 @@ pub struct Decoder {
     resume: Option<String>,
     /// Every record has to name the session of the start.
     one_session: bool,
-    /// A compaction has no answer: what the CLI says in one is not published.
-    without_answer: bool,
+    /// A compaction has no answer and no usage: what the CLI says in one is
+    /// not published, and its result's usage is not read.
+    compaction: bool,
 }
 
 /// A member that counts only as text. Missing, null and any other type all
@@ -185,7 +186,7 @@ impl Decoder {
             persistent: false,
             resume: None,
             one_session: false,
-            without_answer: false,
+            compaction: false,
         }
     }
 
@@ -205,8 +206,8 @@ impl Decoder {
         self
     }
 
-    pub(crate) fn without_answer(mut self, enabled: bool) -> Self {
-        self.without_answer = enabled;
+    pub(crate) fn compaction(mut self, enabled: bool) -> Self {
+        self.compaction = enabled;
         self
     }
 
@@ -408,7 +409,7 @@ impl Decoder {
             return Ok(None);
         }
         Ok(decoded.filter(|(kind, _)| {
-            !(self.without_answer && matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta))
+            !(self.compaction && matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta))
         }))
     }
 

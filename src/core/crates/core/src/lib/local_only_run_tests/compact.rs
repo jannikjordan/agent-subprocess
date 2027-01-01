@@ -298,14 +298,15 @@ async fn a_boundary_of_another_chat_is_no_success() {
     assert_failed("another chat", ("protocol_error", "protocol_error"), false, other).await;
 }
 
-/// What an ordinary run without the mode would let pass ends a compaction.
+/// What an ordinary run without the mode would let pass ends a compaction. It
+/// comes after the CLI's report: before it, any turn data is refused anyway.
 #[tokio::test]
 async fn a_compaction_is_checked_like_the_mode() {
     type Change = fn(&mut Vec<Value>);
-    let other: Change = |script| script.insert(SUCCEEDED, json!({"send":{"type":"assistant",
+    let other: Change = |script| script.insert(BOUNDARY, json!({"send":{"type":"assistant",
         "session_id":"00000000-0000-4000-8000-0000000000bb",
         "message":{"role":"assistant","content":[]}}}));
-    let tool: Change = |script| script.insert(SUCCEEDED, json!({"send":{"type":"tool_progress",
+    let tool: Change = |script| script.insert(BOUNDARY, json!({"send":{"type":"tool_progress",
         "session_id":native::SESSION, "tool_name":"Bash", "tool_use_id":"synthetic"}}));
     for change in [other, tool] {
         for local_only in [false, true] {
@@ -333,6 +334,21 @@ async fn a_compaction_publishes_no_answer_and_no_usage() {
         });
         assert_eq!(told.count(), 0, "{local_only}: {events:?}");
     }
+}
+
+/// A result that came before the run ran out of time carries no usage either.
+#[tokio::test]
+async fn a_stopped_compaction_carries_no_usage() {
+    let fake = chat(false, |script| {
+        script.last_mut().unwrap()["send"]["usage"] = json!({"input_tokens":1,"output_tokens":1});
+        script.push(json!({"sleep_ms":60_000}));
+    })
+    .await;
+    let mut frame = compact_frame(&fake);
+    frame["deadline_seconds"] = json!(12.0);
+    let result = dispatch(&fake, frame, false).await;
+    assert_eq!(result["status"], "timed_out", "{result}");
+    assert!(result["usage"].is_null(), "{result}");
 }
 
 /// A CLI that answers the command with its model: a turn was spent.

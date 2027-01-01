@@ -36,7 +36,6 @@ pub(super) fn settle(
     let settled = settle_provider(decoder, &exit, None, answer, FailureOrder::Plain);
     // There is no answer to hand out; a success carries the empty one.
     decoder.text = settled.is_ok().then(String::new);
-    decoder.usage = None;
     decoder.compact_message = verdict
         .filter(|_| settled.is_err())
         .and_then(Verdict::message)
