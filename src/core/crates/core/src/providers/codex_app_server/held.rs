@@ -16,6 +16,7 @@ use crate::rules::model_catalog::CodexCatalog;
 use crate::run::operation::{MAX_ANSWER_BYTES, check_answer_bytes};
 use crate::system::process::{Reply, Stop, check_deadline};
 use crate::providers::{CodexTurnAnswer, foreign_tool, other_turn, recognized_error, turn_failed};
+use crate::providers::Provider;
 use crate::run::run_usage::{RunUsage, ThreadUsage, Totals};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -42,7 +43,9 @@ pub(crate) enum TurnUpdate {
 /// A request the route sends while the prompt is held.
 pub(crate) struct Call(pub(crate) &'static str, pub(crate) Value);
 
+mod compaction;
 mod turn;
+use compaction::Compaction;
 
 /// What was outstanding when Codex rejected a request.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +99,10 @@ pub(crate) trait Route {
     fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>>;
     /// Whether the run asked for the answer's text while it is written.
     fn streams(&self) -> bool {
+        false
+    }
+    /// Whether the run compacts its chat: no prompt follows the checks.
+    fn compacts(&self) -> bool {
         false
     }
     /// Settings of `turn/start` beyond the prompt.
@@ -226,6 +233,7 @@ pub(crate) struct HeldTurn<R> {
     usage: Option<ThreadUsage>,
     /// A final turn error, which explains the outcome that follows it.
     turn_error: Option<Failure>,
+    compaction: Compaction,
 }
 
 impl<R: Route> HeldTurn<R> {
@@ -256,6 +264,7 @@ impl<R: Route> HeldTurn<R> {
             hasher: RandomState::new(),
             usage: None,
             turn_error: None,
+            compaction: Compaction::default(),
         }
     }
 
@@ -290,6 +299,11 @@ impl<R: Route> HeldTurn<R> {
     /// The refusal that explains a stop, if the turn was not released in time.
     pub(crate) fn expiry_behind(&self, code: &str) -> Option<Failure> {
         (self.stage == Stage::Expired && code == "cancelled").then(|| self.route.too_late())
+    }
+
+    /// Whether the compaction that was asked for is proven.
+    pub(crate) fn compacted(&self) -> bool {
+        self.compaction.done
     }
 
     /// Give up on a turn that is still held. Returns whether the CLI has to stop.
@@ -379,11 +393,16 @@ impl<R: Route> HeldTurn<R> {
     fn release(&mut self, admit: impl FnMut() -> Result<(), Failure> + Send + 'static) -> Reply {
         self.stage = Stage::Released;
         self.usage = self.route.usage_baseline().map(ThreadUsage::new);
-        let mut params = json!({
-            "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
-        });
-        self.route.turn_settings(&mut params);
-        let turn = self.request("turn/start", params);
+        let turn = if self.route.compacts() {
+            // No text of the app is sent.
+            self.request("thread/compact/start", json!({"threadId":self.thread}))
+        } else {
+            let mut params = json!({
+                "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
+            });
+            self.route.turn_settings(&mut params);
+            self.request("turn/start", params)
+        };
         Reply::SendGuarded(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
     }
 
@@ -478,7 +497,11 @@ impl<R: Route> HeldTurn<R> {
                 None => Reply::Nothing,
             }),
             Stage::Released | Stage::Finished => {
-                self.bind(result)?;
+                if self.route.compacts() {
+                    self.acknowledged(result)?;
+                } else {
+                    self.bind(result)?;
+                }
                 Ok(Reply::Nothing)
             }
             Stage::Attested => Err(unexpected_response()),

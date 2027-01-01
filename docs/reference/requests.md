@@ -89,20 +89,29 @@ default and is not sent, so it works with such a core.
 
 ## Compact a restricted chat
 
-`await client.compact("claude", session_id, cwd=workspace)` shortens the stored history of a persistent `prompt_only` chat. `model` and `deadline_seconds` (default 300) are optional. A later run with the same `resume_session_id` goes on with the shortened chat.
+`await client.compact("claude", session_id, cwd=workspace)` shortens the stored history of a persistent `prompt_only` chat of Claude or, with `"codex"`, of Codex. `model` and `deadline_seconds` (default 300) are optional. A later run with the same `resume_session_id` goes on with the shortened chat.
 
 It returns a `CompactResult`:
 
 | Field | Meaning |
 | --- | --- |
-| `provider` | `claude` |
+| `provider` | `claude` or `codex` |
 | `status` | `succeeded`, `failed` or `timed_out` from this method; a cancel raises instead |
 | `error` | The `RunError` of anything but success |
 | `message` | The CLI's sentence for a failure, at most 4096 bytes. It can quote your content: hidden from `repr`, keep it out of logs |
 
-There is no answer and no usage. It costs at least one model request of your plan.
+There is no answer and no usage. It costs at least one model request of your plan. An older core refuses with `unsupported_setting` and is sent nothing.
 
-- Claude only. Codex is refused with `unsupported_setting`: not offered yet. An older core is refused the same way and is sent nothing.
+Both providers:
+
+- The deadline ends the process and gives `timed_out`.
+- Cancelling the task that awaits `compact()` ends the process, then raises `asyncio.CancelledError`.
+- A second cancel stops that wait and raises at once. The core still ends the process; until it has, the chat answers `session_busy`.
+- While another run holds the chat, it returns `session_busy`, and the other way round.
+- Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
+
+Claude:
+
 - The CLI runs in a fresh process with every protection of a `prompt_only` run, except that this one launch takes the CLI's own commands. The core writes `/compact` itself. In every other run, `/compact` as a prompt stays blocked.
 - Before the command goes out, the CLI has to show that every command it offers is its own and that exactly one answers to `compact`.
 - It also has to show that only the library's flag settings are in force and no MCP server is connected. Without local calls only, a machine with managed settings is therefore refused.
@@ -111,9 +120,11 @@ There is no answer and no usage. It costs at least one model request of your pla
 - It also needs a clean end of the process and no stop. Replayed records and records after the result do not count. Context usage is never used.
 - The run is checked as strictly as one with local calls only: an event of an unknown kind, progress of a tool or another session ends it.
 - Should a CLI answer the command as a prompt, the result fails. It says that this cost a model request and that the text now stands in the chat.
-- While another run holds the chat, it returns `session_busy`, and the other way round.
-- Images, tools, structured output, reports, answer deltas, the usage guard, turn limits, `workspace_read`, app tools and API keys cannot be combined with it.
-- The deadline ends the process and gives `timed_out`.
-- Cancelling the task that awaits `compact()` ends the process, then raises `asyncio.CancelledError`.
-- A second cancel stops that wait and raises at once. The core still ends the process; until it has, the chat answers `session_busy`.
 - After a stop or a failure it is open whether the chat was shortened. It can be continued; see [local calls only](local-only.md#resume) for the mode.
+
+Codex, on macOS and Linux with Codex CLI 0.180.0 or newer:
+
+- A fresh App Server resumes the chat on the [isolated thread](results-and-events.md#restricted-codex-runs) with the same proof as a run with live text. What cannot be shown isolated refuses before the request.
+- The core asks Codex to compact the thread. No text of your app is sent.
+- Success needs the empty reply to the request, then one new turn that holds one started and completed compaction and completes, and a clean end of the process and no stop.
+- A second turn, another kind of item, a request of the server or another order fails the call.

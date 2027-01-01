@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 const MODE_PIN: &str = "agents.enabled=false";
 const ANSWERED: &str = "Synthetic Codex answer.";
 
+mod compact;
 mod dotenv;
 mod proof;
 mod stream;

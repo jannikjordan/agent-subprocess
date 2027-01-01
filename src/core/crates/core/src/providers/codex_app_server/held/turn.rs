@@ -41,6 +41,9 @@ impl<R: Route> HeldTurn<R> {
         params: &Value,
         mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
     ) -> Result<Reply, Failure> {
+        if self.route.compacts() {
+            return self.compaction_notification(method, params, publish);
+        }
         let in_turn = params["threadId"] == self.thread
             && self.turn.as_ref().is_some_and(|turn| params["turnId"] == *turn);
         match method {

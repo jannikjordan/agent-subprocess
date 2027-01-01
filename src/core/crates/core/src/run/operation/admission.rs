@@ -11,7 +11,6 @@ use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::install::compat::CODEX_ISOLATED_MINIMUM;
-use crate::rules::evidence::ANSWER_DELTAS;
 use crate::run::image_input;
 use crate::system::claims::StartedChat;
 use crate::system::platform;
@@ -21,7 +20,7 @@ use crate::wire::protocol::RunFrame;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 
-use super::execute::Prepared;
+use super::execute::{Prepared, isolated_feature};
 use super::record::RunState;
 use super::resume::bind_chat;
 use super::request::{Checked, prompt_problem};
@@ -186,8 +185,10 @@ pub(super) async fn admit<'a>(
     }
     // Live text and compaction of Codex take the isolated thread. The runs the
     // mode sends there without them have no floor of their own.
-    if request.provider == Provider::Codex && request.answer_deltas {
-        installation.require_version(CODEX_ISOLATED_MINIMUM, ANSWER_DELTAS).await?;
+    if request.provider == Provider::Codex
+        && let Some(feature) = isolated_feature(request)
+    {
+        installation.require_version(CODEX_ISOLATED_MINIMUM, feature).await?;
     }
     if let Some(route) = prepared.image_route {
         installation.require_image_version(route.minimum).await?;

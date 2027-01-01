@@ -408,7 +408,7 @@ class Client:
     ) -> CompactResult:
         """Shorten a persistent `prompt_only` chat, with every protection of such a run.
 
-        Claude only. It costs at least one model request of the plan. After a
+        Claude or Codex. It costs at least one model request of the plan. After a
         stop or a failure it is open whether the chat was shortened; it can be
         continued.
         """

@@ -344,6 +344,9 @@ pub(super) async fn send_local_text(
     if let Some(failure) = cut_short(&exit, true) {
         return Err(failure.into());
     }
+    if run.request.compact {
+        return compact::settle(run, compact::Shown::codex(held.compacted()), state, exit);
+    }
     settle_plain(run, state, exit).await
 }
 
@@ -439,7 +442,7 @@ pub(super) async fn send_held(
         return Err(failure.into());
     }
     if run.request.compact {
-        return compact::settle(run, held.compaction(), state, exit);
+        return compact::settle(run, compact::Shown::claude(held.compaction()), state, exit);
     }
     if !usage {
         return settle_plain(run, state, exit).await;

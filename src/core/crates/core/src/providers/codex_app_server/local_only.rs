@@ -2,7 +2,7 @@
 //! whose prompt waits until Codex has reported its requirements, configuration
 //! layers, settings, features and MCP servers. Everything a report does not
 //! show as closed ends the run. Every run of "local calls only" takes it, and
-//! so does one that asks for live text.
+//! so does one that asks for live text or for `compact()`.
 
 mod proving;
 pub(crate) use proving::qualification;
@@ -21,6 +21,7 @@ use crate::providers::{
     Launch, codex_app_server_launch, codex_local_only_settings, codex_required_features,
     codex_thread_features, recognized_error,
 };
+use crate::rules::compact::not_compacted;
 use crate::rules::local_only::refused;
 use crate::run::run_usage::Totals;
 use crate::system::claims::Store;
@@ -74,6 +75,8 @@ pub(crate) struct Run<'a> {
     pub(crate) output_schema: Option<Value>,
     /// Whether the answer's text is published while it is written.
     pub(crate) live_text: bool,
+    /// Whether the run compacts its chat instead of answering a prompt.
+    pub(crate) compact: bool,
 }
 
 enum Step {
@@ -91,6 +94,7 @@ pub(crate) struct LocalText {
     environment: Vec<(OsString, OsString)>,
     output_schema: Option<Value>,
     live_text: bool,
+    compact: bool,
     /// The `sqlite_home` of the effective configuration.
     sqlite_home: Value,
     chat: Chat,
@@ -127,6 +131,7 @@ impl LocalText {
             environment: run.environment,
             output_schema: run.output_schema,
             live_text: run.live_text,
+            compact: run.compact,
             sqlite_home: Value::Null,
             chat: run.chat,
             asked: Value::Null,
@@ -389,6 +394,7 @@ impl Route for LocalText {
         recognized_error(&error.message)
             .filter(|failure| matches!(failure.code, "auth_required" | "quota_exceeded"))
             .unwrap_or_else(|| match request {
+                Rejected::Turn if self.compact => not_compacted(Provider::Codex, false),
                 Rejected::Turn => Failure::new("provider_error", "Codex rejected the prompt."),
                 _ => unproven(),
             })
@@ -452,6 +458,10 @@ impl Route for LocalText {
         }
         self.asked = params.clone();
         None
+    }
+
+    fn compacts(&self) -> bool {
+        self.compact
     }
 
     fn streams(&self) -> bool {

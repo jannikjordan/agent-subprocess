@@ -17,10 +17,35 @@ pub(super) fn suspend(state: &mut RunState<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Success is the manual boundary of the resumed chat, a clean end and no stop.
+/// What the provider's route showed of the compaction.
+#[derive(Default)]
+pub(super) struct Shown {
+    /// The compaction itself is proven.
+    compacted: bool,
+    /// The command was answered as a prompt.
+    as_text: bool,
+    /// The CLI's own sentence for a failure.
+    message: Option<String>,
+}
+
+impl Shown {
+    pub(super) fn claude(verdict: Option<&Verdict>) -> Self {
+        Self {
+            compacted: verdict.is_some_and(Verdict::compacted),
+            as_text: verdict.is_some_and(Verdict::taken_as_text),
+            message: verdict.and_then(Verdict::message).map(str::to_owned),
+        }
+    }
+
+    pub(super) fn codex(compacted: bool) -> Self {
+        Self { compacted, ..Self::default() }
+    }
+}
+
+/// Success is the proven compaction of the resumed chat, a clean end and no stop.
 pub(super) fn settle(
     run: Run<'_>,
-    verdict: Option<&Verdict>,
+    shown: Shown,
     state: &mut RunState<'_>,
     exit: Exit,
 ) -> Result<()> {
@@ -30,16 +55,13 @@ pub(super) fn settle(
     check_deadline(run.deadline)?;
     let decoder = &mut state.decoder;
     let proven = decoder.terminal
-        && verdict.is_some_and(Verdict::compacted)
+        && shown.compacted
         && decoder.native_session_id == run.request.resume_session_id;
-    let answer = if proven { Ok(()) } else { Err(not_compacted(verdict.is_some_and(Verdict::taken_as_text))) };
+    let answer = if proven { Ok(()) } else { Err(not_compacted(run.request.provider, shown.as_text)) };
     let settled = settle_provider(decoder, &exit, None, answer, FailureOrder::Plain);
     // There is no answer to hand out; a success carries the empty one.
     decoder.text = settled.is_ok().then(String::new);
-    decoder.compact_message = verdict
-        .filter(|_| settled.is_err())
-        .and_then(Verdict::message)
-        .map(str::to_owned);
+    decoder.compact_message = shown.message.filter(|_| settled.is_err());
     settled.map_err(Into::into)
 }
 

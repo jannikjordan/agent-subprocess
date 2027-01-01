@@ -109,12 +109,6 @@ class Compact(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.error.code, result.message), ("failed", "unsupported_setting", None))
         self.assertFalse([row for row in self.observed() if row.get("received", {}).get("type") == "user"])
 
-    async def test_codex_is_refused(self):
-        client = self.install(script(self.session))
-        result = await client.compact("codex", self.session, cwd=self.workspace)
-        self.assertEqual((result.provider, result.error.code), ("codex", "unsupported_setting"))
-        self.assertIn("not offered for Codex yet", result.error.message)
-
     async def compacting(self) -> asyncio.Task:
         """A compaction that the CLI has been sent and does not finish."""
         steps = [*script(self.session)[:9], {"sleep_ms": 20_000}]

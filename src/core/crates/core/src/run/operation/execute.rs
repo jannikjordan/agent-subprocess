@@ -19,7 +19,7 @@ use crate::system::process::{
 };
 use std::sync::Arc;
 use tokio::time::Instant;
-use crate::wire::protocol::RunEvent;
+use crate::wire::protocol::{RunEvent, RunFrame};
 use std::path::Path;
 
 use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage, usage_guard};
@@ -180,11 +180,20 @@ fn holds_for_proof(run: Run<'_>) -> bool {
         && (run.local_only != LocalOnly::Off || run.request.auth.key().is_some() || run.request.compact)
 }
 
+/// What a run asks for that Codex only offers on the isolated thread.
+pub(super) fn isolated_feature(request: &RunFrame) -> Option<&'static str> {
+    match (request.compact, request.answer_deltas) {
+        (true, _) => Some("compact()"),
+        (_, true) => Some("answer_deltas=True"),
+        _ => None,
+    }
+}
+
 /// Whether a Codex run takes the isolated thread: every one of "local calls
-/// only", and one that asks for live text.
+/// only", and one that asks for live text or for `compact()`.
 pub(super) fn isolated_codex(run: Run<'_>) -> bool {
     run.request.provider == Provider::Codex
-        && (run.local_only != LocalOnly::Off || run.request.answer_deltas)
+        && (run.local_only != LocalOnly::Off || isolated_feature(run.request).is_some())
 }
 
 /// The held turn of one run on the isolated thread.
@@ -209,9 +218,9 @@ fn isolated_turn(
         .map(|schema| serde_json::from_str(schema.schema.compact()).map_err(|_| Failure::invalid_frame()))
         .transpose()?;
     let private = config_path(probe)?;
-    let live_text = run.request.answer_deltas;
+    let (live_text, compact) = (run.request.answer_deltas, run.request.compact);
     let thread = codex_app_server::local_only::Run {
-        chat, private, account_folder, environment, output_schema, live_text,
+        chat, private, account_folder, environment, output_schema, live_text, compact,
     };
     Ok(codex_app_server::local_only::held_turn(
         plan.ok_or_else(probe_failed)?,
@@ -276,7 +285,7 @@ async fn exchange(
 fn outside_the_mode(run: Run<'_>, error: Error) -> Error {
     match error {
         Error::Fail(failure) if run.local_only == LocalOnly::Off => {
-            without_the_mode(failure, "answer_deltas=True").into()
+            without_the_mode(failure, isolated_feature(run.request).unwrap_or("This run")).into()
         }
         error => error,
     }

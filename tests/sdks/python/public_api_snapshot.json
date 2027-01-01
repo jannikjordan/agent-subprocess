@@ -998,7 +998,7 @@
         "compact": {
           "kind": "coroutine",
           "signature": "(self, provider: Literal['codex', 'claude'], session_id: str, *, cwd: str | pathlib.Path, model: str | None = None, deadline_seconds: float = 300) -> agent_subprocess.CompactResult",
-          "doc": "Shorten a persistent `prompt_only` chat, with every protection of such a run.\n\nClaude only. It costs at least one model request of the plan. After a\nstop or a failure it is open whether the chat was shortened; it can be\ncontinued."
+          "doc": "Shorten a persistent `prompt_only` chat, with every protection of such a run.\n\nClaude or Codex. It costs at least one model request of the plan. After a\nstop or a failure it is open whether the chat was shortened; it can be\ncontinued."
         },
         "grant_workspace_trust": {
           "kind": "coroutine",
