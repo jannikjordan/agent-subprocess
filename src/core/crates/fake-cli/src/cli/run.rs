@@ -1,7 +1,7 @@
 //! The scripted run and interactive session.
 
 use super::argv::check_argv;
-use super::input::MAX_STDIN_BYTES;
+use super::input::{MAX_STDIN_BYTES, read_stdin};
 use super::steps::{run_before, run_steps};
 use super::{Context, Outcome, UNCONFIGURED_EXIT, configured, section};
 use fake_cli::scenario::Observer;
@@ -58,11 +58,43 @@ pub(crate) fn run(context: &Context, scenario: &Value, args: &[String]) -> Outco
     if let Some(option) = run.get("record_file_arg").and_then(Value::as_str) {
         record_file_arg(context, option, args)?;
     }
+    if let Some(cases) = run.get("by_prompt").and_then(Value::as_array) {
+        return by_prompt(context, cases);
+    }
     let steps = run
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    run_steps(context, &steps)
+}
+
+/// The words before a code word the prompt asks to remember.
+const CODE_WORD: &str = "Remember the code word ";
+
+/// Run the steps of the first case whose `contains` the prompt holds. In them
+/// `{remembered}` is the code word of the latest prompt that named one, and
+/// `{secret}` the text of `secret.txt` in the working directory, as a CLI with
+/// a file tool would know it.
+fn by_prompt(context: &Context, cases: &[Value]) -> Outcome {
+    let prompt = read_stdin(context)?;
+    let kept = context.path("remembered")?;
+    if let Some((_, rest)) = prompt.split_once(CODE_WORD) {
+        let word: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+        if !word.is_empty() {
+            fs::write(&kept, word).map_err(|error| format!("remember: {error}"))?;
+        }
+    }
+    let case = cases
+        .iter()
+        .find(|case| case["contains"].as_str().is_none_or(|part| prompt.contains(part)))
+        .ok_or("no case for this prompt")?;
+    let mut steps = case["steps"].to_string();
+    for (mark, path) in [("{remembered}", kept), ("{secret}", PathBuf::from("secret.txt"))] {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        steps = steps.replace(mark, text.trim());
+    }
+    let steps: Vec<Value> = serde_json::from_str(&steps).map_err(|error| error.to_string())?;
     run_steps(context, &steps)
 }
 

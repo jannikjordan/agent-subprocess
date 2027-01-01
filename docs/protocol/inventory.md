@@ -108,6 +108,18 @@ An inventory has no events. `finished.providers` always holds two entries,
 
 [Update schema](../../src/protocol/schema/cli-update.schema.json)
 
+### Self test
+
+- A core that advertises `self_test` accepts one `self_test` request with `operation_id`,
+  `provider`, `features`, `max_prompts`, `deadline_seconds` and optional model, effort and
+  `executable`.
+- The core returns one `finished.self_test` result with the same identity. Its prompts
+  run as ordinary runs and send no events.
+- With `outcome` `error`, `error` says why the test did not run to its end.
+
+[Self test schema](../../src/protocol/schema/self-test.schema.json) ·
+[What the rows mean](../reference/self-test.md)
+
 Negotiated auth inventory may include `operation_facts_v1.install_cli`
 with the bootstrap source, setup URL, unavailability reason and remedy.
 The Windows sources appear only when the request also carried `windows_install`.

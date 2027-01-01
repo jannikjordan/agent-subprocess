@@ -79,7 +79,7 @@ async fn drive_local(fake: &Fake, request: RunFrame) -> Value {
     let run = async {
         let local_only = LocalOnly::On(Source::Client);
         let mut outcome =
-            crate::run::operation::run(request, &writer, &stop, deadline, local_only).await;
+            crate::run::operation::run(request, &writer, &stop, deadline, (local_only, &Default::default())).await;
         let cleanup = outcome.settle(&writer, &stop, deadline).await;
         outcome.finish(&writer, &stop, cleanup, deadline);
     };

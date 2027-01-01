@@ -17,6 +17,8 @@ pub struct Failure {
     resets_at: Option<Box<str>>,
     /// The CLI reported something that contradicts the proof of "local calls only".
     contradiction: bool,
+    /// The CLI offered what a restricted run must not have.
+    offered_tool: bool,
     /// The refusal holds for every CLI of the account, whichever is tried.
     account_wide: bool,
 }
@@ -30,6 +32,7 @@ impl Failure {
             setting: None,
             resets_at: None,
             contradiction: false,
+            offered_tool: false,
             account_wide: false,
         }
     }
@@ -43,6 +46,17 @@ impl Failure {
     pub(crate) fn not_contradicting(mut self) -> Self {
         self.contradiction = false;
         self
+    }
+
+    pub(crate) fn offering_a_tool(mut self) -> Self {
+        self.offered_tool = true;
+        self
+    }
+
+    /// The CLI itself is at fault: it broke the proof it owed, or offered a
+    /// tool that a restricted run must not have.
+    pub(crate) fn shows_a_defect(&self) -> bool {
+        self.contradiction || self.offered_tool
     }
 
     pub(crate) fn contradicts_the_proof(&self) -> bool {

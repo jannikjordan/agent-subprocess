@@ -90,7 +90,7 @@ impl Decoder {
             return refused("This Claude run", message.trim_end_matches('.')).contradicting();
         }
         if !self.native_web_search {
-            return Failure::new("permission_denied", message);
+            return Failure::new("permission_denied", message).offering_a_tool();
         }
         let tool = tool_label(name);
         Failure::new("permission_denied", format!("{message} Tool: {tool}.")).with_native_tool(

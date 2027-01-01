@@ -17,7 +17,7 @@ use crate::system::process::{
     CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
 };
 use crate::wire::protocol::RunEvent;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Mutex;
@@ -197,12 +197,15 @@ pub(super) fn admit_prompt(
 ) -> (Vec<OsString>, impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
     let (stop, deadline) = (run.stop.clone(), run.deadline);
     let (command, mut gate, readings) = settled.into_parts();
+    let sent = Arc::clone(run.sent);
     let admit = move || {
         if stop.is_set() {
             return Err(Failure::cancelled());
         }
         check_deadline(deadline)?;
-        gate.as_mut().map_or(Ok(()), |gate| gate())
+        gate.as_mut().map_or(Ok(()), |gate| gate())?;
+        sent.store(true, Ordering::SeqCst);
+        Ok(())
     };
     (command, admit, readings)
 }

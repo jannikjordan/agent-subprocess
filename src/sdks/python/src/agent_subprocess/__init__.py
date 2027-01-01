@@ -13,6 +13,7 @@ from ._local_only import LocalOnlyFunction, LocalOnlyStatus
 from ._update import CliUpdateCheck, CliUpdateResult, VersionCheck
 from ._api_key import ApiKeyAuth
 from ._compact import CompactResult
+from ._self_test import SelfTestFeature, SelfTestReport, SelfTestResult
 from ._models import (
     AuthStatus,
     EventKind,
@@ -78,6 +79,9 @@ from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustRes
 
 __all__ = [
     "CompactResult",
+    "SelfTestFeature",
+    "SelfTestReport",
+    "SelfTestResult",
     "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthCodeChallenge", "AuthDeviceChallenge", "AuthEvent",
     "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
     "AuthGuiStarted", "AuthState", "AuthTerminalStarted",

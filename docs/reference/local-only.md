@@ -56,6 +56,7 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Claude and Codex status, usage and model reading, sign-out | Offered |
 | Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
 | Claude and Codex update check and update | Offered, see [Updates](#updates) |
+| [Self test](self-test.md) | Offered, for the features that the runs above offer |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install, other sign-in methods | Refused |

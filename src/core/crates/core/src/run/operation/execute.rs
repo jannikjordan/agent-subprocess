@@ -18,6 +18,7 @@ use crate::system::process::{
     Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline,
 };
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 use crate::wire::protocol::RunEvent;
 use std::path::Path;
@@ -87,7 +88,7 @@ async fn prepare<'a>(
     image_route: Option<ImageRoute>,
     state: &mut RunState<'_>,
 ) -> Result<Prepared<'a>> {
-    let Run { request, stop, deadline, cleanup, local_only } = run;
+    let Run { request, stop, deadline, cleanup, local_only, .. } = run;
     let selection = match checked.selection() {
         Some(selection) => selection,
         None => match RunLaunch::select(request, false)? {
@@ -281,6 +282,12 @@ async fn send_plain(
         Some(gate) => start.and(Box::new(gate)),
         None => start,
     };
+    // The prompt is the input of this start, so it counts once the start is allowed.
+    let sent = Arc::clone(run.sent);
+    let gate = gate.and(Box::new(move || {
+        sent.store(true, Ordering::SeqCst);
+        Ok(())
+    }));
     let invocation = Invocation {
         argv: &command,
         cwd,

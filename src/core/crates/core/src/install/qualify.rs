@@ -3,7 +3,7 @@
 
 use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::host_install::bounded;
-use crate::system::claims::Store;
+use crate::system::claims::{self, LockedFile, Store};
 use crate::install::compat::{HelpCache, Installation};
 use crate::providers::claude_session::closed_check;
 use crate::providers::codex_app_server;
@@ -14,7 +14,7 @@ use crate::system::policy::LocalOnly;
 use crate::system::process::Stop;
 use serde::Serialize;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -75,6 +75,27 @@ impl Check {
         let message = "The new version did not start or reported no version.";
         Self::new(Status::Unfit, "provider_error", message)
     }
+}
+
+/// Claim the account folder `store`, so that no sign-in by the library changes
+/// the account while a proof without a prompt reads it.
+pub(crate) async fn hold_sign_ins(
+    provider: Provider,
+    store: PathBuf,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<(Store, Vec<LockedFile>), Failure> {
+    let store = Store::new(provider, Some(store));
+    // The claim of a Codex account is taken on the folder's identity.
+    if provider == Provider::Codex {
+        let bound = store.clone();
+        bounded("update-sign-ins", stop, deadline, move || {
+            bound.bind(false, true).map_err(|_| crate::account::folder::unbound(provider))
+        })
+        .await?;
+    }
+    let held = claims::auth_mutation(&store, stop, deadline).await.map_err(Error::into_failure)?;
+    Ok((store, held))
 }
 
 /// Whether `binary` declares every option the library launches it with and, with
