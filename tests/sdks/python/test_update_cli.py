@@ -551,6 +551,21 @@ class UpdateLocalOnlyTest(UpdateHostFixture):
                 check = await self.checked(session)
                 self.assertEqual((check.status, check.code), ("unproven", "local_only_refused"), check)
 
+    async def test_a_contradiction_wins_over_an_account_that_shows_nothing(self):
+        loaded = {**_without(INITIALIZE, "account"), "commands": [{"name": "planted"}]}
+        team = {**INITIALIZE, "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Team"},
+                "commands": [{"name": "planted"}]}
+        served = {**settings(), "served_settings_state": "pending"}
+        served["sources"] = [{"source": "userSettings", "settings": {}}, *served["sources"]]
+        for name, session in (
+            ("no account", _proof(initialize=loaded)),
+            ("an organization plan", _proof(initialize=team)),
+            ("an organization state", _proof(reply=served)),
+        ):
+            with self.subTest(name):
+                check = await self.checked(session)
+                self.assertEqual((check.status, check.code), ("unfit", "local_only_refused"), check)
+
     async def test_no_sign_in_of_the_library_runs_beside_the_updater(self):
         self.cli.script("1.0.0", *_pause())
         with self.on_path(self.cli.directory):

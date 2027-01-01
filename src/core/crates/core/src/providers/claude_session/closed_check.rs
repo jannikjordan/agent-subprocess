@@ -49,7 +49,7 @@ pub(crate) async fn shows_closed(
     deadline: Instant,
 ) -> Result<()> {
     check_sign_in(binary, cwd, local_only, false, stop, deadline).await?;
-    let proof = Proof::local_only(argv);
+    let proof = Proof::local_only(argv).of_a_version();
     let unproven = proof.unproven();
     let gate = admit_start(local_only, "Updating a CLI", cwd, stop, deadline).await?;
     let mut turn = GuardedTurn::new(Hold::Nothing, Some(proof), "");

@@ -1,7 +1,6 @@
 //! The records while the prompt is held, up to its release.
 
 use super::*;
-use crate::providers::claude_session::proof::{names_a_personal_account, rules_out_organization};
 
 impl GuardedTurn {
     pub(super) fn held_record(
@@ -31,11 +30,6 @@ impl GuardedTurn {
         }
         match (self.stage, reply["request_id"].as_str()) {
             (Stage::Initialize, Some("initialize")) => {
-                // Without a prompt the proof judges a version. An account that
-                // cannot show it says nothing about that.
-                if self.judges_a_version() && !names_a_personal_account(result) {
-                    return Err(self.broken());
-                }
                 if let Some(proof) = &self.proof {
                     proof.initialized(result)?;
                 }
@@ -53,9 +47,6 @@ impl GuardedTurn {
                 }
             }
             (Stage::Settings, Some("settings")) => {
-                if self.judges_a_version() && !rules_out_organization(result) {
-                    return Err(self.broken());
-                }
                 self.proof.as_ref().ok_or_else(probe_failed)?.settings(result)?;
                 Ok(self.ask(Stage::Servers, "mcp", json!({"subtype":"mcp_status"})))
             }

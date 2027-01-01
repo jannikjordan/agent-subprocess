@@ -415,6 +415,9 @@ fn settings_members() -> Vec<Member> {
         ("/sources/1/settings", json!("all"), json!({"hooks":{}}), [M, M, C, C]),
         ("/effective", json!("all"), hooks, [M, M, C, C]),
         ("/effective/disableAllHooks", json!("yes"), json!(false), [C, C, C, C]),
+        // Additions that no managed source may make, also with incomplete sources.
+        ("/effective/hooks", json!({}), json!({"Stop":[]}), [S, C, C, C]),
+        ("/effective/env/ANTHROPIC_BASE_URL", json!(1), json!("http://127.0.0.1"), [S, C, C, C]),
         ("/remote_control_policy_lock_reason", json!(1), json!(""), [M, M, C, C]),
         ("/served_settings_state", json!(1), json!("pending"), [M, M, C, C]),
     ]
@@ -493,4 +496,16 @@ fn every_member_of_every_reply_has_its_class() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn incomplete_sources_leave_only_what_a_managed_source_may_add_open() {
+    let proof = Proof::local_only(&argv());
+    let mut reply = settings_reply();
+    reply.as_object_mut().unwrap().remove("sources");
+    reply["effective"]["channelsEnabled"] = json!(false);
+    reply["effective"]["env"]["DISABLE_UPDATES"] = json!("1");
+    assert_eq!(class(proof.settings(&reply)), M);
+    reply["effective"].as_object_mut().unwrap().remove("fastMode");
+    assert_eq!(class(proof.settings(&reply)), C);
 }

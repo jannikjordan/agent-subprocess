@@ -22,6 +22,8 @@ const SCHEMA_TOOL: &str = "StructuredOutput";
 pub(crate) struct Proof {
     /// Set where the proof is of the API key alone.
     key: bool,
+    /// Set where the proof judges a version and no prompt waits for it.
+    version: bool,
     /// The function a refusal names.
     function: &'static str,
     /// The flag settings Claude has to report, with every switch.
@@ -52,12 +54,23 @@ impl Proof {
         if operand(argv, "--json-schema").is_some() {
             tools.push(SCHEMA_TOOL.to_owned());
         }
-        Self { key: false, function: RUN, settings, tools }
+        Self { key: false, version: false, function: RUN, settings, tools }
     }
 
     /// The proof that a run with an API key signs in with it and nothing else.
     pub(crate) fn api_key(argv: &[OsString]) -> Self {
         Self { key: true, ..Self::local_only(argv) }
+    }
+
+    /// The same proof of a version: an account that cannot show being closed
+    /// says nothing about the version, so its parts only count as missing.
+    pub(crate) fn of_a_version(self) -> Self {
+        Self { version: true, ..self }
+    }
+
+    /// A part that depends on the account.
+    fn of_the_account(&self, met: Option<bool>) -> Option<bool> {
+        met.filter(|met| *met || !self.version)
     }
 
     /// Whether the proof is of an API key alone.
@@ -134,7 +147,10 @@ impl Proof {
                 member(reply, "remote_control_available").map(|available| *available == false),
                 "Claude did not report remote control as unavailable",
             ),
-            (personal_account(reply), "Claude did not report a personal subscription sign-in"),
+            (
+                self.of_the_account(personal_account(reply)),
+                "Claude did not report a personal subscription sign-in",
+            ),
             (member(reply, "commands").map(empty_list), own),
             // Optional: only an absent member or an empty list.
             (Some(reply.get("skills").is_none_or(empty_list)), own),
@@ -148,8 +164,8 @@ impl Proof {
         let (mut parts, managed) = self.sources(reply);
         let effective = member(reply, "effective").and_then(|effective| match managed {
             Some(managed) => Some(*effective == Value::Object(in_force(&self.settings, managed))),
-            // What a managed source adds is unknown, the switches are not.
-            None => (!holds_switches(effective)).then_some(false),
+            // What a managed source adds is unknown, what it may add is not.
+            None => (!may_be_in_force(&self.settings, effective)).then_some(false),
         });
         parts.extend([
             (effective, "a required setting is not in force"),
@@ -159,7 +175,10 @@ impl Proof {
                 "remote control is not locked",
             ),
             (
-                member(reply, "served_settings_state").map(|_| rules_out_organization(reply)),
+                // Whether an organization serves settings depends on the account.
+                self.of_the_account(
+                    member(reply, "served_settings_state").map(|state| *state == "ineligible"),
+                ),
                 "organization settings may apply to this account",
             ),
         ]);
@@ -238,14 +257,6 @@ impl Proof {
     }
 }
 
-/// Whether the reply to `get_settings` shows that no organization serves
-/// settings. This depends on the account.
-pub(crate) fn rules_out_organization(settings: &Value) -> bool {
-    settings["served_settings_state"] == "ineligible"
-}
-
-/// Whether the reply to `initialize` names a personal subscription.
-///
 /// The running process has to show a personal subscription itself. It reports
 /// no key or token source then, and its plan name is a display name.
 ///
@@ -253,10 +264,7 @@ pub(crate) fn rules_out_organization(settings: &Value) -> bool {
 /// status check before the start admits only Pro and Max by their fixed names.
 /// What protects a run whose account changed in between is the proof's
 /// `served_settings_state == "ineligible"`.
-pub(crate) fn names_a_personal_account(initialize: &Value) -> bool {
-    personal_account(initialize) == Some(true)
-}
-
+///
 /// None when the reply leaves out what would name the account and says nothing
 /// against a personal one.
 fn personal_account(initialize: &Value) -> Option<bool> {
@@ -290,12 +298,26 @@ fn source(record: &Value, name: &str, allowed: impl FnOnce(&Value) -> bool) -> O
     member(record, "settings").map(allowed)
 }
 
-/// Whether every switch is in these effective settings with its value.
-fn holds_switches(effective: &Value) -> bool {
-    local_only_switches().iter().all(|(name, ours)| match ours.as_object() {
-        Some(ours) => ours.iter().all(|(variable, value)| effective[name][variable] == *value),
-        None => effective[name] == *ours,
-    })
+/// Whether these effective settings can be the flag settings with what some
+/// managed source may add.
+fn may_be_in_force(flags: &Map<String, Value>, effective: &Value) -> bool {
+    let Some(effective) = effective.as_object() else { return false };
+    let added: Map<String, Value> = effective
+        .iter()
+        .filter_map(|(name, value)| {
+            let beyond = match (flags.get(name), value) {
+                (Some(ours), value) if ours == value => return None,
+                (Some(Value::Object(ours)), Value::Object(theirs)) => Value::Object(
+                    theirs.iter().filter(|(name, value)| ours.get(*name) != Some(*value))
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                ),
+                _ => value.clone(),
+            };
+            Some((name.clone(), beyond))
+        })
+        .collect();
+    judged(&added) && in_force(flags, added) == *effective
 }
 
 /// One contradiction decides; otherwise every part has to be there.
