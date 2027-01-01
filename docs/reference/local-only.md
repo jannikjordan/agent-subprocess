@@ -115,7 +115,7 @@ The browser that a sign-in opens is your own program. The library neither checks
 ### Codex check
 
 - It starts no updater. The only start of the CLI is `--version`, after the same look for a
-  managed Codex configuration as a run.
+  managed Codex configuration and a `.env` in the account folder as a run.
 - No switch of the mode is asked of the CLI, so a Codex that is too old for a run can be checked.
 - The release source is read as for every check, with the host's proxy variables.
 
