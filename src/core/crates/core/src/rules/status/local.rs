@@ -47,7 +47,7 @@ fn verdict(
     query: &Query,
     row: &Status,
 ) -> Result<(), Failure> {
-    let asked = operation(facts.provider, query, row.name);
+    let asked = operation(query, row.name);
     let run = matches!(asked, Operation::Run(_));
     check(local, facts.provider, asked)?;
     // The plan is read before a run only, and only where the row is open yet.
@@ -64,7 +64,7 @@ fn verdict(
 }
 
 /// The request a row of this question stands for.
-fn operation(provider: Provider, query: &Query, name: &str) -> Operation {
+fn operation(query: &Query, name: &str) -> Operation {
     match query {
         Query::Auth => sign_in(name),
         Query::Legacy(query) => Operation::Run(route(
