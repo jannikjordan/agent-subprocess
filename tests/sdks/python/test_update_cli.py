@@ -31,7 +31,7 @@ _SOURCES = {
 }
 _SECRET = b"synthetic-response-text"
 # Rows that only the core can rule out, which its own tests prove it never builds.
-_CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30, 36})
+_CORE_ONLY = frozenset({4, 5, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30})
 
 
 def _latest(provider, version):
