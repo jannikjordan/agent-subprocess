@@ -579,12 +579,12 @@ fn claude_second_check_denies_held_requests_and_interrupts() {
         prompt(&mut core, "hello", "send");
         finish(core, Some("unsupported_setting"), "approval_request");
         let records = work.records();
-        for answer in [deny(TOOL), interrupt(1)[0].clone()] {
-            assert!(
-                records.iter().any(|r| r["received"] == answer["expect"]),
-                "{records:?}"
-            );
-        }
+        let arrived: Vec<_> = records.iter().filter_map(|r| r.get("received")).collect();
+        assert_eq!(arrived.len(), 4, "{records:?}");
+        assert_eq!(*arrived[0], initialize(early)[0]["expect"]);
+        assert_eq!(arrived[1]["message"], user("hello", "default")["expect"]["message"]);
+        assert_eq!(*arrived[2], deny(TOOL)["expect"]);
+        assert_eq!(*arrived[3], interrupt(1)[0]["expect"]);
         if end_records_due() {
             assert!(records.iter().any(|r| r["completed"] == true), "{records:?}");
         }
@@ -762,6 +762,15 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         .rposition(|r| r["kind"] == "session" && r.get("argv").is_some())
         .unwrap();
     assert!(first_closed.is_none_or(|closed| closed < second_started));
+    // Without that record too: the first process is gone, not only silent.
+    let pid = |record: &Value| record["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
+    let first = records
+        .iter()
+        .find(|r| r["kind"] == "session" && r.get("argv").is_some())
+        .and_then(pid)
+        .unwrap();
+    assert_ne!(Some(first), pid(&records[second_started]), "{records:?}");
+    assert!(super::common::process_gone(first), "{records:?}");
 
     prompt(&mut core, "two", "second");
     assert_eq!(
