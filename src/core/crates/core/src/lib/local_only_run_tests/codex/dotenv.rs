@@ -87,10 +87,19 @@ impl Operation {
                 let extra = json!({"provider":"codex", "max_used_percent":{"weekly":80}});
                 dispatch(fake, run_frame(fake, &extra), true).await
             }
-            Self::Listing => listed(fake, json!({"include_usage":true, "include_models":true})).await,
+            Self::Listing => {
+                listed_account(fake);
+                let asked = json!({"include_usage":true, "include_models":true});
+                codex_entry(&dispatch(fake, listing(fake, asked), true).await)
+            }
             Self::SignInFacts => {
+                // The listing asks the App Server as an account call does.
+                let script = vec![
+                    json!({"expect":{"id":3, "method":"account/read"}}),
+                    respond(3, signed(json!({"type":"chatgpt", "planType":"plus"}))),
+                ];
                 let asked = json!({"operation":"auth", "include_usage":false, "operation_facts_v1":true});
-                listed(fake, asked).await
+                codex_entry(&account_call(fake, script, listing(fake, asked)).await)
             }
             Self::Status => {
                 let script = vec![
@@ -116,16 +125,37 @@ impl Operation {
             }
         }
     }
+
+    /// That the operation gave what its scripted Codex holds.
+    fn assert_answered(self, result: &Value) {
+        match self {
+            Self::Run | Self::GuardedRun => assert_eq!(result["status"], "succeeded", "{result}"),
+            Self::Status | Self::SignOut | Self::SignIn => {
+                assert_eq!(result["outcome"], "succeeded", "{self:?}: {result}");
+            }
+            Self::Listing | Self::SignInFacts => {
+                assert_eq!(result["error"], Value::Null, "{self:?}: {result}");
+                assert_eq!(result["auth_status"], "signed_in", "{self:?}: {result}");
+                assert_eq!(result["plan"], "plus", "{self:?}: {result}");
+                if matches!(self, Self::Listing) {
+                    assert_eq!(result["models"][0]["id"], "gpt-small", "{result}");
+                    assert_eq!(result["limits"][0]["used_percent"], 40.0, "{result}");
+                }
+            }
+        }
+    }
 }
 
-/// The Codex entry of a listing in which no program of another provider starts.
-async fn listed(fake: &Fake, asked: Value) -> Value {
-    listed_account(fake);
+/// A listing in which no program of another provider starts.
+fn listing(fake: &Fake, asked: Value) -> Value {
     let mut frame = json!({"type":"list_providers", "deadline_seconds":18.0,
         "executables":{"codex":[launcher(fake)], "claude":["/nonexistent/claude"]}});
     frame.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
-    let result = dispatch(fake, frame, true).await;
-    result["providers"].as_array().unwrap().iter()
+    frame
+}
+
+fn codex_entry(listed: &Value) -> Value {
+    listed["providers"].as_array().unwrap().iter()
         .find(|entry| entry["provider"] == "codex").unwrap().clone()
 }
 
@@ -158,14 +188,24 @@ async fn a_file_that_appears_refuses_every_later_start() {
         for index in 0.. {
             let (fake, result, starts, processes) = appearing(operation, index).await;
             let Some(label) = starts.get(index) else {
+                operation.assert_answered(&result);
                 assert!(!result.to_string().contains(NAMED), "{operation:?}: {result}");
-                println!("{operation:?} starts: {starts:?}");
+                if matches!(operation, Listing) {
+                    assert!(result["version"].is_string(), "{result}");
+                }
                 assert!(index > 0, "{operation:?}: {result}");
                 break;
             };
             let at = format!("{operation:?} before {label} ({index} of {starts:?})");
             assert_eq!(processes, index, "{at}: {result}");
-            assert!(result.to_string().contains(NAMED), "{at}: {result}");
+            // The listing's version probe is optional and drops its refusal: the
+            // version is missing and what was read before stays.
+            if matches!(operation, Listing) && *label == "version" {
+                assert_eq!(result["version"], Value::Null, "{at}: {result}");
+                operation.assert_answered(&result);
+            } else {
+                assert!(result.to_string().contains(NAMED), "{at}: {result}");
+            }
             assert!(!result.to_string().contains(account_folder(&fake).to_str().unwrap()), "{at}: {result}");
         }
     }
