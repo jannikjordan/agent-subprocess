@@ -78,6 +78,16 @@ A Codex run gets an App Server thread without an environment. There is no place 
 
 A run or account call with Codex does not start on a computer with a managed Codex configuration file, because that wins over the switches. This is `/etc/codex/managed_config.toml`, and on macOS a managed preference file of `com.openai.codex`.
 
+Nothing of Codex starts while there is a `.env` in the Codex account folder: `CODEX_HOME`, else `.codex` in your home folder. This refuses runs, account calls, model reading and version checks.
+
+Codex loads that file at every start, before anything else. Its lines can set `PATH`, proxies and certificate files, which the core otherwise keeps under control, and the library can neither stop nor see it.
+
+The file is never read. A file, a folder and any link count, and so does a path that cannot be looked at.
+
+Remove or rename it. The core looks again before each start.
+
+A `.env` in the workspace or working directory is not loaded by Codex and does not count.
+
 Before the thread opens, Codex reports the account folder it uses, its configuration layers, settings and managed requirements. Then it reports features and MCP servers. A report that is missing or not as the mode set it keeps the prompt back.
 
 - Every feature that starts a process, loads code or connects elsewhere is off, and Codex has to report it. A CLI that does not know or report one of these switches is refused, and the refusal names the switch.

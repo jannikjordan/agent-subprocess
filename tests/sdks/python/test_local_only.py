@@ -70,6 +70,23 @@ class Refused(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result.status, result.error.code), ("failed", code))
         self.assert_nothing_started()
 
+    async def test_a_dotenv_file_in_the_codex_account_folder(self):
+        home = Path(self.folder, "codex")
+        home.mkdir()
+        Path(home, ".env").write_text("PATH=/planted\n")
+        self.executables["codex"] = self.launcher
+        with patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+            client = self.client()
+            results = [
+                (await client.run(RunRequest("codex", self.folder, Prompt.text("Hi")))).error,
+                (await client.sign_out("codex")).error,
+            ]
+        for error in results:
+            self.assertEqual(error.code, CODE)
+            self.assertIn("`.env` in the Codex account folder", error.message)
+            self.assertNotIn(str(home), error.message)
+        self.assert_nothing_started()
+
     async def test_a_chat(self):
         for provider in PROVIDERS:
             session = await self.client().open_session(
