@@ -105,6 +105,10 @@ The browser that a sign-in opens is your own program. The library neither checks
 
 - The updater, every probe and the reading of the update source get one closed environment, bound to the account folder of the call. The host's proxy variables stay in it.
 - Every start of the CLI uses an empty Anthropic profile, as runs do.
+- The version and help probes of the mode read no settings source either. A version that does not
+  know that option is refused, and after an update it is `unfit`.
+- From the plan check to the end of the proof, the update holds the account's sign-in claim. A
+  sign-in or sign-out of this library gets `auth_busy` then, and an update gets it during one.
 - The updater starts with `--restricted`, no settings source and the mode's switches, so hooks, variables, servers and plugins of the person's settings do not reach it.
 - Before the updater starts, the account and plan are read as for a run. A plan the mode does not
   offer, or one that cannot be told, gives `local_only_refused`. Signed out is allowed.
@@ -116,8 +120,8 @@ The browser that a sign-in opens is your own program. The library neither checks
   `updates_disabled` in `reason`.
 - A managed source may set `DISABLE_UPDATES` only to `1`, `true`, `yes` or `on`. Any other value
   refuses the call.
-- `DISABLE_AUTOUPDATER` and
-  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stop only background updates, so they are not passed on.
+- The person's `DISABLE_AUTOUPDATER` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` are not
+  inherited. The closed environment sets the second itself. Both stop only background updates.
 - The person's settings are not changed.
 - An app whose SDK cannot read [the check of the new version](installers.md#check-of-the-new-version) is refused for an update.
 - After an update the new version has to show, without a prompt, that it is closed: its setup, its settings and its MCP servers. A contradiction gives `check.status` `unfit`, anything else that stops the proof gives `unproven`. No model is called.
@@ -150,6 +154,7 @@ The entry keeps foreign sessions out. It is no protection against code that runs
 - A write by the same user between that check and the CLI's own read is not detected.
 - Account calls (status, usage, models, sign-out, sign-in) have the check before the start, but not the proof that a run gives before its prompt.
 - A report that contradicts the proof fails the run and keeps no entry. The entry goes the moment the report is read. If it cannot be removed it is emptied and resumes nothing.
+- A reply that only leaves out a part of the proof fails the run too, but says nothing against the chat: its entry stays.
 - If it can be neither removed nor emptied, the run says that it could not be taken back.
 - A run succeeds, and keeps an entry, only when both outputs of the CLI were read to their end.
 - An answer of Codex about the turn before the prompt was written is a contradiction.

@@ -84,6 +84,7 @@ The vendor's own updaters do not take the library's claim.
 
 One claim covers both CLIs: per home on Linux and macOS, per account on Windows. A second install
 or update gets `installer_busy`, so run Claude Code and Codex updates one after the other.
+With [local calls only](local-only.md#updates), an update also gets `auth_busy` beside a sign-in.
 
 ### Check of the new version
 
