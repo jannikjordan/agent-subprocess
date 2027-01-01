@@ -1087,6 +1087,7 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
         self.assertEqual((result.check.status, result.check.code), ("unproven", "timeout"), result)
 
     async def test_updater_and_proof_are_given_the_claimed_account_folder(self):
+        (self.home / ".codex").rmdir()
         (self.home / ".codex").symlink_to(self.account)
         self.offer(self.proof())
         with patch.dict(os.environ):
@@ -1111,7 +1112,7 @@ class CodexUpdateLocalOnlyTest(UpdateHostFixture):
         self.assertNotIn(["update"], [call["argv"] for call in self.starts()])
 
     async def test_a_probe_folder_that_stays_does_not_hide_a_missing_option(self):
-        self.cli.script("1.0.0", self.cli.stage({"unknown_option": "--config"}))
+        self.cli.script("1.0.0", self.cli.stage("1.1.0", help={"omit": ["--config"]}))
         with self.on_path(self.launchers), self.held("qualify-removal") as gate:
             result = await asyncio.wait_for(self.closed.update_cli("codex", deadline_seconds=20), 60)
             self.assertTrue((gate / "exited").exists())

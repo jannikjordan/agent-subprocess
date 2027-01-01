@@ -122,8 +122,8 @@ The browser that a sign-in opens is your own program. The library neither checks
   managed Codex configuration and a `.env` file as a run. A Codex that is too old for a run can be
   checked and updated.
 - The update needs the official launcher `~/.local/bin/codex`. Another one is refused before the updater.
-- The update is refused before the updater where `sh` or `curl` is missing from `/usr/bin` and
-  `/bin`, or where the launcher folder's path holds a colon.
+- The update is refused before the updater where neither `/usr/bin` nor `/bin` can run `sh` or
+  `curl`, or where the launcher folder's path holds a colon.
 - The updater gets no `CODEX_` variable of the installer, such as `CODEX_RELEASE` or `CODEX_INSTALL_DIR`. Its `PATH` holds the system's program folders and the launcher's folder.
 - The `curl` of the installer reads an empty `.curlrc` of a private folder, not yours.
 - `codex update` reads no configuration, so no switch of the mode reaches it. It leaves a running Codex daemon alone.
