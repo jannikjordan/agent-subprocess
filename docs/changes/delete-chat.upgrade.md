@@ -1,2 +1,1 @@
-Before the first `delete_chat`, use one version of the library for all apps of one user: older
-versions do not read the record of an unfinished delete.
+Before the first `delete_chat()`, update all apps of one user: older versions ignore the record of an unfinished delete.

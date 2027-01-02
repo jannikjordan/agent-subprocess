@@ -135,4 +135,3 @@ pub(crate) fn executable_field<'de, D: Deserializer<'de>>(input: D) -> Result<Op
     let value = Value::deserialize(input)?;
     executable(Some(&value)).map_err(|()| D::Error::custom("executable"))
 }
-
