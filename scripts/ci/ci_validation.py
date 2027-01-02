@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import package  # noqa: E402
-from release import COMMIT, REPOSITORY, github  # noqa: E402
+from github_release import COMMIT, REPOSITORY, github  # noqa: E402
 
 SUMMARY = __doc__
 ACTIONS_APP = 15368

@@ -8,7 +8,8 @@ from pathlib import Path
 
 import ci_validation as ci
 import package  # found through the path ci_validation adds
-from release import COMMIT, REPOSITORY, git, github
+from github_release import COMMIT, REPOSITORY, github
+from release_git import git
 
 SUMMARY = __doc__
 # One budget for the whole finishing job, below its timeout.
