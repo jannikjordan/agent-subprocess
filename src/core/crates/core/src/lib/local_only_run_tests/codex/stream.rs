@@ -294,7 +294,7 @@ async fn live_text_over_the_output_budget_ends_the_run() {
 async fn held_text_over_the_output_budget_ends_the_run() {
     let fake = host();
     let mut server = Server::new();
-    server.early = over_the_budget();
+    server.early = std::iter::once(server.turn[0].clone()).chain(over_the_budget()).collect();
     let mut script = server.script();
     let reply = script.iter().position(|step| step["send"]["result"]["turn"].is_object()).unwrap();
     script[reply] = json!({"sleep_ms":60000});
