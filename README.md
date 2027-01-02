@@ -79,7 +79,7 @@ The wording of the answer varies.
 | [Continue a persistent session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
 | [JSON output](docs/reference/structured-output.md#structured-output) checked against your schema on `prompt_only` runs | ✅ | ✅ |
 | [Self test](docs/reference/self-test.md) of `prompt_only`, JSON output and persistent chats on your computer | ✅ | ⚠️ closure shown with local calls only |
-| [Delete and archive](docs/reference/delete-chats.md) a saved chat | ❌ | ⚠️ tested with a fake CLI and live |
+| [Delete and archive](docs/reference/delete-chats.md) a saved chat | ⚠️ changes the files itself, archive seen only by programs that read it | ⚠️ tested with a fake CLI and live |
 | [Task reports](docs/reference/reports.md#task-reports) with typed milestones on `prompt_only` runs | ⚠️ macOS only | ⚠️ fresh ephemeral `prompt_only` |
 | [Live answer text](docs/reference/results-and-events.md#provider-delta-support) in default runs | ✅ | ❌ |
 | [Configured runs](docs/guides/configured-runs.md) with your own CLI setup, ephemeral only | ✅ | ✅ |

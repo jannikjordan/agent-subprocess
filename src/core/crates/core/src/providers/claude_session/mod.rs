@@ -3,6 +3,7 @@
 mod adapter;
 mod agents;
 pub(crate) mod app_tools;
+pub(crate) mod chats;
 mod approvals;
 mod attribution;
 mod checked;

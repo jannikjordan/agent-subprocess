@@ -52,6 +52,14 @@ pub(crate) async fn at(deadline: Option<Instant>) {
     }
 }
 
+/// The time now as RFC 3339 UTC with `Z`, as JavaScript writes one.
+pub(crate) fn now_utc() -> Option<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let seconds = i64::try_from(now.as_secs()).ok()?;
+    let text = format(seconds, now.subsec_millis() * 1000)?;
+    Some(text.replace("+00:00", "Z"))
+}
+
 /// Format seconds and microseconds since the epoch as RFC 3339 UTC.
 fn format(seconds: i64, micros: u32) -> Option<String> {
     if !(MIN_SECONDS..=MAX_SECONDS).contains(&seconds) {

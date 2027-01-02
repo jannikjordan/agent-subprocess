@@ -960,6 +960,7 @@ SELF_TEST_FINISHED = {
                 ),
                 unique=True,
             ),
+            'kept_chats': Field(_array(_is_str), required=False, inner=(None,), unique=True),
             'error': Field(
                 _is_object,
                 required=False,

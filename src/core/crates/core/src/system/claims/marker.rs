@@ -5,7 +5,7 @@
 use super::entry::{admitted, path_hash};
 use super::{Claim, Namespace, Store};
 use crate::base::failure::Failure;
-use crate::providers::is_session_id;
+use crate::providers::{Provider, is_session_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -32,6 +32,19 @@ pub(crate) struct Marker {
     pub(crate) chats: Vec<String>,
     /// The mode of the entry of "local calls only" that the delete took away.
     pub(crate) mode: Option<String>,
+    /// The files a delete that the core does itself may remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) files: Option<ChatFiles>,
+}
+
+/// What one chat had on disk when its delete was recorded.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChatFiles {
+    /// The project folder that held it.
+    pub(crate) folder: String,
+    /// Each place with the identity of what was there.
+    pub(crate) found: Vec<(String, String)>,
 }
 
 impl Store {
@@ -58,6 +71,7 @@ impl Store {
         workspace: &Path,
         chats: &[String],
         mode: Option<String>,
+        files: Option<ChatFiles>,
     ) -> Result<Marker, Failure> {
         let binding = self.binding.get().ok_or_else(unwritten)?;
         Ok(Marker {
@@ -67,6 +81,7 @@ impl Store {
             workspace: path_hash(workspace),
             chats: chats.to_vec(),
             mode,
+            files,
         })
     }
 
@@ -87,13 +102,19 @@ impl Store {
         };
         let found = read().map_err(|_| unusable(&path))?;
         // A broken record is none of a former root either.
-        let own = self.marker_of(&found.root, Path::new(""), &found.chats, found.mode.clone())?;
+        let own = self.marker_of(&found.root, Path::new(""), &found.chats, None, None)?;
         let chats: BTreeSet<&str> = found.chats.iter().map(String::as_str).filter(|id| is_session_id(id)).collect();
         let whole = chats.len() == found.chats.len() && chats.contains(found.root.as_str()) && chats.contains(claim.id.as_str());
         let mode = found.mode.as_deref();
         let kept = mode.is_none_or(|mode| admitted(self.provider, mode));
         let bound = found.provider == own.provider && found.store == own.store;
-        if whole && kept && bound { Ok(Some(found)) } else { Err(unusable(&path)) }
+        // A delete the core does itself is one chat in one project folder.
+        let filed = self.provider != Provider::Claude
+            || found.chats.len() == 1
+                && found.files.as_ref().is_some_and(|files| {
+                    Path::new(&files.folder).file_name() == Some(files.folder.as_ref())
+                });
+        if whole && kept && bound && filed { Ok(Some(found)) } else { Err(unusable(&path)) }
     }
 
     /// The record on the chat whose claim is held, for a delete of `root`. A
@@ -183,7 +204,6 @@ fn unusable(path: &Path) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::Provider;
     use crate::system::platform::TemporaryDirectory;
     use crate::system::process::stop_channel;
     use std::time::Duration;
@@ -203,7 +223,7 @@ mod tests {
         let due = Instant::now() + Duration::from_secs(30);
 
         let claim = store.claim(ID, true, &stop, due).await.unwrap();
-        let marker = store.marker_of(ID, &home, &[ID.to_owned()], None).unwrap();
+        let marker = store.marker_of(ID, &home, &[ID.to_owned()], None, None).unwrap();
         store.write_marker(&claim, &marker).unwrap();
         assert!(store.marker(&claim, ID, &home).unwrap() == Some(marker.clone()));
         drop(claim);
@@ -233,11 +253,11 @@ mod tests {
         let due = Instant::now() + Duration::from_secs(30);
         let claim = store.claim(ID, true, &stop, due).await.unwrap();
 
-        let foreign = store.marker_of(ID, root.path(), &[ID.to_owned()], None).unwrap();
+        let foreign = store.marker_of(ID, root.path(), &[ID.to_owned()], None, None).unwrap();
         store.write_marker(&claim, &foreign).unwrap();
         assert!(store.marker(&claim, ID, &home).is_err(), "another workspace");
         let large = vec![ID.to_owned(); MAX_MARKER_BYTES as usize / ID.len()];
-        let large = store.marker_of(ID, root.path(), &large, None).unwrap();
+        let large = store.marker_of(ID, root.path(), &large, None, None).unwrap();
         assert_eq!(store.write_marker(&claim, &large).unwrap_err().message, UNWRITTEN);
         let kept = store.marker(&claim, ID, root.path()).unwrap();
         assert!(kept == Some(foreign.clone()), "the record before stays whole");

@@ -32,13 +32,10 @@ class ChatTest(ChatCase):
         self.assertEqual(result.outcome, "not_found", result)
         self.assertNotIn("thread/delete", self.requests())
 
-    async def test_only_one_full_id_and_only_codex_reach_a_cli(self):
+    async def test_only_one_full_id_reaches_a_cli(self):
         self.family()
         for chat in ("last", ROOT_ID[:8], ROOT_ID.upper(), ""):
             self.assert_failed(await self.delete(chat), "invalid_request")
-        for change in (self.client.delete_chat, self.client.archive_chat):
-            result = await change("claude", ROOT_ID, cwd=self.work)
-            self.assert_failed(result, "unsupported_setting", "not offered for Claude Code")
         self.assertEqual(self.requests(), [])
 
     async def test_a_chat_of_another_folder_is_refused(self):

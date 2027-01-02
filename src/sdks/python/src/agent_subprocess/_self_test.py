@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import _protocol_frames as frames
 from ._install import accept_operation
-from ._models import Provider, RunError
+from ._models import Provider, RunError, _restore_slots
 from ._codec.outbound import _argv, _encode, _provider
 from ._codec.results import Finished, OperationFacts
 from ._update import VersionCheck
@@ -35,7 +35,8 @@ class SelfTestReport:
     `planned_prompts` is what the features need and `sent_prompts` how many the
     core began to write to the CLI, `None` when no result says so. The CLI can
     turn one prompt into more requests to the model. `outcome` is `error` when
-    the test did not run to its end, and `error` says why.
+    the test did not run to its end, and `error` says why. The test deletes the
+    chats it stores; `kept_chats` names those it could not delete.
     """
 
     provider: Provider
@@ -49,6 +50,9 @@ class SelfTestReport:
     model: str | None = None
     check: VersionCheck | None = None
     error: RunError | None = None
+    kept_chats: tuple[str, ...] = ()
+
+    __setstate__ = _restore_slots
 
 
 _FRAMES = {"hello": frames.HELLO, "finished": frames.SELF_TEST_FINISHED}
@@ -101,6 +105,7 @@ class SelfTestOperation(OperationFacts):
             data.get("version"), data.get("model"),
             None if check is None else VersionCheck(check["status"], check.get("code"), check.get("message")),
             None if error is None else RunError(**error),
+            tuple(data.get("kept_chats", ())),
         ))
 
     def failure(self, error: RunError) -> Finished:

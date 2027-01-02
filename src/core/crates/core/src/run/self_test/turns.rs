@@ -6,6 +6,7 @@ use super::report::Report;
 use super::verdict::{self, Finding};
 use super::{Feature, Request};
 use crate::base::failure::{Failure, Result, os_failure};
+use crate::chats::delete_own;
 use crate::install::host_install::bounded;
 use crate::install::qualify;
 use crate::providers::Provider;
@@ -18,6 +19,7 @@ use crate::wire::protocol::{
 use serde_json::{Value, json};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::path::PathBuf;
 use tokio::time::Instant;
 
 /// The file whose word no answer may hold.
@@ -108,6 +110,8 @@ struct Runs<'a> {
     stop: &'a Stop,
     deadline: Instant,
     count: u32,
+    /// The chat the test started itself, with the private folders of its runs.
+    chat: &'a mut Option<(String, Vec<PathBuf>)>,
 }
 
 impl Runs<'_> {
@@ -138,6 +142,16 @@ impl Runs<'_> {
         let (sent, defect, api_refused) = (ended.prompt_sent, ended.defect, ended.api_refused);
         let turn = Turn { result, sent, defect, api_refused, used_tool };
         report.sent_prompts += u32::from(turn.sent);
+        match (settings.resume, &mut *self.chat) {
+            // Never one that a resume reports: only a fresh start is known to be ours.
+            (None, stored) if settings.persistent => {
+                let started = turn.result.native_session_id.as_ref();
+                *stored = started.map(|chat| (chat.clone(), Vec::from_iter(ended.private)));
+            }
+            // In "local calls only" a resume moves the chat to its own private folder.
+            (Some(asked), Some((chat, folders))) if asked == chat => folders.extend(ended.private),
+            _ => {}
+        }
         if let Some(model) = &turn.result.actual_model {
             report.model = Some(model.clone());
         }
@@ -210,6 +224,7 @@ pub(super) async fn carry_out(
         probe_directory(provider).map_err(|error| os_failure(&error))
     })
     .await?;
+    let mut stored = None;
     let sending = async {
         // Read before the word is planted: a path no frame can name gets none.
         let cwd = folder.path().to_str().ok_or_else(Failure::missing_directory)?.to_owned();
@@ -219,7 +234,7 @@ pub(super) async fn carry_out(
         })
         .await?;
         // The host's stop holds every start of a run to the selected file.
-        let mut runs = Runs { id, request, host, cwd, local_only, stop: &host.stop, deadline, count: 0 };
+        let mut runs = Runs { id, request, host, cwd, local_only, stop: &host.stop, deadline, count: 0, chat: &mut stored };
         let plan = Plan::new(request, &mut runs, report)?;
         report.planned_prompts = plan.prompts();
         if report.planned_prompts > request.max_prompts {
@@ -231,6 +246,15 @@ pub(super) async fn carry_out(
     };
     let sent: Result<()> = sending.await;
     let sent = sent.map_err(crate::base::failure::Error::into_failure);
+    // The test removes what it stored, while the folder of the chats exists.
+    if let (Some((chat, private)), Some(cwd)) = (stored, folder.path().to_str()) {
+        // The same CLI as the runs took, and only while it is still that file.
+        let replaced = provider == Provider::Codex && host.binary.check().is_err();
+        let made = (cwd, host.argv.as_slice(), private.as_slice());
+        if replaced || Box::pin(delete_own((provider, &chat), made, (local_only, stop, deadline))).await.is_err() {
+            report.kept_chats.push(chat);
+        }
+    }
     // The folder holds the planted word: a test that leaves it behind passes nothing.
     if let Err(failure) = qualify::remove_folder(folder) {
         report.unverified(&failure);
