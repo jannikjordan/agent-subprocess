@@ -172,6 +172,9 @@ class CoreTextTests(TestCase):
             _trust.TrustOperation("codex", budget=10.0, executable=None, **request).frame(10.0)
         self.assertEqual(str(refused.exception), "Workspace trust flags must be booleans.")
         self.assertEqual(_core_answer(request), ("invalid_request", "Invalid workspace trust request."))
+        operation = _trust.TrustOperation("codex", budget=10.0, executable=None, **request)
+        result = operation.failure(RunError(refused.exception.code, str(refused.exception))).result
+        self.assertEqual(result.message, "Workspace trust flags must be booleans.")
 
     @staticmethod
     def _trust_request(folder, changes):

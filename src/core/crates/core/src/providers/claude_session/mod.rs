@@ -8,6 +8,8 @@ mod attribution;
 mod checked;
 #[cfg(all(test, unix))]
 mod checked_tests;
+#[cfg(all(test, unix))]
+pub(crate) use checked_tests::give_up_beside_a_sub_agent;
 mod clear;
 #[cfg(all(test, unix))]
 mod clear_tests;
@@ -272,6 +274,8 @@ struct Connection<'a> {
     effort: Option<String>,
     turn: Option<Turn>,
     turns: attribution::Attribution,
+    /// How many stops were repeated in this session.
+    stop_repeats: u64,
     cleared: clear::Cleared,
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,

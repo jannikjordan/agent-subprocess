@@ -1,6 +1,6 @@
 //! What a step does to the fake's own process, its terminal and its locks.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -47,21 +47,6 @@ pub(crate) fn change_terminal_mode() -> Result<(), String> {
 pub(crate) fn descriptor_open(descriptor: u64) -> bool {
     // Linux links /dev/fd to /proc/self/fd; macOS serves it from fdesc.
     cfg!(unix) && fs::symlink_metadata(format!("/dev/fd/{descriptor}")).is_ok()
-}
-
-pub(crate) fn hold_lock(path: &Path) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|error| format!("open lock {}: {error}", path.display()))?;
-    file.lock()
-        .map_err(|error| format!("lock {}: {error}", path.display()))?;
-    // The lock must last as long as this process, so its handle is never closed.
-    std::mem::forget(file);
-    Ok(())
 }
 
 #[cfg(unix)]

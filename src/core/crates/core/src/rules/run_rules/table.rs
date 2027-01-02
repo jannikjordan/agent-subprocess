@@ -103,6 +103,7 @@ pub(crate) const STATUS_IMAGE_INVENTORY: &str = "Request provider inventory with
 pub(crate) const STATUS_GUARD_MINIMUM: &str = "The usage guard requires {label} CLI {version} or newer.";
 pub(crate) const STATUS_GUARD_UNVERIFIED: &str = "The usage guard has no live verification for this provider and system.";
 pub(crate) const STATUS_IMAGE_MINIMUM: &str = "Image input requires {label} CLI {version} or newer.";
+pub(crate) const STATUS_ISOLATED_MINIMUM: &str = "Live text of a restricted {label} run requires {label} CLI {version} or newer.";
 pub(crate) const STATUS_GUARD_PARTIAL: &str = "Only the {window} window is live-verified.";
 pub(crate) const STATUS_TEMPLATE_MINIMUM: &str = "Template images require {label} CLI {version} or newer.";
 pub(crate) const STATUS_TEMPLATE_PENDING: &str = "Requestable. Templates with image generation have no live test.";
@@ -216,7 +217,7 @@ pub(super) const NATIVE_CONFIGURED: &str = "native_tools is unavailable with per
 pub(super) const NATIVE_RESUME: &str = "native_tools is unavailable when resuming a native session.";
 pub(super) const NATIVE_UNMAPPED: &str = "The provider has no qualified mapping for this native tool.";
 pub(super) const NATIVE_DEFERRED: &str = "This native tool is deferred pending reach and usage qualification.";
-pub(super) const NATIVE_CODEX_SEARCH_UNAVAILABLE: &str = "Restricted Codex web search requires a way to verify that the local exec tool is absent.";
+pub(super) const NATIVE_CODEX_SEARCH_UNAVAILABLE: &str = "Restricted Codex runs offer no web search: Codex's web tool also opens and clicks pages, a domain limit holds only for the search, its events are incomplete and Codex does not report which tools it offers.";
 pub(super) const NATIVE_UNVERIFIED: &str = "This native tool or its requested combination is unavailable on this route.";
 pub(crate) const NATIVE_REMEDY: &str = "Omit native_tools or use a worker with verified support for the requested tool and route.";
 pub(super) const NATIVE_CONFIGURED_REMEDY: &str = "Omit native_tools for a configured run or interactive user_cli session.";
@@ -325,13 +326,13 @@ pub(super) const RULES: &[Rule] = &[
     Rule {
         provider: &["codex"],
         os: &[],
-        permissions: &["prompt_only", "workspace_read"],
+        permissions: &["workspace_read"],
         retention: &[],
         features: &["answer_deltas"],
         min_features: 0,
         fallback: false,
         code: "unsupported_setting",
-        reason: "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches.",
+        reason: "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". A restricted Codex run streams on a thread without a shell tool, which Codex needs to read the workspace.",
     },
     // codex_reports_retention
     Rule {
@@ -418,7 +419,13 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("answer_deltas", "claude", "win32", "prompt_only", "persistent"),
     ("answer_deltas", "claude", "win32", "prompt_only", "resume"),
     ("answer_deltas", "claude", "win32", "user_cli", "ephemeral"),
+    ("answer_deltas", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("answer_deltas", "codex", "darwin", "prompt_only", "persistent"),
+    ("answer_deltas", "codex", "darwin", "prompt_only", "resume"),
     ("answer_deltas", "codex", "darwin", "user_cli", "ephemeral"),
+    ("answer_deltas", "codex", "linux", "prompt_only", "ephemeral"),
+    ("answer_deltas", "codex", "linux", "prompt_only", "persistent"),
+    ("answer_deltas", "codex", "linux", "prompt_only", "resume"),
     ("answer_deltas", "codex", "linux", "user_cli", "ephemeral"),
     ("answer_deltas", "codex", "win32", "user_cli", "ephemeral"),
     ("run_user_cli", "claude", "darwin", "user_cli", "ephemeral"),

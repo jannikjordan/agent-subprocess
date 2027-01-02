@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 import test_native_sessions as scripts
-from _rule_answers import UNLISTED_MODELS, error_fields, settle, tracked
+from _rule_answers import EXPECTED_FRAMES, error_fields, settle, tracked
 from _rule_usage import _codex as usage_dialogue
 from _rule_values import _CLAUDE_ACCOUNT, CASES, CODEX_ACCOUNT, request_fields, unreported, values
 from _rule_values import scenario as provider_scenario
@@ -256,7 +256,7 @@ def _reached(recorder, directory: Path, provider: str) -> dict:
         # A script step that lost the race with the end of the session says nothing.
         # A broken fixture answers nothing about the SDK, so it is never recorded.
         if "assertion_failed" in entry and not any(
-                known in entry["assertion_failed"] for known in (*_LATE, UNLISTED_MODELS)):
+                known in entry["assertion_failed"] for known in (*_LATE, *EXPECTED_FRAMES)):
             raise RuntimeError(f"The fake CLI did not get what {directory.name} scripts: {entry['assertion_failed']}")
         if "argv" in entry and entry["kind"] in ("session", "run"):
             launches.append(entry["argv"])

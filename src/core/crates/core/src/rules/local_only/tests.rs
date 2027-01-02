@@ -1,4 +1,5 @@
 use super::allowlist::{Operation, Profile, Route, check, route_rule};
+use super::{refused, without_the_mode};
 use super::rows;
 use crate::account::host_auth::Method;
 use crate::providers::Provider;
@@ -78,7 +79,6 @@ fn codex_runs_serve_text_only() {
         (Route { profile: Profile::WorkspaceRead, ..base }, "shell tool"),
         (Route { profile: Profile::AppTools, ..base }, "app tools"),
         (Route { reports: true, ..base }, "reports"),
-        (Route { answer_deltas: true, ..base }, "answer deltas"),
         (Route { turn_limit: true, ..base }, "turn limit"),
     ];
     for (route, reason) in cases {
@@ -147,4 +147,12 @@ fn the_host_owned_programs_are_named_as_not_checked() {
     let rows = rows(true);
     let row = rows.iter().find(|row| row["name"] == "program_ownership").unwrap();
     assert_eq!(row["state"], "not_checked");
+}
+
+#[test]
+fn a_renamed_refusal_keeps_what_the_failure_knows() {
+    let failure = refused("This run", "a rule").defect().account_wide();
+    let renamed = without_the_mode(failure, "Live text");
+    assert_eq!(renamed.code, "unsupported_setting");
+    assert!(renamed.shows_a_defect() && renamed.is_account_wide());
 }

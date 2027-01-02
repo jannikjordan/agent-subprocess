@@ -68,6 +68,22 @@ pub(super) fn spawn(call: &str, extra: Value) -> Value {
     frame
 }
 
+/// For the driver's test of its limit: give up the open turn beside a
+/// sub-agent whose end never comes.
+pub(crate) async fn give_up_beside_a_sub_agent(events: &Arc<ProviderEvents>) {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (mut connection, _peer) = open(&settings, events, &store);
+    connection.receive(spawn("call", json!({})), false).await.unwrap();
+    let mut run = background("task_started");
+    run["task_type"] = json!("local_agent");
+    run["tool_use_id"] = json!("call");
+    connection.receive(run, false).await.unwrap();
+    connection.turns.await_init();
+    connection.turns.init_by = Some(Instant::now());
+    connection.expire_attribution().await.unwrap();
+}
+
 pub(super) fn question(id: &str) -> Value {
     json!({"type":"control_request", "request_id":id, "request":{"subtype":"can_use_tool",
         "tool_name":"Bash", "input":{"command":"true"}, "tool_use_id":id}})

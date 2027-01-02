@@ -2,6 +2,7 @@
 //! startup, model catalog, thread settings, turn binding, usage and completion.
 //! The route decides what has to be confirmed first and which items it allows.
 
+use super::answer::starts_another;
 use super::adapter::{
     account_changed, account_drift, http_status, turn_failure, turn_id, turn_outcome, unexpected_response,
 };
@@ -15,6 +16,7 @@ use crate::rules::model_catalog::CodexCatalog;
 use crate::run::operation::{MAX_ANSWER_BYTES, check_answer_bytes};
 use crate::system::process::{Reply, Stop, check_deadline};
 use crate::providers::{CodexTurnAnswer, foreign_tool, other_turn, recognized_error, turn_failed};
+use crate::providers::Provider;
 use crate::run::run_usage::{RunUsage, ThreadUsage, Totals};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -30,6 +32,10 @@ pub(crate) enum TurnUpdate {
     Rerouted(Option<String>),
     Started,
     Usage(RunUsage),
+    /// Live text of the message that is being written.
+    Delta(String),
+    /// Another message starts, or none counts: the live text is void.
+    Restart,
     Answered(Option<String>),
     /// The status the API gave with an error, which need not be the last one.
     ApiStatus(Option<u64>),
@@ -39,7 +45,9 @@ pub(crate) enum TurnUpdate {
 /// A request the route sends while the prompt is held.
 pub(crate) struct Call(pub(crate) &'static str, pub(crate) Value);
 
+mod compaction;
 mod turn;
+use compaction::Compaction;
 
 /// What was outstanding when Codex rejected a request.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,6 +99,14 @@ pub(crate) trait Route {
     /// The settings of that request beyond the common ones, and the
     /// instructions that replace Codex's own, if the route has any.
     fn thread_settings(&mut self, params: &mut Value) -> Option<Cow<'static, str>>;
+    /// Whether the run asked for the answer's text while it is written.
+    fn streams(&self) -> bool {
+        false
+    }
+    /// Whether the run compacts its chat: no prompt follows the checks.
+    fn compacts(&self) -> bool {
+        false
+    }
     /// Settings of `turn/start` beyond the prompt.
     fn turn_settings(&self, _params: &mut Value) {}
     /// Whether the opened thread is kept the way the route asked: by default
@@ -213,6 +229,10 @@ pub(crate) struct HeldTurn<R> {
     /// Set by the writer once the prompt is out.
     delivered: Arc<AtomicBool>,
     answer: Option<CodexTurnAnswer>,
+    /// The message whose live text was published last.
+    shown: Option<String>,
+    /// The live text of the shown message until Codex confirms the turn.
+    held_text: String,
     answer_bytes: usize,
     /// A hash of every completed side message.
     side_notes: HashMap<String, u64>,
@@ -221,6 +241,7 @@ pub(crate) struct HeldTurn<R> {
     usage: Option<ThreadUsage>,
     /// A final turn error, which explains the outcome that follows it.
     turn_error: Option<Failure>,
+    compaction: Compaction,
 }
 
 impl<R: Route> HeldTurn<R> {
@@ -245,11 +266,14 @@ impl<R: Route> HeldTurn<R> {
             turn: None,
             delivered: Arc::default(),
             answer: None,
+            shown: None,
+            held_text: String::new(),
             answer_bytes: 0,
             side_notes: HashMap::new(),
             hasher: RandomState::new(),
             usage: None,
             turn_error: None,
+            compaction: Compaction::default(),
         }
     }
 
@@ -284,6 +308,11 @@ impl<R: Route> HeldTurn<R> {
     /// The refusal that explains a stop, if the turn was not released in time.
     pub(crate) fn expiry_behind(&self, code: &str) -> Option<Failure> {
         (self.stage == Stage::Expired && code == "cancelled").then(|| self.route.too_late())
+    }
+
+    /// Whether the compaction that was asked for is proven.
+    pub(crate) fn compacted(&self) -> bool {
+        self.compaction.done
     }
 
     /// Give up on a turn that is still held. Returns whether the CLI has to stop.
@@ -373,11 +402,17 @@ impl<R: Route> HeldTurn<R> {
     fn release(&mut self, admit: impl FnMut() -> Result<(), Failure> + Send + 'static) -> Reply {
         self.stage = Stage::Released;
         self.usage = self.route.usage_baseline().map(ThreadUsage::new);
-        let mut params = json!({
-            "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
-        });
-        self.route.turn_settings(&mut params);
-        let turn = self.request("turn/start", params);
+        let turn = if self.route.compacts() {
+            // No text of the app is sent.
+            self.request("thread/compact/start", json!({"threadId":self.thread}))
+        } else {
+            let mut params = json!({
+                "threadId":self.thread, "input":[{"type":"text", "text":self.prompt}],
+            });
+            self.route.turn_settings(&mut params);
+            self.request("turn/start", params)
+        };
+        // A compaction counts as a prompt, as it makes the model work.
         Reply::SendPrompt(rpc(&[turn]), Box::new(admit), Arc::clone(&self.delivered))
     }
 
@@ -472,7 +507,15 @@ impl<R: Route> HeldTurn<R> {
                 None => Reply::Nothing,
             }),
             Stage::Released | Stage::Finished => {
-                self.bind(result)?;
+                if self.route.compacts() {
+                    self.acknowledged(result)?;
+                } else {
+                    self.bind(result)?;
+                    let text = std::mem::take(&mut self.held_text);
+                    if !text.is_empty() {
+                        publish(TurnUpdate::Delta(text))?;
+                    }
+                }
                 Ok(Reply::Nothing)
             }
             Stage::Attested => Err(unexpected_response()),

@@ -33,12 +33,12 @@ SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 # How the fake reports a frame its dialogue does not script.
 _OTHER_FRAME = ("expected a frame", "method was")
 # The Codex probe of the slot dialogue ends at the usage read. A run that reaches it
-# is configured after all: images and image generation read the configuration next,
-# a usage guard the sign-in state. The answer the SDK gives then is recorded.
+# is configured after all: images, image generation and live text read the
+# configuration next, a usage guard the sign-in state. The answer the SDK gives then is recorded.
 # A restricted run with a short name asks for the model list on a second App Server
 # start, which the account dialogue meets instead: the run has no list.
 UNLISTED_MODELS = 'method was "model/list", expected "account/read"'
-_EXPECTED_FRAMES = (*(f'method was "{method}", expected "account/rateLimits/read"'
+EXPECTED_FRAMES = (*(f'method was "{method}", expected "account/rateLimits/read"'
                       for method in ("config/read", "getAuthStatus")),
                     UNLISTED_MODELS)
 # Concurrent launches; refusals are instant and only accepted requests start processes.
@@ -301,7 +301,7 @@ class Recorder(StatusQueries):
         """The answer of the last case and how often it invoked a CLI.
 
         A refused run may close a probe early, which the fake notes. A frame its
-        dialogue does not script is one of `_EXPECTED_FRAMES` or a broken fixture."""
+        dialogue does not script is one of `EXPECTED_FRAMES` or a broken fixture."""
         await settle()
         entries = []
         for provider in PROVIDERS:
@@ -313,7 +313,7 @@ class Recorder(StatusQueries):
                 continue
             observed.unlink()
         for message in (entry.get("assertion_failed", "") for entry in entries):
-            if message.startswith(_OTHER_FRAME) and not message.startswith(_EXPECTED_FRAMES):
+            if message.startswith(_OTHER_FRAME) and not message.startswith(EXPECTED_FRAMES):
                 # Not an Exception: no case may record it as its answer.
                 raise SystemExit(f"The fake CLI got a frame no dialogue expects: {message}")
         return [*answer, sum("argv" in entry for entry in entries)]

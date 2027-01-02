@@ -1,11 +1,13 @@
 """Turns the CLI starts by itself after background work ended, with a fake CLI."""
 
+import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _scenarios import observations
 from _session_cases import older_sdk_request
 from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, TurnFinished, TurnStarted
 from test_native_sessions import (
@@ -172,12 +174,19 @@ class ProviderTurnTest(ProviderTurnCase):
             self.assertEqual(self.whose(done), [(True, ["card"], "completed"), (False, ["mine"], "completed")])
             await self.close(session, events)
 
+    def messages(self):
+        """The texts of the user messages the CLI has received."""
+        return [record["received"]["message"]["content"] for record in observations(self.root, "claude")
+                if record.get("received", {}).get("type") == "user"]
+
     async def unassigned(self, reason):
         script = self.script(
             user("Second"), native("claude.system_init"), said("whose"), ended("whose", 2),
             claude_control("interrupt", "unassigned-2"),
             native("claude.control_success", response={"request_id": "unassigned-2"}),
-            ended("", 9, user_message_uuid=MINE), user("Third"), native("claude.system_init"), said("third", user_message_uuid=MINE),
+            ended("", 9, user_message_uuid=MINE),
+            # The stop covers the sub-agents too: the next message waits for their end.
+            {"wait_for_file": "sub-agent-ends"}, task("task_updated", patch={"status": "killed"}), user("Third"), native("claude.system_init"), said("third", user_message_uuid=MINE),
             ended("third", 3, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
@@ -187,7 +196,12 @@ class ProviderTurnTest(ProviderTurnCase):
             done = await self.turns(events, 1 if reason is None else 2)
             _, texts, finished = done[-1]
             self.assertEqual((texts, finished.outcome, finished.error.reason), ([], "failed", reason))
-            await self.accepted(session.send("Third"))
+            third = asyncio.ensure_future(session.send("Third"))
+            # Long enough for a message that is not held to reach the CLI.
+            await asyncio.sleep(0.5)
+            self.assertNotIn("Third", self.messages())
+            (self.root / "sub-agent-ends").touch()
+            await self.accepted(third)
             [(_, texts, finished)] = await self.turns(events)
             self.assertEqual((texts, finished.outcome), (["third"], "completed"))
             await self.close(session, events)

@@ -41,6 +41,9 @@ impl<R: Route> HeldTurn<R> {
         params: &Value,
         mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
     ) -> Result<Reply, Failure> {
+        if self.route.compacts() {
+            return self.compaction_notification(method, params, publish);
+        }
         let in_turn = params["threadId"] == self.thread
             && self.turn.as_ref().is_some_and(|turn| params["turnId"] == *turn);
         match method {
@@ -52,6 +55,12 @@ impl<R: Route> HeldTurn<R> {
                 publish(TurnUpdate::Started)?;
             }
             "item/started" | "item/completed" => self.item(method, params)?,
+            "item/agentMessage/delta" if self.route.streams() => {
+                if !in_turn {
+                    return Err(other_turn());
+                }
+                self.delta(params, publish)?;
+            }
             "thread/tokenUsage/updated" if in_turn => {
                 let totals = Totals::app_server(params);
                 if let Some(usage) = self.usage.as_mut().and_then(|usage| usage.observe(totals)) {
@@ -69,6 +78,38 @@ impl<R: Route> HeldTurn<R> {
             _ => {}
         }
         Ok(Reply::Nothing)
+    }
+
+    /// Publish the live text of one delta, if its message is known to be the
+    /// answer. A new message replaces what is shown instead of extending it.
+    fn delta(
+        &mut self,
+        params: &Value,
+        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let finished = self.stage == Stage::Finished;
+        let answer = self.answer.as_ref().ok_or_else(unexpected_response)?;
+        let Some((item, text)) = answer.delta(params, finished)? else {
+            return Ok(());
+        };
+        if !answer.declared_final(item) {
+            return Ok(());
+        }
+        // Until Codex answers `turn/start`, its turn ID can still be refuted.
+        let restart = starts_another(&mut self.shown, item);
+        if self.pending.is_some() {
+            // Nothing was shown yet, so a new message just replaces the text.
+            if restart {
+                self.held_text.clear();
+            }
+            check_answer_bytes(self.held_text.len() + text.len(), MAX_ANSWER_BYTES)?;
+            self.held_text.push_str(text);
+            return Ok(());
+        }
+        if restart {
+            publish(TurnUpdate::Restart)?;
+        }
+        publish(TurnUpdate::Delta(text.to_owned()))
     }
 
     /// Codex still reports a compacted turn as completed, so the item decides.
@@ -91,6 +132,9 @@ impl<R: Route> HeldTurn<R> {
         }
         let finished = self.stage == Stage::Finished;
         let answer = self.answer.as_mut().ok_or_else(unexpected_response)?;
+        let id = params["item"]["id"].as_str().unwrap_or_default();
+        // Live text went by the phase Codex first named, so it has to stay.
+        let named = self.route.streams().then(|| answer.phase(id).map(str::to_owned)).flatten();
         // A side message is bound like any item, but not as answer text.
         let side = self.route.side_message(&params["item"]);
         let replay = if side {
@@ -100,6 +144,9 @@ impl<R: Route> HeldTurn<R> {
         } else {
             answer.observe(method, params, finished)?
         };
+        if named.is_some_and(|named| answer.phase(id) != Some(named.as_str())) {
+            return Err(Failure::protocol("Codex changed the phase of an assistant item."));
+        }
         if taken {
             return self.route.item(method, params, finished);
         }
@@ -169,6 +216,10 @@ impl<R: Route> HeldTurn<R> {
         let text = answer.final_text()?.map(str::to_owned);
         if let Some(usage) = self.usage.as_mut().and_then(ThreadUsage::complete) {
             publish(TurnUpdate::Usage(usage.current))?;
+        }
+        // Live text without a final answer must not stay on display.
+        if text.is_none() && self.shown.is_some() {
+            publish(TurnUpdate::Restart)?;
         }
         publish(TurnUpdate::Answered(text))?;
         Ok(Reply::Close)

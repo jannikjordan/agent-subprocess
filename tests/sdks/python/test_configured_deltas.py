@@ -71,11 +71,16 @@ class SelectionTest(unittest.TestCase):
                 if ordinary:
                     preflight(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
 
-    def test_clean_codex_remedy_requires_build_only_without_configured_qualification(self):
+    def test_codex_without_a_restricted_route_names_the_configured_run(self):
         for ordinary, delta in itertools.product((False, True), repeat=2):
-            with evidence_off(*closed_rows('codex', ordinary=ordinary, delta=delta)):
+            with self.subTest(ordinary=ordinary, delta=delta), evidence_off(
+                    *closed_rows('codex', ordinary=ordinary, delta=delta)):
+                selected = RunRequest('codex', '.', Prompt.text('Synthetic'), answer_deltas=True)
+                if delta and host_os() != 'win32':
+                    preflight(selected)
+                    continue
                 with self.assertRaises(RunSettingError) as caught:
-                    preflight(RunRequest('codex', '.', Prompt.text('Synthetic'), answer_deltas=True))
+                    preflight(selected)
                 self.assertEqual('Requires a Codex build' in caught.exception.message, not (ordinary and delta))
                 self.assertIn('permissions="user_cli", workspace_trusted=True', caught.exception.message)
                 self.assertIn('omit approval_policy, omit approval_timeout_seconds', caught.exception.message)

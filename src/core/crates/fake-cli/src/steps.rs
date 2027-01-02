@@ -2,7 +2,7 @@
 
 use crate::scenario::resolve;
 use serde_json::{Map, Value};
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{self, Command, Stdio};
@@ -66,6 +66,37 @@ pub fn status(map: &Map<String, Value>, key: &str) -> Result<Option<i32>, String
         .and_then(|number| i32::try_from(number).ok())
         .map(Some)
         .ok_or_else(|| format!("{key} must be an exit code that fits 32 bits, got {value}"))
+}
+
+/// Lock the file at `path` until this process ends.
+pub fn hold_lock(path: &Path) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("open lock {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("lock {}: {error}", path.display()))?;
+    // The lock must last as long as this process, so its handle is never closed.
+    std::mem::forget(file);
+    Ok(())
+}
+
+/// Whether a process holds the lock of the file at `path`.
+pub fn lock_held(path: &Path) -> Result<bool, String> {
+    let error = |error: io::Error| format!("probe lock {}: {error}", path.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(cause)) => Err(error(cause)),
+    }
 }
 
 /// Run a step that does not depend on the binary: output, sleeping, files

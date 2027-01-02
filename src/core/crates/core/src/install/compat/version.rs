@@ -172,6 +172,10 @@ pub(crate) fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Op
 pub(crate) const CLAUDE_CONFIGURED_MINIMUM: [u32; 3] = [2, 1, 348];
 pub(crate) const CODEX_CONFIGURED_MINIMUM: [u32; 3] = [0, 178, 0];
 
+/// The oldest Codex release whose isolated thread was measured with live text
+/// and compaction.
+pub(crate) const CODEX_ISOLATED_MINIMUM: [u32; 3] = [0, 180, 0];
+
 pub(super) fn version_failure(
     provider: Provider,
     output: &[u8],

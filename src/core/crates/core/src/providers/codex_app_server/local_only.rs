@@ -1,10 +1,13 @@
-//! The Codex text turn of "local calls only": an App Server thread without an
-//! environment, whose prompt waits until Codex has reported its requirements,
-//! configuration layers, settings, features and MCP servers. Everything a
-//! report does not show as closed ends the run.
+//! The isolated Codex text turn: an App Server thread without an environment,
+//! whose prompt waits until Codex has reported its requirements, configuration
+//! layers, settings, features and MCP servers. Everything a report does not
+//! show as closed ends the run. Every run of "local calls only" takes it, and
+//! so does one that asks for live text or for `compact()`.
 
+mod activity;
 mod proving;
 pub(crate) use proving::qualification;
+use activity::activity;
 
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::proof::{
@@ -20,6 +23,7 @@ use crate::providers::{
     Launch, codex_app_server_launch, codex_local_only_settings, codex_required_features,
     codex_thread_features, recognized_error,
 };
+use crate::rules::compact::not_compacted;
 use crate::rules::local_only::refused;
 use crate::run::run_usage::Totals;
 use crate::system::claims::Store;
@@ -71,6 +75,10 @@ pub(crate) struct Run<'a> {
     pub(crate) environment: Vec<(OsString, OsString)>,
     /// The schema the answer has to match.
     pub(crate) output_schema: Option<Value>,
+    /// Whether the answer's text is published while it is written.
+    pub(crate) live_text: bool,
+    /// Whether the run compacts its chat instead of answering a prompt.
+    pub(crate) compact: bool,
 }
 
 enum Step {
@@ -87,6 +95,8 @@ pub(crate) struct LocalText {
     store: Store,
     environment: Vec<(OsString, OsString)>,
     output_schema: Option<Value>,
+    live_text: bool,
+    compact: bool,
     /// The `sqlite_home` of the effective configuration.
     sqlite_home: Value,
     chat: Chat,
@@ -122,6 +132,8 @@ impl LocalText {
             account_folder: run.account_folder,
             environment: run.environment,
             output_schema: run.output_schema,
+            live_text: run.live_text,
+            compact: run.compact,
             sqlite_home: Value::Null,
             chat: run.chat,
             asked: Value::Null,
@@ -219,35 +231,6 @@ fn among_sessions(path: &Value, account_folder: &Path) -> bool {
         canonicalize(existing).ok().map(|existing| existing.join(rest))
     });
     plain && resolved.is_some_and(|path| path.starts_with(sessions))
-}
-
-/// A tool the model used, which the mode has none of.
-fn used_tool() -> Failure {
-    contradicted("Codex used a tool").defect()
-}
-
-/// What the model or a hook did, in any message about it.
-fn activity(message: &Message) -> Option<Failure> {
-    match message {
-        Message::Request { method, .. } => {
-            (method.starts_with("item/") || method.starts_with("mcpServer/")).then(used_tool)
-        }
-        Message::Notification { method, params } => match method.as_str() {
-            "hook/started" => Some(contradicted("Codex ran a hook")),
-            "item/started" | "item/completed" => {
-                match params.as_ref().and_then(|params| params["item"]["type"].as_str()) {
-                    Some("userMessage" | "reasoning" | "agentMessage" | "contextCompaction") => None,
-                    Some("hookPrompt") => Some(contradicted("Codex ran a hook")),
-                    _ => Some(used_tool()),
-                }
-            }
-            method => {
-                let answer = method.starts_with("item/agentMessage/") || method.starts_with("item/reasoning/");
-                (method.starts_with("item/") && !answer).then(used_tool)
-            }
-        },
-        _ => None,
-    }
 }
 
 impl LocalText {
@@ -395,6 +378,7 @@ impl Route for LocalText {
         recognized_error(&error.message)
             .filter(|failure| matches!(failure.code, "auth_required" | "quota_exceeded"))
             .unwrap_or_else(|| match request {
+                Rejected::Turn if self.compact => not_compacted(Provider::Codex, false),
                 Rejected::Turn => Failure::new("provider_error", "Codex rejected the prompt."),
                 _ => unproven(),
             })
@@ -458,6 +442,14 @@ impl Route for LocalText {
         }
         self.asked = params.clone();
         None
+    }
+
+    fn compacts(&self) -> bool {
+        self.compact
+    }
+
+    fn streams(&self) -> bool {
+        self.live_text
     }
 
     fn turn_settings(&self, params: &mut Value) {

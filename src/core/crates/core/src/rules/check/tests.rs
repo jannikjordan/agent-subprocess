@@ -231,17 +231,17 @@ fn later(outcome: &[Value]) -> String {
 /// A rule that `check` loses moves a case into a kind and changes its count.
 const LEFT: &[(&str, [usize; 3])] = &[
     ("built by the SDK", [136, 120, 120]),
-    ("starts a CLI", [469, 429, 429]),
+    ("starts a CLI", [474, 434, 429]),
     ("A session ID must be a lowercase UUID.", [4, 4, 4]),
     ("An image is malformed or outside the supported media limits.", [9, 12, 12]),
-    ("Choose an existing working directory.", [34, 34, 34]),
+    ("Choose an existing working directory.", [35, 35, 34]),
     ("Claude user configuration discovery is ambiguous.", [7, 7, 7]),
     ("Codex user configuration discovery is ambiguous.", [7, 7, 7]),
     ("Image input has no live-qualified route for this request.", [6, 6, 0]),
     ("Model or effort is not a valid identifier.", [55, 55, 55]),
     ("Resuming a session needs a persistent session.", [32, 24, 24]),
     ("Supply a nonempty prompt within the 1 MiB limit without NUL characters.", [2, 2, 2]),
-    ("The SDK sent an invalid protocol frame.", [7, 7, 7]),
+    ("The SDK sent an invalid protocol frame.", [8, 8, 7]),
     ("The output schema is outside the supported subset.", [25, 25, 25]),
     ("The prompt exceeds the 1 MiB limit.", [4, 4, 4]),
     ("The request frame is invalid.", [14, 14, 14]),
@@ -252,7 +252,7 @@ const LEFT: &[(&str, [usize; 3])] = &[
 ];
 
 /// The accepted runs recorded beside the grid, on macOS, Linux, Windows.
-const ACCEPTED: [usize; 3] = [216, 214, 214];
+const ACCEPTED: [usize; 3] = [217, 215, 214];
 
 struct Tally {
     system: String,
