@@ -203,6 +203,8 @@ mod tests {
         assert_eq!(folders.matching(&[ID.to_owned()], false), Ok(vec![ID.to_owned()]));
         std::fs::hard_link(&file, root.path().join("second")).unwrap();
         assert!(folders.archived(&file, ID).is_err(), "a shared file");
+        folders.until.1 = Instant::now();
+        assert!(folders.matching(&[], false).is_err(), "the time is checked between two files");
 
         folders.recheck().unwrap();
         std::fs::rename(home.join("sessions"), home.join("moved")).unwrap();

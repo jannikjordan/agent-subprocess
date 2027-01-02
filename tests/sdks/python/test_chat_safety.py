@@ -66,10 +66,12 @@ class ChatSafetyTest(ChatCase):
         self.assertEqual(self.requests(), ["initialize"])
 
     async def test_a_sub_agent_under_another_chat_is_refused_and_named(self):
-        self.family()
-        self.chats[CHILD]["reports"] = OTHER
-        self.mode(None)
-        await self.assert_untouched("session_busy", CHILD)
+        for name, parent in (("another chat", OTHER), ("a circle", GRANDCHILD)):
+            with self.subTest(name):
+                self.family()
+                self.chats[CHILD]["reports"] = parent
+                self.mode(None)
+                await self.assert_untouched("session_busy", "under another one")
 
     async def test_a_repeat_sends_nothing_for_a_chat_that_moved_away(self):
         self.family("dies")
