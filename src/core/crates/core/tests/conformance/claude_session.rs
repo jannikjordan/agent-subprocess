@@ -579,7 +579,11 @@ fn claude_second_check_denies_held_requests_and_interrupts() {
         prompt(&mut core, "hello", "send");
         finish(core, Some("unsupported_setting"), "approval_request");
         let records = work.records();
-        let arrived: Vec<_> = records.iter().filter_map(|r| r.get("received")).collect();
+        // A line that is no frame counts too.
+        let arrived: Vec<_> = records
+            .iter()
+            .filter_map(|r| r.get("received").or_else(|| r.get("received_invalid")))
+            .collect();
         assert_eq!(arrived.len(), 4, "{records:?}");
         assert_eq!(*arrived[0], initialize(early)[0]["expect"]);
         assert_eq!(arrived[1]["message"], user("hello", "default")["expect"]["message"]);
@@ -716,7 +720,16 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         response(TOOL, json!({"behavior":"allow","updatedInput":input})),
         result(),
     ]);
-    let mut core = work.open(&work.script(first, "manual", false), json!({}));
+    // Held until this process ends. It stays a moment after its input closed,
+    // so a second process that does not wait for it finds the lock taken.
+    first.insert(0, json!({"hold_lock":"first.lock"}));
+    let mut script = work.script(first, "manual", false);
+    // After the output marker, which the test waits for while the input is open.
+    script["session"]["script"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"expect_eof":true}), json!({"sleep_ms":200})]);
+    let mut core = work.open(&script, json!({}));
     session(&core, "awaiting_attestation", "ask");
     prompt(&mut core, "one", "first");
     session(&core, "attested", "ask");
@@ -734,6 +747,7 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         deny(TOOL),
         result(),
     ]);
+    reopened.insert(0, json!({"record_lock":"first.lock"}));
     write_scenario(
         &work.root.path.join("claude.scenario.json"),
         &work.script(reopened, "plan", true),
@@ -762,15 +776,9 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         .rposition(|r| r["kind"] == "session" && r.get("argv").is_some())
         .unwrap();
     assert!(first_closed.is_none_or(|closed| closed < second_started));
-    // Without that record too: the first process is gone, not only silent.
-    let pid = |record: &Value| record["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
-    let first = records
-        .iter()
-        .find(|r| r["kind"] == "session" && r.get("argv").is_some())
-        .and_then(pid)
-        .unwrap();
-    assert_ne!(Some(first), pid(&records[second_started]), "{records:?}");
-    assert!(super::common::process_gone(first), "{records:?}");
+    // Without that record too: it had ended when the second one started.
+    let held: Vec<_> = records.iter().filter_map(|r| r.get("lock_held")).collect();
+    assert_eq!(held, [&json!(false)], "{records:?}");
 
     prompt(&mut core, "two", "second");
     assert_eq!(

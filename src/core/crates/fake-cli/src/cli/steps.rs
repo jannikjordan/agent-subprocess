@@ -2,13 +2,13 @@
 
 use super::input::{read_line, read_stdin};
 use super::system::{
-    change_terminal_mode, descriptor_open, exit_main_thread, hold_lock, ignore_sigterm,
+    change_terminal_mode, descriptor_open, exit_main_thread, ignore_sigterm,
     non_dumpable, start_session,
 };
 use super::{Context, Outcome};
 use fake_cli::scenario;
 use fake_cli::stdio::{self, Stream};
-use fake_cli::steps::{ASSERTION_EXIT, StepResult, common_step, count, spawn_grandchild};
+use fake_cli::steps::{ASSERTION_EXIT, StepResult, common_step, count, hold_lock, spawn_grandchild};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::PathBuf;

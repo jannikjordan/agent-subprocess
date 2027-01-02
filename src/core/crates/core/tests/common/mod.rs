@@ -834,33 +834,6 @@ fn probe_lock(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Whether the process with this ID has ended.
-#[allow(dead_code)]
-pub fn process_gone(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: signal 0 only asks whether the process exists.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == -1 }
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-        };
-        // SAFETY: the handle is closed here; a zero timeout only polls.
-        unsafe {
-            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if handle.is_null() {
-                return true;
-            }
-            let ended = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
-            CloseHandle(handle);
-            ended
-        }
-    }
-}
-
 /// Wait until `condition` holds, at most `limit`.
 pub fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + limit;
