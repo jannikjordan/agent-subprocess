@@ -26,11 +26,11 @@ pub(super) fn open_outcome() -> Failure {
 
 /// Codex answers every failure with the same code, so only an exact refusal of
 /// `asked` or of one of `chats` counts as one.
-fn rejected(error: &RemoteError, asked: &str, chats: &[String]) -> Failure {
+fn rejected(error: &RemoteError, done: &str, asked: &str, chats: &[String]) -> Failure {
     let held = error.message.strip_prefix("thread ").and_then(|rest| rest.strip_suffix(" already has an active writer"));
     if error.code == -32600 && held.is_some_and(|id| chats.iter().any(|chat| chat == id)) {
         Failure::new("session_busy", HELD)
-    } else if error.code == -32600 && error.message == format!("no rollout found for thread id {asked}") {
+    } else if done == ARCHIVED && error.code == -32600 && error.message == format!("no rollout found for thread id {asked}") {
         Failure::new("provider_error", HALF_ARCHIVED)
     } else if error.is_unknown_method() {
         Failure::unsupported(UNKNOWN)
@@ -137,7 +137,7 @@ impl Server {
             Ok(answer) if answer == json!({}) => {}
             Ok(_) => return Err(open_outcome().into()),
             Err(error) => {
-                let failure = rejected(&error, &id, &chats);
+                let failure = rejected(&error, done, &id, &chats);
                 let Some(change) = self.change.as_mut() else { return Err(open_outcome().into()) };
                 change.refused = failure.message != OPEN;
                 let told = change.noticed || change.contradicted;

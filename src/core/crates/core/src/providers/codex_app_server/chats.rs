@@ -315,7 +315,7 @@ impl Session<'_> {
                 self.target.remaining = self.not_archived(&chats).await.unwrap_or_default();
                 let error = error.into_failure();
                 // Codex says "no rollout" for an unknown chat too; only here does it mean this.
-                let told = error.message == HALF_ARCHIVED && !half;
+                let told = error.message == HALF_ARCHIVED && !half || self.server.contradicted();
                 Err(if told { open_outcome() } else { error }.into())
             }
         }

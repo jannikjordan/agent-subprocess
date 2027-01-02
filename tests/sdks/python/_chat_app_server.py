@@ -29,6 +29,7 @@ def main():
     chats, mode = state["chats"], state.get("mode")
     lists = 0
     reads = 0
+    refused = False
     deleted = False
     rows = {}  # what the state database still answers for a deleted chat
 
@@ -90,6 +91,8 @@ def main():
                 rows.append({"name": "surprise", "enabled": True, "defaultEnabled": False})
             send({"id": request, "result": {"data": rows, "nextCursor": None}})
         elif method == "thread/read":
+            if refused:
+                notice("thread/deleted", chat)
             if mode == "swaps_account_late" and deleted:
                 swap_account()
             if mode == "reappears" and deleted and chat == max(chats.keys() - {"00000000-0000-4000-8000-0000000000b1"}):
@@ -140,7 +143,9 @@ def main():
                 del result["nextCursor"]
             send({"id": request, "result": result})
         elif method == "thread/delete":
-            if mode == "active_writer":
+            if mode == "no_rollout":
+                refuse(f"no rollout found for thread id {chat}")
+            elif mode == "active_writer":
                 refuse(f"thread {chat} already has an active writer")
             elif mode == "unknown_method":
                 refuse("Invalid request: unknown variant `thread/delete`")
@@ -203,6 +208,10 @@ def main():
                         send({"method": "thread/deleted",
                               "params": {"threadId": "00000000-0000-4000-8000-00000000ffff"}})
         elif method == "thread/archive":
+            if mode == "archive_refused_then_contradicted":
+                refused = True
+                refuse(f"thread {chat} already has an active writer")
+                continue
             if mode == "archive_fails":
                 refuse("failed to move the rollout")
                 continue

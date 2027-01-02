@@ -182,6 +182,15 @@ class ChatSafetyTest(ChatCase):
                 for marker in self.markers():
                     marker.unlink()
 
+    async def test_a_refusal_counts_only_where_nothing_says_otherwise(self):
+        self.family("no_rollout")
+        self.assert_failed(await self.delete(), "provider_error", "outcome is open")
+        self.assertEqual(len(self.markers()), 3)
+        for marker in self.markers():
+            marker.unlink()
+        self.mode("archive_refused_then_contradicted")
+        self.assert_failed(await self.archive(), "provider_error", "outcome is open")
+
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
         await self.delete()
