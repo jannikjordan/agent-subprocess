@@ -170,7 +170,7 @@
     },
     "ChatError": {
       "kind": "class",
-      "doc": "Why a chat was not changed. `remaining` names the chats of the call, the\nchat and its sub-agents, that are still stored or not archived, where known.",
+      "doc": "Why a chat was not changed. `remaining` names the chats of the call, the\nchat and its sub-agents, not proven deleted or not archived, where known.",
       "methods": {},
       "dataclass": {
         "frozen": true,
