@@ -150,6 +150,7 @@ MCP servers and plugins.
 | 0.28.0 | An app can update Claude Code and sign in through the browser or a terminal with local calls only, and check for Codex updates |
 | 0.29.0 | An app can update Codex with local calls only, and the new version has to show that it is closed |
 | 0.30.0 | An app can test which features work with the installed CLI and account, with a number of prompts known beforehand |
+| 0.31.0 | Restricted Codex runs show the answer word by word, and restricted Codex chats can be compacted |
 
 ### Verification goals and limits
 
