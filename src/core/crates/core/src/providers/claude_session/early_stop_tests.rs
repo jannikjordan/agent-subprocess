@@ -485,3 +485,23 @@ async fn a_configured_session_repeats_the_stop_too() {
     assert_eq!(finished(&mut received), ["interrupted"]);
     assert_eq!(written(connection, peer).await, ["interrupt-1", "interrupt-1-again-1"]);
 }
+
+/// The driver supervises the sub-agent's interrupt only once it is woken.
+#[tokio::test]
+async fn an_interrupt_that_waits_for_a_sub_agent_wakes_the_driver() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    connection.receive(spawn("call", json!({})), false).await.unwrap();
+    let mut run = background("task_started");
+    run["task_type"] = json!("local_agent");
+    run["tool_use_id"] = json!("call");
+    connection.receive(run, false).await.unwrap();
+    while received.try_recv().is_ok() {}
+    // As the driver does before it passes the app's stop on.
+    events.revoke_agents();
+    connection.interrupt(1).await.unwrap();
+    assert!(std::iter::from_fn(|| received.try_recv().ok())
+        .any(|event| matches!(event, ProviderEvent::AgentsChanged)));
+}

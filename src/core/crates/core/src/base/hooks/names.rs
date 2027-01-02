@@ -58,6 +58,9 @@ pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
 pub const DRAIN_GRACE: &str = "AGENT_SUBPROCESS_CORE_TEST_DRAIN_GRACE";
 /// The marker the core prints when a drain under that hook reaches its deadline.
 pub const DRAIN_DEADLINE_MARKER: &str = "test-hook: post-exit drain reached the deadline";
+/// A file that gets the messages and approval answers the core wrote to a CLI's
+/// stdin: a CLI that is ended right after may not have recorded the last ones.
+pub const WRITTEN_FRAMES: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITTEN_FRAMES";
 /// A case directory for parking the writer after flushing `started` or `turn_started`.
 pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 /// Saturate the legacy output history filter as soon as it is allocated.

@@ -20,6 +20,7 @@ LOG_COMMAND = ("/usr/bin/log",)
 LOGGER_IMAGE = "/usr/bin/logger"
 LOG_QUERY_SECONDS = 2
 LOG_REAP_SECONDS = 0.5
+IPC_BEACON_SECONDS = 0.2
 IPC_QUERY_SECONDS = 13
 # Budget reaping separately from interpreter startup and delivering the verdict.
 IPC_PROBE_GRACE_SECONDS = LOG_REAP_SECONDS + 0.5
@@ -316,8 +317,7 @@ def ipc_bounds(events, marker, *, witness_image=None):
         if not isinstance(event, dict):
             raise ValueError("Invalid native diagnostics")
         message = event.get("eventMessage", "")
-        event_type = event.get("eventType")
-        if not isinstance(message, str) or (event_type is not None and not isinstance(event_type, str)):
+        if not isinstance(message, str) or not isinstance(event.get("eventType"), (str, type(None))):
             raise ValueError("Invalid native diagnostics")
         if log_loss(event, message):
             raise ValueError("Incomplete native diagnostic window")
@@ -327,8 +327,8 @@ def ipc_bounds(events, marker, *, witness_image=None):
             if start != -1 or end is not None:
                 raise ValueError("Invalid native diagnostic witnesses")
             start = index
-        elif message == f"{marker}:end":
-            if end is not None:
+        elif message == f"{marker}:end" and (end is None or witness_image is None):
+            if end is not None:  # Only the live stream repeats it, and its first one closes.
                 raise ValueError("Invalid native diagnostic witnesses")
             end = index
     return start, end
@@ -580,7 +580,7 @@ def stream_ipc_events(marker, deadline, ready, expected):
                 raise IpcStreamError(stage)
             if stage == StreamFailure.BEACON and now >= beacon_at:
                 emit("ready")
-                beacon_at = time.monotonic() + 0.2
+                beacon_at = time.monotonic() + IPC_BEACON_SECONDS
             wake = min(deadline, beacon_at) if stage == StreamFailure.BEACON else deadline
             for fd in select.select(list(streams), [], [], max(0, wake - time.monotonic()))[0]:
                 chunk = os.read(fd, 8192)

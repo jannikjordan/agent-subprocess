@@ -991,6 +991,36 @@ fn a_provider_that_stops_reading_blocks_its_writer() {
 }
 
 #[test]
+fn only_a_well_formed_stop_of_the_script_may_come_late() {
+    let turn = json!({ "send": { "method": "turn/started",
+        "params": { "threadId": "thread", "turn": { "id": "turn" } } } });
+    let stop = |thread: &str, turn: &str| {
+        json!({ "id": 1, "method": "turn/interrupt",
+            "params": { "threadId": thread, "turnId": turn } })
+    };
+    let mut extended = control("late", "interrupt");
+    extended["request"]["more"] = json!(true);
+    // Whether the property is set, the late frame, and whether the run goes on.
+    for (allowed, args, frame, accepted) in [
+        (true, &CODEX_ARGS[..], stop("thread", "turn"), true),
+        (true, &CODEX_ARGS[..], stop("thread", "other"), false),
+        (true, &CODEX_ARGS[..], stop("other", "turn"), false),
+        (false, &CODEX_ARGS[..], stop("thread", "turn"), false),
+        (true, &CLAUDE_ARGS[..], control("late", "interrupt"), true),
+        (true, &CLAUDE_ARGS[..], extended, false),
+    ] {
+        let scenario = json!({ "session": { "allow_late_stops": allowed, "script": [turn] } });
+        let registry = registry();
+        assert!(validator(&registry, "fake-cli-scenario.schema.json").is_valid(&scenario));
+        let mut conversation = Conversation::start(scenario, args);
+        conversation.read();
+        conversation.send(&frame);
+        let (code, observations) = conversation.finish();
+        assert_eq!(code == 0, accepted, "{frame}: {observations:?}");
+    }
+}
+
+#[test]
 fn a_provider_can_exit_during_draining_with_stdin_open() {
     let script = vec![
         expect(json!({ "request": { "subtype": "interrupt" } })),
