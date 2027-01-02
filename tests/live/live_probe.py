@@ -317,8 +317,7 @@ def ipc_bounds(events, marker, *, witness_image=None):
         if not isinstance(event, dict):
             raise ValueError("Invalid native diagnostics")
         message = event.get("eventMessage", "")
-        event_type = event.get("eventType")
-        if not isinstance(message, str) or (event_type is not None and not isinstance(event_type, str)):
+        if not isinstance(message, str) or not isinstance(event.get("eventType"), (str, type(None))):
             raise ValueError("Invalid native diagnostics")
         if log_loss(event, message):
             raise ValueError("Incomplete native diagnostic window")
@@ -328,9 +327,10 @@ def ipc_bounds(events, marker, *, witness_image=None):
             if start != -1 or end is not None:
                 raise ValueError("Invalid native diagnostic witnesses")
             start = index
-        elif message == f"{marker}:end":
-            # The stream window repeats its closing marker; the first one closes.
-            end = index if end is None else end
+        elif message == f"{marker}:end" and (end is None or witness_image is None):
+            if end is not None:  # Only the live stream repeats it, and its first one closes.
+                raise ValueError("Invalid native diagnostic witnesses")
+            end = index
     return start, end
 
 

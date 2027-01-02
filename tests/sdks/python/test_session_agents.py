@@ -1022,7 +1022,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 (self.root / "read").touch()
                 result = await self.terminal(events, "failed")
                 self.assertEqual(result.error.code, "protocol_error")
-        self.assertEqual(self.written_answers(), {number: {"decision": "decline"} for number in range(257, 270)})
+        self.assertEqual(self.written_answers(), [(number, {"decision": "decline"}) for number in range(257, 270)])
 
     @needs_debug_core
     async def test_codex_failing_session_never_writes_a_queued_allow(self):
@@ -1049,16 +1049,17 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 (gate / "resume").touch()
                 await self.terminal(events, "failed")
                 await reply
-        self.assertEqual(self.written_answers(), {100: {"decision": "decline"}, 101: {"decision": "decline"}})
+        self.assertEqual(self.written_answers(), [(100, {"decision": "decline"}), (101, {"decision": "decline"})])
 
     def log_writes(self):
         """The core logs what it writes: a CLI it ends right after may not have recorded it."""
         return {sessions.HOOK_PREFIX + "WRITTEN_FRAMES": str(self.root / "written")}
 
     def written_answers(self):
-        """The answers the core wrote to the CLI, by request ID."""
+        """Every answer the core wrote to the CLI, sorted by request ID."""
         frames = map(json.loads, (self.root / "written").read_text("utf-8").splitlines())
-        return {frame["id"]: frame["result"] for frame in frames if "result" in frame}
+        answers = [(frame["id"], frame["result"]) for frame in frames if "result" in frame]
+        return sorted(answers, key=lambda answer: answer[0])
 
     async def held_send(self, *steps):
         """A Codex chat whose second send waits at its store check while

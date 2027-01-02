@@ -1355,8 +1355,11 @@ with os.fdopen(int(fd)) as actions:
                 self.assertEqual(window.observe(456), (frozenset(), False))
 
     def test_the_first_repeated_end_witness_closes_the_window(self):
-        events = [{"eventMessage": f"fixture:{edge}"} for edge in ("start", "end", "end")]
-        self.assertEqual(probe.ipc_bounds(events, "fixture"), (0, 1))
+        events = [{"eventMessage": f"fixture:{edge}", "processImagePath": probe.LOGGER_IMAGE}
+                  for edge in ("start", "end", "end")]
+        self.assertEqual(probe.ipc_bounds(events, "fixture", witness_image=probe.LOGGER_IMAGE), (0, 1))
+        with self.assertRaisesRegex(ValueError, "witnesses"):
+            probe.ipc_bounds(events, "fixture")
 
     @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
     def test_stream_end_at_deadline_reports_shutdown_instead_of_missing_end(self):

@@ -1038,7 +1038,8 @@ async fn a_failure_ends_the_grants_before_anything_is_awaited() {
     connection.dispatch_prompt().await.unwrap();
     // The writer drops the prompt of a failed attestation unwritten.
     connection.prompt_gate.attest(transport::Attestation::Failed, None);
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let write = connection.prompt.as_mut().and_then(|prompt| prompt.write.as_mut()).unwrap();
+    assert!(!std::future::poll_fn(|cx| write.receipt.started(cx)).await);
     connection.rename_builtin = false;
     let short = std::time::Duration::from_millis(50);
     while tokio::time::timeout(short, events.send(ProviderEvent::AgentsChanged)).await.is_ok() {}
