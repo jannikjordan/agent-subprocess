@@ -260,7 +260,7 @@ impl Context {
                     cwd,
                     stop,
                     deadline,
-                    (detected, self.local_only),
+                    (detected, self.local_only, "host authentication"),
                     async |mut installation, probe_deadline| {
                         installation.check(&[&launch]).await?;
                         if !installation.compatible() {
