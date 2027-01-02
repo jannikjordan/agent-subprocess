@@ -12,6 +12,8 @@ import package  # noqa: E402
 
 SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[2]
+# Match release modules directly in the folder and in its subdirectories.
+RELEASE_SCRIPTS = ("scripts/release/*.py", "scripts/release/**/*.py")
 # Paths every SDK runner depends on: the shared cases and core, the fixture
 # builder, the Python API the parity maps follow, and the CI itself.
 SDK_COMMON = (
@@ -20,7 +22,7 @@ SDK_COMMON = (
     "src/core/**",
     "tests/sdks/python/_binaries.py",
     "tests/sdks/python/public_api_snapshot.json",
-    "scripts/release/**/*.py",
+    *RELEASE_SCRIPTS,
     "scripts/ci/ci_changes.py",
     "scripts/ci/ci_validation.py",
     ".github/workflows/**",
@@ -38,7 +40,7 @@ FLAGS = {
         "**/packages.lock.json", "**/buildTransitive/**",
     ),
     "packaging": (
-        "scripts/release/**/*.py",
+        *RELEASE_SCRIPTS,
         "scripts/release/build-requirements.txt",
         ".github/**", "scripts/ci/ci_changes.py", "scripts/ci/ci_validation.py",
         "src/core/Cargo.toml", "src/core/Cargo.lock",
