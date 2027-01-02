@@ -1198,7 +1198,7 @@ def emit(message, pid=456, image="/usr/bin/logger", timestamp=None):
                       separators=(",", ":"))
     os.write(1, (line + "\\n").encode())
 
-def stop(*_):
+def stop():
     if case == "stdout drop":
         print("=== Messages dropped during live streaming (use `log show` to see what they were)", flush=True)
     if case == "stderr drop":
@@ -1229,7 +1229,10 @@ def stop(*_):
         print(json.dumps(footer, separators=(",", ":")), flush=True)
     sys.exit(7 if case == "bad exit" else 0)
 
-signal.signal(signal.SIGINT, stop)
+# Taken with sigwait: a Python handler does not run when the signal arrives just
+# before a blocking read, so a child reading its next action would never stop.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
 print('Filtering the log data using "process == "logger""', flush=True)
 with os.fdopen(int(fd)) as actions:
     for action in actions:
@@ -1256,6 +1259,9 @@ with os.fdopen(int(fd)) as actions:
                 emit("refresh token requested", timestamp=140)
             if case == "early EOF":
                 sys.exit(0)
+            if case != "no end":
+                signal.sigwait({signal.SIGINT})
+                stop()
 """
         cases = {
             "success": None, "late evidence": None, "wrong PID": probe.StreamFailure.REFRESH,
