@@ -37,9 +37,10 @@ Check `result.outcome`.
 ## Sub-agents
 
 A delete or archive covers the chat's sub-agents as far as Codex knows them, and only those Codex
-shows under this chat. One that hangs under another chat is refused and named. The chat itself is
-certainly gone after `deleted`. Codex lists sub-agents from its own database, and one whose record
-and file it can no longer read is not listed and stays.
+shows under this chat. One that hangs under another chat is refused and named.
+
+The chat itself is certainly gone after `deleted`. Codex lists sub-agents from its own database,
+and one whose record and file it can no longer read is not listed and stays.
 
 Codex archives sub-agents only together with their chat. A chat that is archived while a sub-agent of
 it is not ends with an error that names the sub-agent.
