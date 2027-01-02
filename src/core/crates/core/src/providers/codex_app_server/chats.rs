@@ -91,8 +91,9 @@ impl Session<'_> {
     /// chat with an entry of "local calls only" works in a private folder, so
     /// its entry says which folder is its own.
     fn own_workspace(&self, thread: &Thread) -> Result<()> {
+        let is = |folder: &Path| platform::canonical_lenient(&thread.cwd) == platform::canonical_lenient(folder);
         let own = self.target.recorded.unwrap_or_else(|| {
-            platform::canonical_lenient(&thread.cwd) == platform::canonical_lenient(&self.target.workspace)
+            is(&self.target.workspace) || self.target.private.as_deref().is_some_and(is)
         });
         if own { Ok(()) } else { Err(AttestationRefusal::ThreadCwd.failure().into()) }
     }

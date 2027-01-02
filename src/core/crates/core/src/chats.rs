@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// The `hello` feature of the operation.
@@ -115,9 +115,8 @@ pub(crate) struct Target {
     mode: Option<String>,
     /// The chats of this call that a failure leaves unchanged or stored.
     pub(crate) remaining: Vec<String>,
-    /// Notes that this call left for the CLI, each with the time one that was
-    /// already there had.
-    pub(crate) notes: Vec<(PathBuf, Option<SystemTime>)>,
+    /// A private folder that is a working directory of the chat too.
+    pub(crate) private: Option<PathBuf>,
 }
 
 impl Target {
@@ -175,8 +174,6 @@ impl Target {
     /// Nothing was changed: put the entry back, and on each chat written to
     /// the record it had, such as that of a former root, or none.
     pub(crate) fn withdraw(&self) -> std::result::Result<(), Failure> {
-        // A note that stays would keep a later session from saving the chat.
-        self.notes.iter().try_for_each(|(note, before)| claude::take_back(note, *before))?;
         let mode = self.marker.as_ref().and_then(|marker| marker.mode.as_deref());
         if let (Some(root), Some(mode)) = (self.held.first(), mode) {
             self.store.keep_entry(root, &self.workspace, mode)?;
@@ -236,6 +233,8 @@ struct Change<'a> {
     /// The chat was started by this operation itself, so that its claim is all
     /// it takes: a failed run of "local calls only" has no entry.
     own: bool,
+    /// The private folder of the run that stored such a chat.
+    private: Option<&'a Path>,
 }
 
 async fn carry_out(
@@ -250,6 +249,7 @@ async fn carry_out(
         cwd: &request.cwd,
         executable: request.executable.as_deref(),
         own: false,
+        private: None,
     };
     apply(change, remaining, until).await
 }
@@ -258,12 +258,13 @@ async fn carry_out(
 /// its own stop, so that it also runs after the caller gave up.
 pub(crate) async fn delete_own(
     (provider, session_id): (Provider, &str),
-    (cwd, executable): (&str, Option<&[String]>),
+    (cwd, executable, private): (&str, &[String], Option<&Path>),
     (local_only, stop, deadline): (LocalOnly, &Stop, Instant),
 ) -> std::result::Result<(), Failure> {
     let (_alive, fresh) = stop_channel();
     let stop = if stop.is_set() { &fresh } else { stop };
-    let change = Change { provider, action: Action::Delete, session_id, cwd, executable, own: true };
+    let (action, executable) = (Action::Delete, Some(executable));
+    let change = Change { provider, action, session_id, cwd, executable, own: true, private };
     let deadline = deadline.min(Instant::now() + OWN_CLEANUP);
     let done = apply(change, &mut Vec::new(), (local_only, stop, deadline)).await;
     done.map(drop).map_err(crate::base::failure::Error::into_failure)
@@ -307,8 +308,8 @@ async fn apply(
         // The CLI has ended; a claim that stays held is reported.
         let released = target.held.drain(..).rev().try_for_each(|claim| Claim::release(Some(claim)));
         let outcome = done?;
-        released?;
         remaining.clear();
+        released?;
         Ok(outcome)
     });
     operation.await
@@ -339,8 +340,8 @@ async fn claim(
     let taken = marker.as_ref().and_then(|marker| marker.mode.as_ref());
     // A delete that took the entry away keeps what it authorized.
     let recorded = entry.as_ref().map(Option::is_some).or(taken.map(|_| true));
-    let recorded = if change.own { Some(true) } else { recorded };
-    if local_only.is_on() && recorded != Some(true) {
+    // A failed run of the mode recorded nothing about the chat it had started.
+    if local_only.is_on() && recorded != Some(true) && !change.own {
         let rule = "the mode did not start this chat with this account folder and workspace";
         return Err(local_refusal(FUNCTION, rule).into());
     }
@@ -361,7 +362,7 @@ async fn claim(
         recorded,
         mode: entry.flatten(),
         remaining: Vec::new(),
-        notes: Vec::new(),
+        private: change.private.map(Path::to_owned),
     })
 }
 

@@ -30,6 +30,10 @@ pub(super) fn refused<E>(_: E) -> Failure {
     untrusted()
 }
 
+fn text((volume, file): (u64, u64)) -> String {
+    format!("{volume:x}-{file:x}")
+}
+
 /// What `path` is, its last link not followed; `None` where nothing is there.
 pub(super) fn kind(path: &Path) -> Result<Option<FileType>, Failure> {
     match std::fs::symlink_metadata(path) {
@@ -103,6 +107,27 @@ impl Account {
         Ok(())
     }
 
+    /// The folders of chats beside the projects that hold something of `id`.
+    fn beside(&self, id: &str) -> Result<Vec<(usize, &Root)>, Failure> {
+        let mut holding = Vec::new();
+        for (index, root) in self.roots.iter().enumerate().skip(1) {
+            if let Some(root) = root
+                && names(&root.resolved).map_err(refused)?.iter().any(|(name, _)| name == id)
+            {
+                holding.push((index, root));
+            }
+        }
+        Ok(holding)
+    }
+
+    /// Whether the folder of chats recorded as `name` is no longer the one
+    /// with `identity`. A place of a chat is no such name.
+    pub(super) fn replaced(&self, (name, identity): &(String, String)) -> bool {
+        ROOTS.iter().position(|root| root == name).is_some_and(|index| {
+            self.roots[index].as_ref().is_none_or(|root| text(root.identity) != *identity)
+        })
+    }
+
     /// The one project folder that holds anything of the chat `id`. `recorded`
     /// is the folder of an unfinished delete, also when nothing is left in it.
     pub(super) fn find(
@@ -111,36 +136,45 @@ impl Account {
         recorded: Option<&str>,
         due: &super::Due,
     ) -> Result<Option<Found>, Failure> {
-        let Some(projects) = &self.roots[0] else {
-            return Ok(None);
-        };
+        let mut projects = self.home.join(ROOTS[0]);
         let mut holding = Vec::new();
-        for entry in std::fs::read_dir(&projects.resolved).map_err(refused)? {
-            due()?;
-            let entry = entry.map_err(refused)?;
-            if holds(&entry.path(), id)? {
-                holding.push(entry.file_name().into_string().map_err(refused)?);
+        if let Some(root) = &self.roots[0] {
+            projects.clone_from(&root.resolved);
+            for entry in std::fs::read_dir(&projects).map_err(refused)? {
+                due()?;
+                let entry = entry.map_err(refused)?;
+                if holds(&entry.path(), id)? {
+                    holding.push(entry.file_name().into_string().map_err(refused)?);
+                }
             }
         }
         let folder = match (holding.as_slice(), recorded) {
-            ([], None) => return Ok(None),
+            ([], None) if self.beside(id)?.is_empty() => return Ok(None),
+            // What is left without a transcript does not say whose chat it was.
+            ([], None) => return Err(Failure::unsupported(super::FOREIGN)),
             ([], Some(recorded)) => recorded.to_owned(),
             ([one], recorded) if recorded.is_none_or(|recorded| recorded == one.as_str()) => one.clone(),
             _ => return Err(Failure::unsupported(TWICE)),
         };
-        Ok(Some(Found { project: projects.resolved.join(&folder), folder }))
+        Ok(Some(Found { project: projects.join(&folder), folder }))
     }
 }
 
-/// Whether `name` is one of the names of the chat `id` in a project folder.
-fn is_of(name: &str, id: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.strip_prefix(&id.to_ascii_lowercase()).is_some_and(|rest| {
-        rest.is_empty()
-            || rest == TRANSCRIPT
-            || rest.starts_with(SUPERSEDED_FILE)
-            || rest.starts_with(SUPERSEDED_FOLDER)
-    })
+/// Whether an entry of a project folder is one of the chat `id`, by its exact
+/// name and, for the copies a CLI leaves, its kind.
+fn is_of((name, directory): &(String, bool), id: &str) -> bool {
+    let Some(rest) = name.strip_prefix(id) else {
+        return false;
+    };
+    let numbered = || {
+        let number = rest.strip_prefix(SUPERSEDED_FOLDER);
+        number.is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    match rest {
+        "" | TRANSCRIPT => true,
+        _ if rest.starts_with(SUPERSEDED_FILE) => !directory,
+        _ => *directory && numbered(),
+    }
 }
 
 /// Whether the project entry at `path` holds something of the chat.
@@ -154,7 +188,7 @@ fn holds(path: &Path, id: &str) -> Result<bool, Failure> {
     if found.is_dir()
         && let Ok(names) = names(path)
     {
-        return Ok(names.iter().any(|name| is_of(name, id)));
+        return Ok(names.iter().any(|entry| is_of(entry, id)));
     }
     // A link or a folder of others is never entered; it only must not hold the chat.
     let absent = |name: String| match std::fs::symlink_metadata(path.join(name)) {
@@ -167,11 +201,14 @@ fn holds(path: &Path, id: &str) -> Result<bool, Failure> {
     }
 }
 
-/// The names in a folder; one that is no Unicode is none of a chat.
-fn names(folder: &Path) -> io::Result<Vec<String>> {
+/// The names in a folder, each with whether it is a folder; a name that is no
+/// Unicode is none of a chat.
+fn names(folder: &Path) -> io::Result<Vec<(String, bool)>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(folder)? {
-        names.extend(entry?.file_name().into_string().ok());
+        let entry = entry?;
+        let directory = entry.file_type()?.is_dir();
+        names.extend(entry.file_name().into_string().ok().map(|name| (name, directory)));
     }
     names.sort();
     Ok(names)
@@ -202,7 +239,10 @@ impl Found {
     /// The checked transcript, where it is still there.
     pub(super) fn transcript(&self, id: &str) -> Result<Option<PathBuf>, Failure> {
         let path = self.project.join(format!("{id}{TRANSCRIPT}"));
-        if kind(&path)?.is_none() {
+        let name = format!("{id}{TRANSCRIPT}");
+        let named = || names(&self.project).map(|found| found.iter().any(|(found, _)| *found == name));
+        // A file system that ignores case would also open another spelling.
+        if kind(&path)?.is_none() || !named().map_err(refused)? {
             return Ok(None);
         }
         let root = self.project.clone();
@@ -228,21 +268,18 @@ impl Found {
         if let (Some(projects), Some(_)) = (&account.roots[0], kind(&self.project)?) {
             let project = schema_file::verify_owned(&self.project, Path::new(""), true);
             project.map_err(refused)?;
-            for name in names(&self.project).map_err(refused)?.into_iter().filter(|name| is_of(name, id)) {
+            let ours = names(&self.project).map_err(refused)?.into_iter().filter(|entry| is_of(entry, id));
+            for (name, _) in ours {
                 let relative = Path::new(&self.folder).join(&name);
                 let place = (0, projects.resolved.clone(), relative);
-                match name.eq_ignore_ascii_case(&format!("{id}{TRANSCRIPT}")) {
+                match name == format!("{id}{TRANSCRIPT}") {
                     true => last = Some(place),
                     false => places.push(place),
                 }
             }
         }
-        for (index, root) in account.roots.iter().enumerate().skip(1) {
-            if let Some(root) = root
-                && kind(&root.resolved.join(id))?.is_some()
-            {
-                places.push((index, root.resolved.clone(), id.into()));
-            }
+        for (index, root) in account.beside(id)? {
+            places.push((index, root.resolved.clone(), id.into()));
         }
         places.extend(last);
         Ok(places)
@@ -251,7 +288,16 @@ impl Found {
     /// Check all of the chat, each file and folder below it included.
     pub(super) fn list(&self, account: &Account, id: &str, due: &super::Due) -> Result<Listed, Failure> {
         let mut listed = Listed { entries: Vec::new(), places: Vec::new() };
-        for (index, root, relative) in self.places(account, id)? {
+        let places = self.places(account, id)?;
+        // The folders of chats that hold something are recorded with it.
+        for (index, (name, root)) in ROOTS.iter().zip(&account.roots).enumerate() {
+            if let Some(root) = root
+                && places.iter().any(|place| place.0 == index)
+            {
+                listed.places.push(((*name).to_owned(), text(root.identity)));
+            }
+        }
+        for (index, root, relative) in places {
             let path = root.join(&relative);
             walk(&root, &relative, DEPTH, due, &mut listed.entries)?;
             let identity = match listed.entries.last() {
@@ -261,7 +307,7 @@ impl Found {
             .map_err(refused)?;
             let name = relative.file_name().unwrap_or_default().to_string_lossy();
             let place = format!("{}/{name}", ROOTS[index]);
-            listed.places.push((place, format!("{:x}-{:x}", identity.0, identity.1)));
+            listed.places.push((place, text((identity.0, identity.1))));
         }
         Ok(listed)
     }

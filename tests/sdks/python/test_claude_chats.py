@@ -31,7 +31,8 @@ CHAT = "00000000-0000-4000-8000-0000000000a1"
 OTHER = "00000000-0000-4000-8000-0000000000b1"
 MISSING = "00000000-0000-4000-8000-000000000999"
 CLAIMS = (".agent-subprocess" if sys.platform == "linux" else "agent-subprocess", "claims")
-EARLY, LATE = "2026-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z"
+EARLY, MARKED, LATE = "2026-01-01T00:00:00.000Z", "2026-06-01T00:00:00+00:00", "2026-07-01T00:00:00.000Z"
+FUTURE = "2099-01-01T00:00:00.000Z"
 
 
 def link_folder(link, target):
@@ -90,8 +91,11 @@ class ClaudeChatCase(unittest.IsolatedAsyncioTestCase):
         home = home or self.home
         return sorted(path.relative_to(home).as_posix() for path in home.rglob(f"*{chat}*"))
 
-    def files(self):
-        return sorted(path.relative_to(self.home).as_posix() for path in self.home.rglob("*") if path.is_file())
+    def tree(self, home=None):
+        """Every file and folder of the account folder, each file with its content."""
+        home = home or self.home
+        return {path.relative_to(home).as_posix(): None if path.is_dir() else path.read_bytes()
+                for path in home.rglob("*")}
 
     def notes(self):
         return sorted((self.home / "state" / "deleted-transcripts").glob("*"))
@@ -123,9 +127,9 @@ class ClaudeChatCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn(words, result.error.message)
 
     async def assert_untouched(self, code="unsupported_setting", words="", **more):
-        before = self.carrying()
+        before = self.tree()
         self.assert_failed(await self.delete(**more), code, words)
-        self.assertEqual(self.carrying(), before)
+        self.assertEqual(self.tree(), before)
         self.assertEqual((self.notes(), self.markers()), ([], []))
 
     @contextlib.asynccontextmanager
@@ -137,6 +141,7 @@ class ClaudeChatCase(unittest.IsolatedAsyncioTestCase):
             running = asyncio.create_task(self.delete(client=Client(), **more))
             while not (gate / "exited").exists() and not running.done():
                 await asyncio.sleep(0.05)
+            self.assertTrue((gate / "exited").exists(), "the delete never reached the point")
             try:
                 yield running
             finally:
@@ -184,6 +189,23 @@ class ClaudeDeleteTest(ClaudeChatCase):
                 self.transcript(**records)
                 result = await self.delete(**call)
                 self.assertEqual(result.outcome, "deleted", result)
+
+    async def test_leftovers_without_a_transcript_are_not_absence(self):
+        for name in (f"file-history/{CHAT}/starter.json", f"session-env/{CHAT}/starter"):
+            with self.subTest(name):
+                await self.asyncSetUp()
+                self.file(name)
+                await self.assert_untouched(words="transcript")
+
+    async def test_another_spelling_and_other_copies_stay(self):
+        self.transcript()
+        project = f"projects/{self.folder}"
+        kept = [self.file(f"{project}/{CHAT}.superseded-old/a"), self.file(f"{project}/{CHAT}.superseded-2"),
+                self.file(f"{project}/{CHAT}.jsonl.superseded-rc/a")]
+        if sys.platform == "linux":
+            kept += [self.file(f"{project}/{CHAT.upper()}.jsonl"), self.file(f"file-history/{CHAT.upper()}/a")]
+        self.assertEqual((await self.delete()).outcome, "deleted")
+        self.assertEqual([path for path in kept if not path.exists()], [])
 
     async def test_a_chat_in_two_project_folders_is_refused(self):
         self.chat()
@@ -289,9 +311,10 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
 
     async def test_a_failure_before_the_first_delete_leaves_no_note_and_no_record(self):
         path = self.lone_file()
+        before = self.tree()
         with self.unremovable(path):
             self.assert_failed(await self.delete(), "provider_error", "not completely deleted")
-        self.assertTrue(path.exists())
+        self.assertEqual({name: text for name, text in self.tree().items() if not name.startswith("state")}, before)
         self.assertEqual((self.notes(), self.markers()), ([], []))
         self.assertEqual((await self.delete()).outcome, "deleted")
 
@@ -308,60 +331,91 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
 
     async def test_a_transcript_that_changes_during_the_call_stops_it(self):
         self.chat()
-        before = self.carrying()
+        transcript = self.home / f"projects/{self.folder}/{CHAT}.jsonl"
         async with self.held("chat-checked") as running:
-            with (self.home / f"projects/{self.folder}/{CHAT}.jsonl").open("a", encoding="utf-8") as transcript:
-                transcript.write("{}\n")
+            with transcript.open("a", encoding="utf-8") as stream:
+                stream.write("{}\n")
+            before = self.tree()
         self.assert_failed(await running, "session_busy", "changed")
-        self.assertEqual(self.carrying(), before)
+        self.assertEqual(self.tree(), before)
         self.assertEqual((self.notes(), self.markers()), ([], []))
 
     async def test_a_deadline_before_the_first_delete_changes_nothing(self):
         self.chat()
-        before = self.carrying()
+        before = self.tree()
         async with self.held("chat-checked", deadline_seconds=3) as running:
             await asyncio.sleep(3.5)
         self.assert_failed(await running, "timeout")
         await asyncio.sleep(1)
-        self.assertEqual(self.carrying(), before)
+        self.assertEqual(self.tree(), before)
         self.assertEqual((self.notes(), self.markers()), ([], []))
 
-    async def test_a_deadline_between_two_files_is_finished_by_a_repeat(self):
+    async def half_deleted(self):
+        """A delete that its deadline ended between two files."""
         self.chat()
-        before = self.files()
         async with self.held("chat-removing", deadline_seconds=3) as running:
             await asyncio.sleep(3.5)
         self.assert_failed(await running, "timeout")
-        # Without the two notes.
-        self.assertLess(len(self.files()) - 2, len(before))
-        self.assertIn(f"projects/{self.folder}/{CHAT}.jsonl", self.carrying(), "the transcript goes last")
         self.assertEqual((len(self.notes()), len(self.markers())), (2, 1))
+
+    async def test_a_deadline_between_two_files_is_finished_by_a_repeat(self):
+        self.chat()
+        before = len(self.tree())
+        await self.half_deleted()
+        # Without the two notes and their two folders.
+        self.assertLess(len(self.tree()) - 4, before)
+        self.assertIn(f"projects/{self.folder}/{CHAT}.jsonl", self.carrying(), "the transcript goes last")
         self.assert_failed(await self.archive(), "session_busy", "delete")
         self.assertEqual((await self.delete()).outcome, "deleted")
         self.assertEqual((self.carrying(), self.markers()), ([], []))
 
     async def test_a_repeat_after_the_transcript_is_gone_finishes_with_the_notes_there(self):
-        self.chat()
-        async with self.held("chat-removing", deadline_seconds=3):
-            await asyncio.sleep(3.5)
-        self.assertEqual((len(self.notes()), len(self.markers())), (2, 1))
+        await self.half_deleted()
         # As a call that ended right after the transcript would leave it.
-        for name in (f"projects/{self.folder}", "file-history", "session-env"):
-            shutil.rmtree(self.home / name)
-        (self.home / "projects" / self.folder).mkdir(parents=True, mode=0o700)
+        for path in self.home.rglob(f"*{CHAT}*"):
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
         result = await self.delete()
         self.assertEqual((result.outcome, result.error), ("deleted", None))
         self.assertEqual((len(self.notes()), self.markers()), (2, []))
 
-    async def test_a_repeat_refuses_a_replaced_file(self):
-        self.chat()
-        async with self.held("chat-removing", deadline_seconds=3):
-            await asyncio.sleep(3.5)
-        transcript = self.home / f"projects/{self.folder}/{CHAT}.jsonl"
-        transcript.rename(self.root / "old")
-        self.transcript()
-        self.assert_failed(await self.delete(), "session_busy", "replaced")
-        self.assertTrue(transcript.exists())
+    async def test_a_repeat_refuses_a_replaced_file_or_folder_of_chats(self):
+        def transcript():
+            path = self.home / f"projects/{self.folder}/{CHAT}.jsonl"
+            path.rename(self.root / "old")
+            self.transcript()
+
+        def emptied():
+            (self.home / "file-history").rename(self.root / "history")
+            (self.home / "file-history").mkdir(mode=0o700)
+
+        def gone():
+            (self.home / "projects").rename(self.root / "projects")
+
+        for name, replace in (("transcript", transcript), ("empty folder", emptied), ("no projects", gone)):
+            with self.subTest(name):
+                await self.asyncSetUp()
+                await self.half_deleted()
+                replace()
+                before = self.tree()
+                result = await self.delete()
+                self.assert_failed(result, "session_busy", "replaced")
+                self.assertEqual(result.error.remaining, (CHAT,))
+                self.assertEqual((self.tree(), len(self.markers())), (before, 1))
+
+    async def test_a_record_that_names_no_single_project_folder_is_not_used(self):
+        await self.half_deleted()
+        marker = self.markers()[0]
+        record = json.loads(marker.read_text("utf-8"))
+        before = self.tree()
+        for name, files in (("absolute", {**record["files"], "folder": str(self.work)}),
+                            ("upwards", {**record["files"], "folder": ".."}), ("none", None)):
+            with self.subTest(name):
+                marker.write_text(json.dumps({**record, "files": files}), "utf-8")
+                self.assert_failed(await self.delete(), "core_error", "cannot be used")
+                self.assertEqual(self.tree(), before)
 
 
 class ClaudeArchiveTest(ClaudeChatCase):
@@ -392,11 +446,16 @@ class ClaudeArchiveTest(ClaudeChatCase):
                                         ("a queued one", (queued,), "archived")):
             with self.subTest(name):
                 self.transcript(records=records)
-                self.file(f"projects/{self.folder}/{CHAT}/archived.json",
-                          json.dumps({"archived": True, "at": "2027-01-01T00:00:00+00:00"}))
+                self.file(f"projects/{self.folder}/{CHAT}/archived.json", json.dumps({"archived": True, "at": MARKED}))
                 self.assertEqual((await self.archive()).outcome, expected)
         self.file(f"projects/{self.folder}/{CHAT}/archived.json", json.dumps({"archived": False, "at": LATE}))
         self.assertEqual((await self.archive()).outcome, "archived")
+
+    async def test_a_record_from_the_future_is_a_wrong_clock(self):
+        self.transcript(records=(prompt("later", FUTURE),))
+        before = self.tree()
+        self.assert_failed(await self.archive(), "provider_error", "clock")
+        self.assertEqual(self.tree(), before)
 
     async def test_archive_refuses_what_delete_refuses(self):
         self.assert_failed(await self.archive(), "session_not_found")

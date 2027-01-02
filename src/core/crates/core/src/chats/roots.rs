@@ -12,7 +12,7 @@ pub(crate) struct Root {
     /// Where the name points, where it is a link.
     pub(crate) link: Option<PathBuf>,
     pub(crate) resolved: PathBuf,
-    identity: (u64, u64),
+    pub(crate) identity: (u64, u64),
 }
 
 /// Why a folder of chats is not taken.

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
+from _chat_case import OTHER, ROOT_ID, ChatCase
 from _repository import CURRENT
 from test_local_only_runs import plain
 from _scenarios import (CODEX_ACCOUNT, CODEX_VERSION, install_sidecar, read_observations,
@@ -158,6 +159,37 @@ class ChatCleanup(Case):
         self.assertFalse(self.transcript.exists())
 
     @unittest.skipIf(os.name == "nt", "The step is a shell command.")
+    async def test_a_chat_that_a_resume_reports_is_not_deleted(self):
+        other = "00000000-0000-4000-8000-0000000000cc"
+        foreign = self.store / "projects" / "-elsewhere" / f"{other}.jsonl"
+        foreign.parent.mkdir(parents=True, mode=0o700)
+        (self.store / "projects").chmod(0o700)
+        foreign.write_text(json.dumps({"type": "user", "sessionId": other, "cwd": str(self.folder)}) + "\n", "utf-8")
+        foreign.chmod(0o600)
+        recall = json.loads(json.dumps(claude_turn("OK")).replace(SESSION, other))
+        client = self.install("claude", claude_answers(first=self.stored(claude_turn("NONE")), recall=recall))
+        report = await self.report(client, "claude", ("persistent",))
+        self.assertEqual(report.kept_chats, (), report)
+        self.assertEqual((self.transcript.exists(), foreign.exists()), (False, True))
+
+    @unittest.skipIf(sys.platform == "win32", "Windows refuses the options.")
+    async def test_the_chat_of_a_failed_local_only_run_is_deleted(self):
+        script = plain()
+        at = next(index for index, step in enumerate(script) if step.get("send", {}).get("type") == "result")
+        script[at]["send"].update(is_error=True, subtype="error_during_execution")
+        chat = script[at]["send"]["session_id"]
+        project = self.store / "projects" / "-self-test"
+        record = f'{{"type":"user","sessionId":"{chat}","cwd":"%s"}}'
+        write = (f"umask 077 && mkdir -p '{project}' && "
+                 f"printf '{record}\\n' \"$(pwd -P)\" > '{project / chat}.jsonl' && : > '{self.folder}/stored'")
+        script.insert(at, {"run_program": ["sh", "-c", write]})
+        client = self.install("claude", [], local_only=True, session={"script": script})
+        report = await client.self_test("claude", features=("persistent",), max_prompts=3)
+        self.assertTrue((self.folder / "stored").exists(), report)
+        self.assertNotEqual(self.statuses(report)["persistent"][0], "works", report)
+        self.assertEqual((report.kept_chats, list(project.glob("*.jsonl"))), ((), []), report)
+
+    @unittest.skipIf(os.name == "nt", "The step is a shell command.")
     async def test_a_stop_still_deletes_the_chat(self):
         client = self.install("claude", claude_answers(recall=[{"sleep_ms": 30_000}],
                                                        first=self.stored(claude_turn("NONE"))))
@@ -194,6 +226,30 @@ class ChatCleanup(Case):
         self.setUp()
         report = await self.report(self.install("claude", claude_answers()), "claude", ("persistent",))
         self.assertEqual(report.kept_chats, (), report)
+
+
+@unittest.skipIf(sys.platform == "win32", "the fake Codex is a script")
+class CodexChatCleanup(ChatCase):
+    async def run_self_test(self, mode=None, **run):
+        self.chat(OTHER)
+        self.mode(mode)
+        state = json.loads((self.home / "fake.json").read_text("utf-8"))
+        (self.home / "fake.json").write_text(json.dumps({**state, "run": {"id": ROOT_ID, **run}}), "utf-8")
+        report = await self.client.self_test("codex", features=("persistent",), max_prompts=2)
+        self.assertEqual(report.sent_prompts, 2, report)
+        return report
+
+    async def test_the_chat_the_test_stored_is_deleted(self):
+        report = await self.run_self_test()
+        self.assertEqual((report.kept_chats, self.stored()), ((), [OTHER]), report)
+
+    async def test_a_chat_codex_does_not_delete_is_named(self):
+        report = await self.run_self_test("no_right")
+        self.assertEqual((report.kept_chats, self.stored()), ((ROOT_ID,), sorted([ROOT_ID, OTHER])), report)
+
+    async def test_a_chat_that_a_resume_reports_is_not_deleted(self):
+        report = await self.run_self_test(resumed=OTHER)
+        self.assertEqual((report.kept_chats, self.stored()), ((), [OTHER]), report)
 
 
 class Defects(Case):

@@ -17,6 +17,25 @@ from pathlib import Path
 HELPS = Path("@HELPS@")
 
 
+def run_turn(home, state):
+    """An `exec` run, as `self_test` sends it: a fresh one stores its chat."""
+    sys.stdin.read()
+    run = state["run"]
+    chat = run["id"]
+    if "resume" in sys.argv:
+        chat = run.get("resumed", chat)
+    else:
+        day = home / "sessions" / "2027" / "01" / "02"
+        day.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (day / f"rollout-2027-01-02T00-00-00-{chat}.jsonl").write_text("{}\n", "utf-8")
+        state["chats"][chat] = {"cwd": os.getcwd(), "parent": None}
+        (home / "fake.json").write_text(json.dumps(state), "utf-8")
+    for event in ({"type": "thread.started", "thread_id": chat}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "OK"}},
+                  {"type": "turn.completed", "usage": {"input_tokens": 1}}):
+        print(json.dumps(event), flush=True)
+
+
 def main():
     if sys.argv[1:] == ["--version"]:
         print("codex-cli 0.185.0")
@@ -27,6 +46,9 @@ def main():
         return
     home = Path(os.environ["CODEX_HOME"])
     state = json.loads((home / "fake.json").read_text("utf-8"))
+    if "exec" in sys.argv:
+        run_turn(home, state)
+        return
     chats, mode = state["chats"], state.get("mode")
     lists = 0
     if mode == "stays_on_stop":

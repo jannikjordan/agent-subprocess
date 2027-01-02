@@ -55,19 +55,23 @@ fn set_time(path: &Path, time: SystemTime) -> io::Result<()> {
     File::options().write(true).open(path)?.set_modified(time)
 }
 
-/// Undo one note of a call that deleted nothing: one it wrote goes, one that
-/// was there gets its time back.
-pub(crate) fn take_back(note: &Path, before: Option<SystemTime>) -> Result<(), Failure> {
-    let undone = match before {
-        Some(time) => set_time(note, time),
-        None => std::fs::remove_file(note),
-    };
-    match undone {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(Failure::new("core_error", UNTAKEN))
+/// A note this call wrote or renewed, with the time one that was there had.
+pub(super) type Note = (PathBuf, Option<SystemTime>);
+
+/// Undo the notes of a call that deleted nothing: one it wrote goes, one that
+/// was there gets its time back. A note that stays would keep a later session
+/// from saving the chat.
+pub(super) fn take_back(notes: &[Note]) -> Result<(), Failure> {
+    for (note, before) in notes {
+        let undone = match before {
+            Some(time) => set_time(note, *time),
+            None => std::fs::remove_file(note),
+        };
+        if undone.is_err_and(|error| error.kind() != io::ErrorKind::NotFound) {
+            return Err(Failure::new("core_error", UNTAKEN));
         }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 impl Account {
@@ -92,10 +96,12 @@ impl Account {
         &self,
         folder: &str,
         id: &str,
-        left: &mut Vec<(PathBuf, Option<SystemTime>)>,
+        left: &mut Vec<Note>,
+        due: &super::Due,
     ) -> Result<(), Failure> {
         let notes = self.notes(true)?.ok_or_else(untrusted)?;
         for name in note_names(folder, id) {
+            due()?;
             let path = notes.join(&name);
             let before = match kind(&path)? {
                 None => {
@@ -136,7 +142,7 @@ impl Found {
     }
 
     /// Write the mark beside and rename it over, then read it back.
-    pub(super) fn mark_archived(&self, id: &str) -> Result<(), Failure> {
+    pub(super) fn mark_archived(&self, id: &str, at: &str, due: &super::Due) -> Result<(), Failure> {
         let unmarked = || Failure::new("provider_error", UNMARKED);
         let folder = own_folder(self.project.join(id), true)?.ok_or_else(unmarked)?;
         for name in [MARK, MARK_BESIDE] {
@@ -145,20 +151,22 @@ impl Found {
             }
         }
         let (mark, beside) = (folder.join(MARK), folder.join(MARK_BESIDE));
-        let at = crate::base::time::now_utc().ok_or_else(unmarked)?;
         let text = serde_json::json!({"archived": true, "at": at, "by": "sdk"}).to_string();
-        let written = || -> io::Result<bool> {
+        let written = || -> Result<(), Failure> {
             if beside.exists() {
-                std::fs::remove_file(&beside)?;
+                std::fs::remove_file(&beside).map_err(|_| unmarked())?;
             }
-            let mut file = new_file(&beside)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&beside, &mark)?;
-            Ok(std::fs::read_to_string(&mark)? == text)
+            let file = new_file(&beside).and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            });
+            file.map_err(|_| unmarked())?;
+            due()?;
+            std::fs::rename(&beside, &mark).map_err(|_| unmarked())?;
+            let read = std::fs::read_to_string(&mark).ok().filter(|read| *read == text);
+            read.map(drop).ok_or_else(unmarked)
         };
-        written().ok().filter(|same| *same).map(drop).ok_or_else(unmarked)
+        written().inspect_err(|_| drop(std::fs::remove_file(&beside)))
     }
 }
 
