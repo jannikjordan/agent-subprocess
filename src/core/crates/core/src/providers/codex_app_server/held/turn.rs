@@ -95,15 +95,15 @@ impl<R: Route> HeldTurn<R> {
         if !answer.declared_final(item) {
             return Ok(());
         }
-        let restart = starts_another(&mut self.shown, item);
         // Until Codex answers `turn/start`, its turn ID can still be refuted.
+        let restart = starts_another(&mut self.shown, item);
         if self.pending.is_some() {
-            self.held_bytes += text.len();
-            check_answer_bytes(self.held_bytes, MAX_ANSWER_BYTES)?;
+            // Nothing was shown yet, so a new message just replaces the text.
             if restart {
-                self.held_back.push(TurnUpdate::Restart);
+                self.held_text.clear();
             }
-            self.held_back.push(TurnUpdate::Delta(text.to_owned()));
+            check_answer_bytes(self.held_text.len() + text.len(), MAX_ANSWER_BYTES)?;
+            self.held_text.push_str(text);
             return Ok(());
         }
         if restart {
@@ -132,6 +132,9 @@ impl<R: Route> HeldTurn<R> {
         }
         let finished = self.stage == Stage::Finished;
         let answer = self.answer.as_mut().ok_or_else(unexpected_response)?;
+        let id = params["item"]["id"].as_str().unwrap_or_default();
+        // Live text went by the phase Codex first named, so it has to stay.
+        let named = self.route.streams().then(|| answer.phase(id).map(str::to_owned)).flatten();
         // A side message is bound like any item, but not as answer text.
         let side = self.route.side_message(&params["item"]);
         let replay = if side {
@@ -141,6 +144,9 @@ impl<R: Route> HeldTurn<R> {
         } else {
             answer.observe(method, params, finished)?
         };
+        if named.is_some_and(|named| answer.phase(id) != Some(named.as_str())) {
+            return Err(Failure::protocol("Codex changed the phase of an assistant item."));
+        }
         if taken {
             return self.route.item(method, params, finished);
         }

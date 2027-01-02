@@ -355,10 +355,15 @@ impl CodexTurnAnswer {
     /// Whether Codex named `id` the final answer when it started it. Until
     /// then the item can still turn out to be commentary.
     pub(crate) fn declared_final(&self, id: &str) -> bool {
-        matches!(
-            self.0.items.get(id),
-            Some(CodexItem::Assistant { phase: Some(phase), .. }) if phase == "final_answer"
-        )
+        self.phase(id) == Some("final_answer")
+    }
+
+    /// The phase Codex named for the assistant message `id`.
+    pub(crate) fn phase(&self, id: &str) -> Option<&str> {
+        match self.0.items.get(id) {
+            Some(CodexItem::Assistant { phase, .. }) => phase.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn final_text(&self) -> Result<Option<&str>, Failure> {

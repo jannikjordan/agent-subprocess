@@ -167,7 +167,8 @@ async fn text_before_the_turn_is_confirmed_waits_for_the_reply() {
     let fake = host();
     let (result, events) = heard(&fake, &ahead_of_the_reply(), json!({}), true).await;
     assert_eq!(result["status"], "succeeded", "{result}");
-    assert_eq!(texts(&events), LIVE);
+    // The held pieces leave as one.
+    assert_eq!(texts(&events), [("answer_delta", "Draft"), ("answer_snapshot", "Final")]);
 
     // The reply names another turn, so none of the text ever leaves.
     let fake = host();
@@ -370,4 +371,77 @@ async fn an_older_codex_streams_nothing_on_the_isolated_thread() {
         assert!(message.contains("0.180.0"), "{message}");
         assert!(sent(&fake, "thread/start").is_empty(), "{local_only}");
     }
+}
+
+#[tokio::test]
+async fn held_text_of_a_replaced_message_never_leaves() {
+    let fake = host();
+    let mut server = Server::new();
+    server.early = vec![
+        server.turn[0].clone(),
+        item("item/started", "a", Some("final_answer"), ""),
+        delta("a", "one"),
+        item("item/started", "b", Some("final_answer"), ""),
+        delta("b", "two"),
+        delta("b", ""),
+    ];
+    server.turn = vec![
+        item("item/completed", "a", Some("final_answer"), "one"),
+        item("item/completed", "b", Some("final_answer"), "two"),
+        turn_ended("completed", Value::Null),
+    ];
+    let (result, events) = heard(&fake, &server, json!({}), true).await;
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(texts(&events), [("answer_delta", "two")]);
+}
+
+/// Text went by the first phase, so another one contradicts it.
+#[tokio::test]
+async fn a_message_that_changes_its_phase_ends_the_run() {
+    let messages = || vec![
+        item("item/started", "a", Some("final_answer"), ""),
+        delta("a", "aloud"),
+        item("item/completed", "a", Some("commentary"), "aloud"),
+    ];
+    for confirmed in [false, true] {
+        let fake = host();
+        let server = if confirmed {
+            writes(Server::new(), messages())
+        } else {
+            let mut server = Server::new();
+            server.early = std::iter::once(server.turn[0].clone()).chain(messages()).collect();
+            server.turn = vec![turn_ended("completed", Value::Null)];
+            server
+        };
+        let (result, events) = heard(&fake, &server, json!({}), true).await;
+        assert_eq!(result["error"]["message"], "Codex changed the phase of an assistant item.", "{result}");
+        let shown: &[(&str, &str)] = if confirmed { &[("answer_delta", "aloud")] } else { &[] };
+        assert_eq!(texts(&events), shown, "{confirmed}");
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_while_text_is_held_publishes_nothing() {
+    let fake = host();
+    let (first, _) = heard(&fake, &one_message(Server::new().kept()), json!({"session":"persistent"}), true).await;
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let mut server = Server::resumed();
+    server.early = vec![server.turn[0].clone(), item("item/started", "a", Some("final_answer"), ""), delta("a", "Dra")];
+    let mut script = server.script();
+    let reply = script.iter().position(|step| step["send"]["result"]["turn"].is_object()).unwrap();
+    script[reply] = json!({"sleep_ms":60000});
+    install_script(&fake, script);
+    let resumed = json!({"provider":"codex", "answer_deltas":true, "session":"persistent", "resume_session_id":THREAD});
+    let before = sent(&fake, "turn/start").len();
+    let (result, events) = dispatch_cancelling(&fake, run_frame(&fake, &resumed), true, async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    assert_eq!(result["status"], "cancelled", "{result}");
+    assert!(events.iter().all(|event| event["kind"] != "answer_delta"), "{events:?}");
+    assert_eq!(sent(&fake, "turn/start").len(), before + 1);
+    assert_eq!(entries(&fake).len(), 1);
+    // The chat is free again.
+    let (next, _) = heard(&fake, &one_message(Server::resumed()), json!({"session":"persistent", "resume_session_id":THREAD}), true).await;
+    assert_eq!(next["status"], "succeeded", "{next}");
 }
