@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.31.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Expect the next message to wait for running sub-agents after `answer_unassigned`. The session drains if one runs on for 30 s.
+- No changes needed in consuming projects.
+- No changes needed in consuming projects.
+
+### Added
+
+- **Codex compact():** `compact("codex", ...)` shortens a restricted chat. [Compact](docs/reference/requests.md#compact-a-restricted-chat)
+- **Live Codex text:** `prompt_only` runs take `answer_deltas=True`. [Details](docs/reference/results-and-events.md#restricted-codex-runs)
+
+### Fixed
+
+- **Claude turns:** A turn the library gives up now stops like one you interrupt, sub-agents too: nothing more is approved.
+- **Sessions:** close() after a failure now raises the reason the session ended, whatever the timing.
+- **Local calls only:** Claude discovery now reports the mode's refusal, not another CLI's error.
+- **Workspace trust:** A flag that is no boolean now names the fault instead of a transport error.
+
 ## 0.30.0
 
 <!-- Generated from changes/ -->
