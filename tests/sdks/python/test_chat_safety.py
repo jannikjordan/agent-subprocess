@@ -152,6 +152,24 @@ class ChatSafetyTest(ChatCase):
         marker.write_text(json.dumps({**record, "store": [0, 0]}), "utf-8")
         self.assert_failed(await self.delete(CHILD), "core_error", "cannot be used")
 
+    async def test_a_deadline_that_passes_during_the_last_check_sends_nothing(self):
+        for name, change in (("delete", self.delete), ("archive", self.archive)):
+            with self.subTest(name):
+                self.family()
+                gate = self.root / name
+                gate.mkdir()
+                with unittest.mock.patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"chat-checked:{gate}"}):
+                    client = Client(executables={"codex": self.codex})
+                    running = asyncio.create_task(client.delete_chat("codex", ROOT_ID, cwd=self.work, deadline_seconds=5)
+                                                  if name == "delete" else
+                                                  client.archive_chat("codex", ROOT_ID, cwd=self.work, deadline_seconds=5))
+                    while not (gate / "exited").exists() and not running.done():
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(5.5)
+                    (gate / "resume").touch()
+                    self.assert_failed(await running, "timeout")
+                self.assertNotIn(f"thread/{name}", self.requests())
+
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
         await self.delete()

@@ -170,6 +170,9 @@ impl Session<'_> {
             self.folders.due()?;
             filed.insert(id.clone(), self.folders.archived(&thread.path, id)?);
         }
+        // A test holds the core here, as if the check took past the deadline.
+        #[cfg(debug_assertions)]
+        crate::base::hooks::exit_gate("chat-checked");
         Ok(filed)
     }
 
@@ -239,6 +242,7 @@ impl Session<'_> {
     /// The one request of a delete: Codex takes the sub-agents with the chat.
     async fn request_delete(&mut self, chats: &[String], listed: &BTreeSet<String>) -> Result<()> {
         self.inspect(chats, listed).await?;
+        self.folders.due()?;
         self.server.change("thread/delete", DELETED, &self.target.id, chats).await
     }
 
@@ -289,6 +293,7 @@ impl Session<'_> {
             return Ok(Outcome::AlreadyArchived);
         }
         let half = !active.contains(&id);
+        self.folders.due()?;
         match self.server.change("thread/archive", ARCHIVED, &id, &chats).await {
             Ok(()) => {
                 self.target.remaining = self.not_archived(&chats).await?;
