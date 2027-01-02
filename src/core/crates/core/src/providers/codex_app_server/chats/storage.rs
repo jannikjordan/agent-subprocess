@@ -79,7 +79,7 @@ impl<'a> Folders<'a> {
     fn check_databases(&self) -> Result<(), Failure> {
         let (configured, folder) = &self.databases;
         let same = platform::resolve(configured).is_ok_and(|now| now == *folder);
-        if !same || schema_file::verify_owned(folder, Path::new(""), false).is_err() {
+        if !same || schema_file::verify_owned(folder, Path::new(""), true).is_err() {
             return Err(untrusted());
         }
         let entries = std::fs::read_dir(folder).map_err(|_| open_outcome())?;
@@ -87,7 +87,7 @@ impl<'a> Folders<'a> {
             self.due()?;
             let name = entry.map_err(|_| open_outcome())?.file_name();
             if name.to_string_lossy().contains(".sqlite") {
-                schema_file::verify_owned(folder, Path::new(&name), false).map_err(|_| untrusted())?;
+                schema_file::verify_owned(folder, Path::new(&name), true).map_err(|_| untrusted())?;
             }
         }
         Ok(())
@@ -171,9 +171,13 @@ fn look(home: &Path, name: &str) -> Result<Option<Root>, Failure> {
     };
     let checked = || -> io::Result<Root> {
         let resolved = platform::resolve(&named)?;
-        // The folders above as for a private file, the folder itself as its files.
-        if let Some(parent) = resolved.parent() {
-            schema_file::verify_trusted_folder(parent)?;
+        // The account folder and the chat folder by the rule of the chat files,
+        // the folders above them as for a private file.
+        if let Some(account) = resolved.parent() {
+            schema_file::verify_owned(account, Path::new(""), true)?;
+            if let Some(above) = account.parent() {
+                schema_file::verify_trusted_folder(above)?;
+            }
         }
         schema_file::verify_owned(&resolved, Path::new(""), true)?;
         let identity = Identity::of(&resolved)?;
@@ -197,8 +201,7 @@ mod tests {
         let home = platform::resolve(root.path()).unwrap().join("home");
         let day = home.join("sessions").join("2027");
         std::fs::create_dir_all(&day).unwrap();
-        // The account folder holds the databases, which no group may write,
-        // whatever umask the tests run with.
+        // Group write is tolerated only on Linux; the test keeps to the owner.
         #[cfg(unix)]
         std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let file = day.join(format!("rollout-2027-01-02T00-00-00-{ID}.jsonl"));

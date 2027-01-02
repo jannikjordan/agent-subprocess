@@ -82,6 +82,17 @@ class ChatSafetyTest(ChatCase):
         path.chmod(0o660)
         self.assertEqual((await self.delete()).outcome, "deleted")
 
+    @unittest.skipUnless(sys.platform == "linux", "group write is refused elsewhere")
+    async def test_an_account_folder_of_a_umask_of_002_is_taken(self):
+        self.family()
+        database = self.home / "state_5.sqlite"
+        database.write_bytes(b"")
+        database.chmod(0o664)
+        self.home.chmod(0o777)
+        await self.assert_untouched(words="vouch")
+        self.home.chmod(0o775)
+        self.assertEqual((await self.delete()).outcome, "deleted")
+
     async def test_a_root_that_moves_during_the_call_stops_it(self):
         self.family("swaps_root")
         await self.assert_untouched(words="vouch")
