@@ -74,12 +74,15 @@ impl<'a> Folders<'a> {
         self.check_databases()
     }
 
-    /// The database folder and every database in it are own and unshared, and
-    /// the configured path still points to that folder.
+    /// The account folder, the database folder and every database in it are own
+    /// and unshared, and the configured path still points to that folder.
     fn check_databases(&self) -> Result<(), Failure> {
         let (configured, folder) = &self.databases;
         let same = platform::resolve(configured).is_ok_and(|now| now == *folder);
-        if !same || schema_file::verify_owned(folder, Path::new(""), true).is_err() {
+        // A database folder lies in the account folder.
+        let mut inside = folder.ancestors().take_while(|above| above.starts_with(&self.home) && *above != self.home);
+        let own = inside.all(|below| schema_file::verify_owned(below, Path::new(""), true).is_ok());
+        if !same || !own || own_folder(&self.home).is_err() {
             return Err(untrusted());
         }
         let entries = std::fs::read_dir(folder).map_err(|_| open_outcome())?;
@@ -158,6 +161,13 @@ impl<'a> Folders<'a> {
     }
 }
 
+/// An account folder, by the rule of the chat files, and the folders above it
+/// as for a private file.
+fn own_folder(folder: &Path) -> io::Result<()> {
+    schema_file::verify_owned(folder, Path::new(""), true)?;
+    folder.parent().map_or(Ok(()), schema_file::verify_trusted_folder)
+}
+
 /// The folder `name` of `home`: none only where it verifiably does not exist.
 fn look(home: &Path, name: &str) -> Result<Option<Root>, Failure> {
     let named = home.join(name);
@@ -171,13 +181,8 @@ fn look(home: &Path, name: &str) -> Result<Option<Root>, Failure> {
     };
     let checked = || -> io::Result<Root> {
         let resolved = platform::resolve(&named)?;
-        // The account folder and the chat folder by the rule of the chat files,
-        // the folders above them as for a private file.
         if let Some(account) = resolved.parent() {
-            schema_file::verify_owned(account, Path::new(""), true)?;
-            if let Some(above) = account.parent() {
-                schema_file::verify_trusted_folder(above)?;
-            }
+            own_folder(account)?;
         }
         schema_file::verify_owned(&resolved, Path::new(""), true)?;
         let identity = Identity::of(&resolved)?;
@@ -194,6 +199,32 @@ mod tests {
     use std::time::Duration;
 
     const ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_folder_below_a_folder_others_write_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = TemporaryDirectory::for_test();
+        let base = platform::resolve(root.path()).unwrap();
+        let (outer, shared) = (base.join("outer"), base.join("shared"));
+        let home = outer.join("home");
+        for folder in [&home, &shared.join("sessions"), &shared.join("archived_sessions")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mode = |folder: &Path, mode| std::fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+        for folder in [&outer, &home, &shared, &shared.join("sessions"), &shared.join("archived_sessions")] {
+            mode(folder, 0o700);
+        }
+        for name in NAMES {
+            symlink(shared.join(name), home.join(name)).unwrap();
+        }
+        let (_cancel, stop) = stop_channel();
+        let until = (&stop, Instant::now() + Duration::from_secs(30));
+        let mut folders = Folders::check(&home, None, until).unwrap();
+        mode(&outer, 0o775);
+        assert!(Folders::check(&home, None, until).is_err());
+        assert!(folders.recheck().is_err());
+    }
 
     #[test]
     fn a_chat_file_is_taken_as_codex_reports_it_and_nothing_else_is() {
