@@ -170,6 +170,8 @@ class ChatSafetyTest(ChatCase):
                     (gate / "resume").touch()
                     self.assert_failed(await running, "timeout")
                 self.assertNotIn(f"thread/{name}", self.requests())
+                for marker in self.markers():
+                    marker.unlink()
 
     async def test_no_absence_is_proven_in_another_account_folder(self):
         for mode, chat in (("swaps_account_early", "00000000-0000-4000-8000-000000000999"),
