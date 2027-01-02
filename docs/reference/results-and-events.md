@@ -78,6 +78,12 @@ run is launched and checked as before.
   A computer with managed Codex requirements is refused.
 - Deltas belong to one thread, turn and answer message. A new message empties the shown
   text with an `answer_snapshot` of `""`. Reasoning and commentary are never published.
+- Only a message that Codex names the final answer when it starts it is streamed, and
+  only once Codex has confirmed the turn. Other text arrives with its snapshot.
+- Without `local_only`, the account folder's `.env` and a managed configuration act
+  while Codex starts, as in a plain run. A managed layer that Codex reports ends the run
+  before the prompt. A `.env` that only changes proxies, certificates or `PATH` is not
+  detected. `local_only=True` refuses to start with either.
 - The completed message is the answer. Its snapshot replaces the deltas.
 - Deltas and snapshots count against the same output limit as the answer of a chat.
 - A run on the isolated thread has no shell tool.
