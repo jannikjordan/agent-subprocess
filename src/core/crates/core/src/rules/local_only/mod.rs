@@ -32,13 +32,15 @@ pub(crate) fn refused(function: &str, rule: &str) -> Failure {
 
 /// A refusal of the mode's isolated thread as a run without the mode gets it,
 /// which took that thread for `function`. Every other failure stays.
-pub(crate) fn without_the_mode(failure: Failure, function: &str) -> Failure {
-    match failure.message.split_once(NOT_OFFERED) {
-        Some((_, rule)) if failure.code == "local_only_refused" => Failure::unsupported(format!(
+pub(crate) fn without_the_mode(mut failure: Failure, function: &str) -> Failure {
+    let rule = failure.message.split_once(NOT_OFFERED).map(|(_, rule)| rule);
+    if let Some(rule) = rule.filter(|_| failure.code == "local_only_refused") {
+        failure.message = format!(
             "{function} was refused, because it runs on the isolated thread of local calls only: {rule}"
-        )),
-        _ => failure,
+        );
+        failure.code = "unsupported_setting";
     }
+    failure
 }
 
 /// A refusal that no other CLI of this account can escape.

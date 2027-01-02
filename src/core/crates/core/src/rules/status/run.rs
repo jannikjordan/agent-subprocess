@@ -198,6 +198,9 @@ pub(super) fn statuses(
     if !query.chat || !tools.is_empty() {
         statuses.extend(table::NATIVE_TOOLS.iter().map(|&(name, _)| tool(&ask, name)));
     }
+    for status in &mut statuses {
+        isolated_floor(&ask, status);
+    }
     api_key::close(&ask, statuses)
 }
 
@@ -259,9 +262,6 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
         }
         None => open_plain(ask, name, names),
     };
-    if names.contains(&evidence::ANSWER_DELTAS) {
-        isolated_floor(ask, names, name == evidence::ANSWER_DELTAS, &mut status);
-    }
     if ask.query.chat && ask.retention() == "ephemeral" {
         status.minimum_version = ask.chat_facts().map(|facts| facts.minimum_version.clone());
     }
@@ -274,20 +274,24 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
 /// Live text of a restricted Codex run takes the isolated thread. Its floor
 /// closes every row of a selection that asks for it, and the live text row
 /// names it.
-fn isolated_floor(ask: &Ask, names: &[&str], names_the_floor: bool, status: &mut Status) {
-    let restricted = !ask.query.chat && ask.route_of(names).0 == "prompt_only";
-    if ask.facts.provider != Provider::Codex || !restricted || !status.available {
+fn isolated_floor(ask: &Ask, status: &mut Status) {
+    let names: Vec<&str> = ask.query.selected.iter().copied().chain([status.name]).collect();
+    let live = names.contains(&evidence::ANSWER_DELTAS);
+    let restricted = !ask.query.chat && ask.route_of(&names).0 == "prompt_only";
+    if !live || !restricted || ask.facts.provider != Provider::Codex || !status.available {
         return;
     }
     let [major, minor, patch] = CODEX_ISOLATED_MINIMUM;
     let minimum = format!("{major}.{minor}.{patch}");
-    if ask.version().is_some_and(|version| version < CODEX_ISOLATED_MINIMUM) {
+    if ask.version().is_none_or(|version| version < CODEX_ISOLATED_MINIMUM) {
         let message = table::STATUS_ISOLATED_MINIMUM
             .replace("{label}", ask.label())
             .replace("{version}", &minimum);
+        let verified = status.live_verified.map(|_| false);
         *status = Status::closed(status.name, "unsupported_setting", message);
+        status.live_verified = verified;
     }
-    if names_the_floor {
+    if status.name == evidence::ANSWER_DELTAS {
         status.minimum_version = Some(minimum);
     }
 }
