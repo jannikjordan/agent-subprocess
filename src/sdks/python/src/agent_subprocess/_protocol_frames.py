@@ -351,6 +351,7 @@ AUTH_FINISHED = _ClosedMembers({
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 })
 RUN_FINISHED = {
     'result': Field(
@@ -507,6 +508,7 @@ RUN_FINISHED = {
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 }
 INVENTORY_FINISHED = {
     'providers': Field(_is_list, inner=(PROVIDER_INFO,)),
@@ -517,6 +519,7 @@ INVENTORY_FINISHED = {
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 }
 SESSION_FINISHED = {
     'session': Field(
@@ -602,6 +605,7 @@ SESSION_FINISHED = {
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 }
 TRUST_FINISHED = {
     'workspace_trust': Field(
@@ -709,6 +713,7 @@ TRUST_FINISHED = {
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 }
 INSTALL_FINISHED = {
     'install_cli': Field(
@@ -792,6 +797,7 @@ INSTALL_FINISHED = {
     'workspace_trust': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 }
 UPDATE_FINISHED = {
     'cli_update': Field(
@@ -914,6 +920,7 @@ UPDATE_FINISHED = {
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'self_test': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
 }
 SELF_TEST_FINISHED = {
     'self_test': Field(
@@ -1016,6 +1023,36 @@ SELF_TEST_FINISHED = {
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'chat_change': _FORBIDDEN,
+}
+CHAT_CHANGE_FINISHED = {
+    'chat_change': Field(
+        _is_object,
+        inner={
+            'operation_id': Field(_text(1, 256), unique=True),
+            'provider': Field(_one_of('codex', 'claude'), unique=True),
+            'outcome': Field(_one_of('deleted', 'not_found', 'archived', 'already_archived', 'error'), unique=True),
+            'error': Field(
+                _is_object,
+                required=False,
+                inner={
+                    'code': Field(_is_str, unique=True),
+                    'message': Field(_is_str, unique=True),
+                    'remaining': Field(_array(_is_str), required=False, inner=(None,), unique=True),
+                },
+                unique=True,
+            ),
+        },
+        unique=True,
+    ),
+    'auth': _FORBIDDEN,
+    'result': _FORBIDDEN,
+    'providers': _FORBIDDEN,
+    'session': _FORBIDDEN,
+    'workspace_trust': _FORBIDDEN,
+    'install_cli': _FORBIDDEN,
+    'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 }
 WINDOW = {
     'kind': Field(_one_of('session', 'weekly')),

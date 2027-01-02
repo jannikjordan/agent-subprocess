@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/finished.schema.json",
   "title": "finished",
-  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, inventory, interactive session result, auth, workspace trust, installer, update or self test result.",
+  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, inventory, interactive session result, auth, workspace trust, installer, update, self test or chat change result.",
   "oneOf": [
     {
       "title": "Auth finished",
@@ -40,7 +40,7 @@
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
           {"required": ["install_cli"]},
-          {"required": ["cli_update"]}, {"required": ["self_test"]},
+          {"required": ["cli_update"]}, {"required": ["self_test"]}, {"required": ["chat_change"]},
           {
             "required": [
               "providers"
@@ -95,7 +95,7 @@
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
           {"required": ["install_cli"]},
-          {"required": ["cli_update"]}, {"required": ["self_test"]},
+          {"required": ["cli_update"]}, {"required": ["self_test"]}, {"required": ["chat_change"]},
           {
             "required": [
               "result"
@@ -130,7 +130,7 @@
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
           {"required": ["install_cli"]},
-          {"required": ["cli_update"]}, {"required": ["self_test"]},
+          {"required": ["cli_update"]}, {"required": ["self_test"]}, {"required": ["chat_change"]},
           {
             "required": [
               "result"
@@ -153,7 +153,7 @@
         "type": {"const": "finished"},
         "workspace_trust": {"$ref": "workspace-trust.schema.json#/$defs/result"}
       },
-      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}, {"required": ["install_cli"]}, {"required": ["cli_update"]}, {"required": ["self_test"]}]}
+      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}, {"required": ["install_cli"]}, {"required": ["cli_update"]}, {"required": ["self_test"]}, {"required": ["chat_change"]}]}
     },
     {
       "title": "Install CLI finished",
@@ -167,7 +167,7 @@
       "not": {
         "anyOf": [
           {"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]},
-          {"required": ["auth"]}, {"required": ["workspace_trust"]}, {"required": ["cli_update"]}, {"required": ["self_test"]}
+          {"required": ["auth"]}, {"required": ["workspace_trust"]}, {"required": ["cli_update"]}, {"required": ["self_test"]}, {"required": ["chat_change"]}
         ]
       }
     },
@@ -191,6 +191,17 @@
       "properties": {
         "type": {"const": "finished"},
         "self_test": {"$ref": "self-test.schema.json#/$defs/result"}
+      }
+    },
+    {
+      "title": "Chat change finished",
+      "x-table": "CHAT_CHANGE",
+      "type": "object",
+      "additionalProperties": false, "x-closed": false,
+      "required": ["type", "chat_change"],
+      "properties": {
+        "type": {"const": "finished"},
+        "chat_change": {"$ref": "chat-change.schema.json#/$defs/result"}
       }
     }
   ]

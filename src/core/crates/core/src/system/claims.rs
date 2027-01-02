@@ -15,6 +15,7 @@ pub(crate) use marker::Marker;
 pub(crate) use entry::TEST_REMOVAL_FAILS;
 pub(crate) use namespace::open_claim;
 use namespace::{claim_directory_in, namespace_paths};
+#[cfg(test)]
 use namespace::open_claim_in;
 #[cfg(unix)]
 pub(crate) use unix::Namespace;
@@ -116,8 +117,7 @@ pub(crate) struct Store {
     provider: Provider,
     path: Option<PathBuf>,
     binding: Arc<OnceLock<Binding>>,
-    /// Set for the one operation that finishes an unfinished delete.
-    takes_marked: bool,
+    takes_marked: bool, // only the delete that finishes an unfinished one
     #[cfg(test)]
     test_namespace: Option<PathBuf>,
 }
@@ -417,10 +417,7 @@ impl Store {
         crate::base::hooks::exit_gate("session-claim-file-open");
         let mut claim = try_claim(file, id, check)?;
         claim.entry = entry::name(self.provider, &binding.identity, id);
-        // The one place where a chat with an unfinished delete is refused.
-        if !self.takes_marked {
-            self.refuse_marked(&claim)?;
-        }
+        self.refuse_marked(&claim)?;
         Ok(claim)
     }
 }

@@ -36,7 +36,11 @@ impl Store {
         Self { takes_marked: true, ..self.clone() }
     }
 
+    /// The one place where a chat with an unfinished delete is refused.
     pub(super) fn refuse_marked(&self, claim: &Claim) -> Result<(), Failure> {
+        if self.takes_marked {
+            return Ok(());
+        }
         match std::fs::symlink_metadata(self.marker_path(claim)?) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             _ => Err(Failure::new("session_busy", MARKED)),
@@ -128,4 +132,67 @@ fn unusable(path: &Path) -> Failure {
         "core_error",
         format!("The record of an unfinished delete of this chat cannot be used. Remove the file {name} from the library's claims folder, then call delete_chat again."),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::Provider;
+    use crate::system::platform::TemporaryDirectory;
+    use crate::system::process::stop_channel;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    #[tokio::test]
+    async fn every_route_that_writes_refuses_a_chat_with_an_unfinished_delete() {
+        let root = TemporaryDirectory::for_test();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let base = crate::system::platform::resolve(root.path()).unwrap();
+        let store = Store::new(Provider::Codex, Some(home.clone())).with_fixture_namespace(base);
+        store.bind(false, false).unwrap();
+        let (_cancel, stop) = stop_channel();
+        let due = Instant::now() + Duration::from_secs(30);
+
+        let claim = store.claim(ID, true, &stop, due).await.unwrap();
+        let marker = store.marker_of(ID, &home, &[ID.to_owned()]).unwrap();
+        store.write_marker(&claim, &marker).unwrap();
+        assert!(store.marker(&claim, ID, &home).unwrap() == Some(marker.clone()));
+        drop(claim);
+
+        let refused = |failure: Failure| {
+            assert_eq!((failure.code, failure.message.as_str()), ("session_busy", MARKED));
+        };
+        refused(store.claim(ID, true, &stop, due).await.err().unwrap().into_failure());
+        refused(store.claim_without_mode(ID, &stop, due).await.err().unwrap().into_failure());
+        refused(store.claim_into(ID, &stop, due, |_| {}).await.err().unwrap().into_failure());
+
+        let claim = store.taking_marked().claim(ID, true, &stop, due).await.unwrap();
+        store.remove_marker(&claim).unwrap();
+        drop(claim);
+        store.claim(ID, true, &stop, due).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_or_is_foreign_is_an_error() {
+        let root = TemporaryDirectory::for_test();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let base = crate::system::platform::resolve(root.path()).unwrap();
+        let store = Store::new(Provider::Codex, Some(home.clone())).with_fixture_namespace(base);
+        store.bind(false, false).unwrap();
+        let (_cancel, stop) = stop_channel();
+        let due = Instant::now() + Duration::from_secs(30);
+        let claim = store.claim(ID, true, &stop, due).await.unwrap();
+
+        let foreign = store.marker_of(ID, root.path(), &[ID.to_owned()]).unwrap();
+        store.write_marker(&claim, &foreign).unwrap();
+        assert!(store.marker(&claim, ID, &home).is_err(), "another workspace");
+        store.remove_marker(&claim).unwrap();
+        std::fs::create_dir(store.marker_path(&claim).unwrap()).unwrap();
+        assert_eq!(store.write_marker(&claim, &foreign).unwrap_err().message, UNWRITTEN);
+        assert!(store.marker(&claim, ID, &home).is_err(), "a folder is no record");
+    }
 }
