@@ -68,8 +68,9 @@ temporary folder on Windows) and entries in `.claude.json`.
 
 `archive_chat` writes `projects/<folder>/<id>/archived.json`, the mark the vendor's
 `archiveSession` writes, and leaves the transcript as it is. The Agent SDK lists the chat as
-`archived` until a later prompt. Then `archive_chat` marks it again; before that it answers
-`already_archived`. The library offers no way back.
+`archived` until a later prompt. `archive_chat` answers `already_archived` while the transcript
+has no user record or queued command newer than the mark; with one it writes the mark again and
+answers `archived`. The library offers no way back.
 
 Claude Code's own `/resume` list does not show chats that the library started, archived or not, and
 with telemetry off it has no archive. So for most chats only a program that reads the mark sees it.

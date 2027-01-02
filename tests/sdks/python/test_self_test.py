@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -140,6 +141,44 @@ class Features(Case):
 
 
 class ChatCleanup(Case):
+    def stored(self, then: list) -> list:
+        """A first turn that stores its chat as Claude Code does, then goes on as `then`."""
+        project = self.store / "projects" / "-self-test"
+        record = f'{{"type":"user","sessionId":"{SESSION}","cwd":"%s"}}'
+        write = (f"umask 077 && mkdir -p '{project}' && "
+                 f"printf '{record}\\n' \"$(pwd -P)\" > '{project / SESSION}.jsonl'")
+        self.transcript = project / f"{SESSION}.jsonl"
+        return [{"run_program": ["sh", "-c", write]}, *then]
+
+    @unittest.skipIf(os.name == "nt", "The step is a shell command.")
+    async def test_the_chat_the_test_stored_is_deleted(self):
+        client = self.install("claude", claude_answers(first=self.stored(claude_turn("NONE"))))
+        report = await self.report(client, "claude", ("persistent",))
+        self.assertEqual((report.outcome, report.kept_chats), ("tested", ()), report)
+        self.assertFalse(self.transcript.exists())
+
+    @unittest.skipIf(os.name == "nt", "The step is a shell command.")
+    async def test_a_stop_still_deletes_the_chat(self):
+        client = self.install("claude", claude_answers(recall=[{"sleep_ms": 30_000}],
+                                                       first=self.stored(claude_turn("NONE"))))
+        task = asyncio.create_task(client.self_test("claude", features=("persistent",), max_prompts=3))
+        while len(self.prompts()) < 2:
+            await asyncio.sleep(0.05)
+        self.assertTrue(self.transcript.exists())
+        started = time.monotonic()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertFalse(self.transcript.exists())
+
+    async def test_after_the_deadline_the_chat_is_named_and_not_waited_for(self):
+        client = self.install("claude", claude_answers(recall=[{"sleep_ms": 30_000}]))
+        started = time.monotonic()
+        report = await self.report(client, "claude", ("persistent",), deadline_seconds=8)
+        self.assertLess(time.monotonic() - started, 28)
+        self.assertEqual(report.kept_chats, (SESSION,), report)
+
     async def test_a_chat_the_test_cannot_delete_is_named(self):
         # Records of another folder: the core does not take it for its own chat.
         project = self.store / "projects" / "-elsewhere"

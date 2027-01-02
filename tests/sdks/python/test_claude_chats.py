@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -172,6 +173,18 @@ class ClaudeDeleteTest(ClaudeChatCase):
         (self.home / f"projects/{self.folder}/{CHAT}.jsonl").unlink()
         await self.assert_untouched(words="transcript")
 
+    async def test_the_records_may_name_the_folder_through_a_link_or_in_another_case(self):
+        link = self.root / "linked-work"
+        link_folder(link, self.work)
+        spellings = [("link in the records", {"cwd": link}, {}), ("link in the call", {}, {"cwd": link})]
+        if sys.platform in ("darwin", "win32"):
+            spellings.append(("case", {"cwd": self.root / "WORK"}, {}))
+        for name, records, call in spellings:
+            with self.subTest(name):
+                self.transcript(**records)
+                result = await self.delete(**call)
+                self.assertEqual(result.outcome, "deleted", result)
+
     async def test_a_chat_in_two_project_folders_is_refused(self):
         self.chat()
         self.file(f"projects/-elsewhere/{CHAT}/subagents/agent-1.jsonl")
@@ -327,6 +340,19 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
         self.assertEqual((await self.delete()).outcome, "deleted")
         self.assertEqual((self.carrying(), self.markers()), ([], []))
 
+    async def test_a_repeat_after_the_transcript_is_gone_finishes_with_the_notes_there(self):
+        self.chat()
+        async with self.held("chat-removing", deadline_seconds=3):
+            await asyncio.sleep(3.5)
+        self.assertEqual((len(self.notes()), len(self.markers())), (2, 1))
+        # As a call that ended right after the transcript would leave it.
+        for name in (f"projects/{self.folder}", "file-history", "session-env"):
+            shutil.rmtree(self.home / name)
+        (self.home / "projects" / self.folder).mkdir(parents=True, mode=0o700)
+        result = await self.delete()
+        self.assertEqual((result.outcome, result.error), ("deleted", None))
+        self.assertEqual((len(self.notes()), self.markers()), (2, []))
+
     async def test_a_repeat_refuses_a_replaced_file(self):
         self.chat()
         async with self.held("chat-removing", deadline_seconds=3):
@@ -356,12 +382,12 @@ class ClaudeArchiveTest(ClaudeChatCase):
         self.assertEqual((await self.archive()).outcome, "already_archived")
         self.assertEqual((self.mark().read_bytes(), transcript.read_bytes()), (written, text))
 
-    async def test_only_a_later_prompt_or_an_unmarking_lets_it_be_written_again(self):
-        quiet = (prompt([{"type": "tool_result"}], LATE), prompt("<local-command-stdout>", LATE),
-                 prompt("note", LATE, isMeta=True), prompt("sub", LATE, isSidechain=True))
+    async def test_only_a_later_user_record_or_an_unmarking_lets_it_be_written_again(self):
+        quiet = (prompt("before", EARLY), {"type": "assistant", "timestamp": LATE}, {"type": "system", "timestamp": LATE},
+                 {"type": "attachment", "timestamp": LATE, "attachment": {"type": "other"}})
         queued = {"type": "attachment", "timestamp": LATE,
                   "attachment": {"type": "queued_command", "prompt": "go on"}}
-        for name, records, expected in (("no prompt", quiet, "already_archived"),
+        for name, records, expected in (("none", quiet, "already_archived"),
                                         ("a prompt", (prompt("again", LATE),), "archived"),
                                         ("a queued one", (queued,), "archived")):
             with self.subTest(name):

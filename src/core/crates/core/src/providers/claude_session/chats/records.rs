@@ -57,8 +57,9 @@ pub(super) fn belongs(
     Err(Refused::Foreign)
 }
 
-/// Whether a person's or an app's prompt is newer than `at`, in microseconds,
-/// as the vendor's listing judges an archive mark.
+/// Whether a record that can be a prompt is newer than `at`, in microseconds,
+/// so that the vendor's listing may no longer take an archive mark as valid.
+/// That is more than it counts: a mark written again needs no judgement of ours.
 pub(super) fn prompted_after(transcript: File, at: i64, due: &super::Due) -> Result<bool, Failure> {
     let unread = |_| Failure::new("provider_error", "The transcript could not be read.");
     for record in BufReader::new(transcript).split(b'\n') {
@@ -68,38 +69,12 @@ pub(super) fn prompted_after(transcript: File, at: i64, due: &super::Due) -> Res
         let Ok(record) = serde_json::from_slice::<Value>(&record) else {
             continue;
         };
-        let newer = from_iso_micros(&record["timestamp"]).is_some_and(|time| time > at);
-        if newer && is_prompt(&record) {
+        let queued = record["type"] == "attachment" && record["attachment"]["type"] == "queued_command";
+        if (record["type"] == "user" || queued)
+            && from_iso_micros(&record["timestamp"]).is_some_and(|time| time > at)
+        {
             return Ok(true);
         }
     }
     Ok(false)
-}
-
-fn is_prompt(record: &Value) -> bool {
-    let (content, origin) = match record["type"].as_str() {
-        Some("user") => (&record["message"]["content"], &record["origin"]),
-        Some("attachment") if record["attachment"]["type"] == "queued_command" => {
-            (&record["attachment"]["prompt"], &record["attachment"]["origin"])
-        }
-        _ => return false,
-    };
-    let marked = ["isMeta", "isSidechain", "isCompactSummary"].iter().any(|name| record[*name] == true);
-    if marked || !(origin.is_null() || origin["kind"] == "human") {
-        return false;
-    }
-    // Output of a local command is stored as a user record too.
-    let typed = |text: &str| !text.trim().is_empty() && !text.starts_with("<local-command-");
-    match content {
-        Value::String(text) => typed(text),
-        Value::Array(parts) => {
-            parts.iter().all(|part| part["type"] != "tool_result")
-                && parts.iter().any(|part| {
-                    part["text"].as_str().is_some_and(typed)
-                        || part["type"] == "image"
-                        || part["type"] == "document"
-                })
-        }
-        _ => false,
-    }
 }
