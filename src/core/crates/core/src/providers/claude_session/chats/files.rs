@@ -236,13 +236,17 @@ pub(super) struct Listed {
 }
 
 impl Found {
+    /// Whether the project folder holds exactly `name`: a file system that
+    /// ignores case would also open another spelling.
+    pub(super) fn holds_exactly(&self, name: &str) -> Result<bool, Failure> {
+        let found = names(&self.project).map_err(refused)?;
+        Ok(found.iter().any(|(found, _)| found == name))
+    }
+
     /// The checked transcript, where it is still there.
     pub(super) fn transcript(&self, id: &str) -> Result<Option<PathBuf>, Failure> {
         let path = self.project.join(format!("{id}{TRANSCRIPT}"));
-        let name = format!("{id}{TRANSCRIPT}");
-        let named = || names(&self.project).map(|found| found.iter().any(|(found, _)| *found == name));
-        // A file system that ignores case would also open another spelling.
-        if kind(&path)?.is_none() || !named().map_err(refused)? {
+        if kind(&path)?.is_none() || !self.holds_exactly(&format!("{id}{TRANSCRIPT}"))? {
             return Ok(None);
         }
         let root = self.project.clone();

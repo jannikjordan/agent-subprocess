@@ -128,6 +128,10 @@ impl Found {
         let Some(folder) = own_folder(self.project.join(id), false)? else {
             return Ok(None);
         };
+        // The mark is read and written in no folder of another spelling.
+        if !self.holds_exactly(id)? {
+            return Err(untrusted());
+        }
         if kind(&folder.join(MARK))?.is_none() {
             return Ok(None);
         }

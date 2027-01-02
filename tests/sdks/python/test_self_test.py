@@ -198,12 +198,14 @@ class ChatCleanup(Case):
         self.assertLess(time.monotonic() - started, 20)
         self.assertFalse(self.transcript.exists())
 
-    async def test_after_the_deadline_the_chat_is_named_and_not_waited_for(self):
-        client = self.install("claude", claude_answers(recall=[{"sleep_ms": 30_000}]))
+    @unittest.skipIf(os.name == "nt", "The step is a shell command.")
+    async def test_after_the_deadline_the_stored_chat_stays_and_is_named(self):
+        client = self.install("claude", claude_answers(recall=[{"sleep_ms": 30_000}],
+                                                       first=self.stored(claude_turn("NONE"))))
         started = time.monotonic()
         report = await self.report(client, "claude", ("persistent",), deadline_seconds=8)
         self.assertLess(time.monotonic() - started, 28)
-        self.assertEqual(report.kept_chats, (SESSION,), report)
+        self.assertEqual((report.kept_chats, self.transcript.exists()), ((SESSION,), True), report)
 
     async def test_a_chat_the_test_cannot_delete_is_named(self):
         # Records of another folder: the core does not take it for its own chat.

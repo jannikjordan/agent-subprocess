@@ -114,9 +114,10 @@ fn delete(target: &mut Target, due: &Due) -> Result<Outcome> {
     }
     account.check_notes()?;
     let chats = [id.clone()];
-    let files = ChatFiles { folder: found.folder.clone(), found: listed.places.clone() };
+    // A repeat keeps what the first call recorded, also what is gone since.
+    let files = fresh.then(|| ChatFiles { folder: found.folder.clone(), found: listed.places.clone() });
     target.remaining = chats.to_vec();
-    target.record(&chats, Some(files), due)?;
+    target.record(&chats, files, due)?;
     // A test holds the core here, between the checks and the first change.
     #[cfg(debug_assertions)]
     crate::base::hooks::exit_gate("chat-checked");
@@ -125,9 +126,11 @@ fn delete(target: &mut Target, due: &Due) -> Result<Outcome> {
     match remove(target, chat, &stamp, due, (&mut notes, &mut removed)) {
         Ok(()) => Ok(Outcome::Deleted),
         Err(failure) => {
-            if !removed && fresh {
+            if !removed {
                 marks::take_back(&notes)?;
-                target.withdraw()?;
+                if fresh {
+                    target.withdraw()?;
+                }
             }
             Err(failure.into())
         }
@@ -157,7 +160,8 @@ fn remove(
     }
     // A CLI that still has the chat open could have written it again.
     match account.find(&target.id, None, due) {
-        Ok(None) => Ok(()),
+        // Absent only where the folders that were looked at are the bound ones.
+        Ok(None) => target.store.verify_launch_path().and_then(|()| account.unchanged()),
         Err(failure) if failure.code != "unsupported_setting" => Err(failure),
         _ => Err(Failure::new("provider_error", UNFINISHED)),
     }
@@ -169,9 +173,17 @@ fn archive(target: &mut Target, due: &Due) -> Result<Outcome> {
         return Err(crate::chats::no_session().into());
     };
     let transcript = found.transcript(&target.id)?.ok_or_else(crate::chats::no_session)?;
-    if let Some(at) = found.archived_at(&target.id)?
-        && !records::prompted_after(open(&transcript)?, at, due)?
-    {
+    let archived = match found.archived_at(&target.id)? {
+        Some(at) => !records::prompted_after(open(&transcript)?, at, due)?,
+        None => false,
+    };
+    // A test holds the core here, between the reading and the answer.
+    #[cfg(debug_assertions)]
+    crate::base::hooks::exit_gate("chat-checked");
+    // The answer and the mark both hold for the chat as it was read.
+    due()?;
+    unchanged(target, (&account, &found), &stamp)?;
+    if archived {
         return Ok(Outcome::AlreadyArchived);
     }
     // A mark older than a record of the chat would be none.
@@ -181,8 +193,6 @@ fn archive(target: &mut Target, due: &Due) -> Result<Outcome> {
     if records::prompted_after(open(&transcript)?, time, due)? {
         return Err(Failure::new("provider_error", CLOCK).into());
     }
-    due()?;
-    unchanged(target, (&account, &found), &stamp)?;
     target.remaining = vec![target.id.clone()];
     found.mark_archived(&target.id, &at, due)?;
     Ok(Outcome::Archived)

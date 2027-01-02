@@ -3,6 +3,8 @@
 //! and proves it; the claim, the record of an unfinished delete and the entry
 //! of "local calls only" are handled here.
 
+#[cfg(all(test, unix, debug_assertions))]
+mod own_tests;
 pub(crate) mod roots;
 
 use crate::account::host_auth::select;
@@ -340,6 +342,9 @@ async fn claim(
     let taken = marker.as_ref().and_then(|marker| marker.mode.as_ref());
     // A delete that took the entry away keeps what it authorized.
     let recorded = entry.as_ref().map(Option::is_some).or(taken.map(|_| true));
+    // A chat this operation started is judged by its folder: an entry of that
+    // ID says nothing where a CLI reported the ID of an older chat.
+    let recorded = recorded.filter(|_| !change.own);
     // A failed run of the mode recorded nothing about the chat it had started.
     if local_only.is_on() && recorded != Some(true) && !change.own {
         let rule = "the mode did not start this chat with this account folder and workspace";

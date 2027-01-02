@@ -39,8 +39,8 @@ Check `result.outcome`.
 `session_busy` means that someone writes to the chat: this library, another Codex process, a
 transcript of Claude Code that changed during the call, or an unfinished delete.
 
-`Client.self_test()` deletes the chat it started itself. `SelfTestReport.kept_chats` names it where
-that failed, for instance after the deadline. Remove such a chat by hand: `codex delete <id>` for
+`Client.self_test()` deletes the chat it started itself. Where the CLI reported that chat and it
+could not be deleted, for instance after the deadline, `SelfTestReport.kept_chats` names it. Remove such a chat by hand: `codex delete <id>` for
 Codex, the files and folders [listed below](#claude-code-what-is-removed) for Claude Code.
 
 ## Claude Code: what is removed

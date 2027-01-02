@@ -133,12 +133,12 @@ class ClaudeChatCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.notes(), self.markers()), ([], []))
 
     @contextlib.asynccontextmanager
-    async def held(self, gate_name, **more):
-        """A delete that waits at a point of the core until the block has ended."""
+    async def held(self, gate_name, call=None, **more):
+        """A delete, or `call`, that waits at a point of the core until the block has ended."""
         gate = self.root / gate_name
         gate.mkdir()
         with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"{gate_name}:{gate}"}):
-            running = asyncio.create_task(self.delete(client=Client(), **more))
+            running = asyncio.create_task(call() if call else self.delete(client=Client(), **more))
             while not (gate / "exited").exists() and not running.done():
                 await asyncio.sleep(0.05)
             self.assertTrue((gate / "exited").exists(), "the delete never reached the point")
@@ -405,6 +405,39 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
                 self.assertEqual(result.error.remaining, (CHAT,))
                 self.assertEqual((self.tree(), len(self.markers())), (before, 1))
 
+    async def test_a_repeat_that_fails_keeps_the_first_record(self):
+        await self.half_deleted()
+        recorded = self.markers()[0].read_bytes()
+        shutil.rmtree(self.home / "file-history" / CHAT, ignore_errors=True)
+        async with self.held("chat-checked", deadline_seconds=3) as running:
+            await asyncio.sleep(3.5)
+        self.assert_failed(await running, "timeout")
+        self.assertEqual(self.markers()[0].read_bytes(), recorded)
+
+    @unittest.skipIf(sys.platform == "win32", "a folder cannot be held open here")
+    async def test_a_repeat_that_removes_nothing_takes_its_notes_back(self):
+        path = self.lone_file()
+        async with self.held("chat-removing", deadline_seconds=3) as running:
+            await asyncio.sleep(3.5)
+        self.assert_failed(await running, "timeout")
+        for note in self.notes():
+            note.unlink()
+        chat = path.parents[1]
+        chat.chmod(0o500)
+        try:
+            self.assert_failed(await self.delete(), "provider_error", "not completely deleted")
+        finally:
+            chat.chmod(0o700)
+        self.assertEqual((self.notes(), len(self.markers())), ([], 1))
+
+    async def test_an_archived_chat_that_changes_during_the_call_is_not_reported(self):
+        transcript = self.transcript()
+        self.assertEqual((await self.archive()).outcome, "archived")
+        async with self.held("chat-checked", call=self.archive) as running:
+            with transcript.open("a", encoding="utf-8") as stream:
+                stream.write("{}\n")
+        self.assert_failed(await running, "session_busy", "changed")
+
     async def test_a_record_that_names_no_single_project_folder_is_not_used(self):
         await self.half_deleted()
         marker = self.markers()[0]
@@ -456,6 +489,13 @@ class ClaudeArchiveTest(ClaudeChatCase):
         before = self.tree()
         self.assert_failed(await self.archive(), "provider_error", "clock")
         self.assertEqual(self.tree(), before)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "the file system has to ignore case")
+    async def test_a_folder_of_another_spelling_gets_no_mark(self):
+        self.transcript()
+        other = self.file(f"projects/{self.folder}/{CHAT.upper()}/a").parent
+        self.assert_failed(await self.archive(), "unsupported_setting", "vouch")
+        self.assertEqual([path.name for path in other.iterdir()], ["a"])
 
     async def test_archive_refuses_what_delete_refuses(self):
         self.assert_failed(await self.archive(), "session_not_found")
