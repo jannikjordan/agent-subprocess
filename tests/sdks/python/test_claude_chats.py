@@ -22,11 +22,6 @@ from _binaries import needs_debug_core, real_core
 from _scenarios import workspace_directory
 from agent_subprocess import Client
 
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
-
 CHAT = "00000000-0000-4000-8000-0000000000a1"
 OTHER = "00000000-0000-4000-8000-0000000000b1"
 MISSING = "00000000-0000-4000-8000-000000000999"
@@ -215,19 +210,6 @@ class ClaudeDeleteTest(ClaudeChatCase):
         self.file(f"projects/-elsewhere/{CHAT}/subagents/agent-1.jsonl")
         await self.assert_untouched(words="More than one project folder")
 
-    async def test_a_chat_in_use_by_this_library_is_busy(self):
-        self.chat()
-        with self.claim_file(CHAT, "lock").open("a+b") as lock:
-            if sys.platform == "win32":
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                os.chmod(lock.name, 0o600)
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            await self.assert_untouched("session_busy")
-            if sys.platform == "win32":
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-
     async def test_a_link_or_a_shared_file_below_the_folders_is_refused(self):
         def move_history(outside, inside):
             history = self.home / f"file-history/{CHAT}"
@@ -311,6 +293,14 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
                 yield
             finally:
                 path.parent.chmod(0o700)
+
+    async def test_a_chat_in_use_by_this_library_is_busy(self):
+        self.chat()
+        async with self.held("chat-checked") as running:
+            before = (self.tree(), self.markers())
+            self.assert_failed(await self.delete(), "session_busy")
+            self.assertEqual((self.tree(), self.markers()), before)
+        self.assertEqual((await running).outcome, "deleted")
 
     async def test_a_failure_before_the_first_delete_leaves_no_note_and_no_record(self):
         path = self.lone_file()
