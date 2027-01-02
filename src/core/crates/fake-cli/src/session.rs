@@ -95,7 +95,6 @@ struct Session<'a> {
     inbox: Receiver<Inbound>,
     closed: bool,
     allow_unexpected: bool,
-    late_stops: bool,
     stop_reading: Arc<AtomicBool>,
     buffered: Arc<AtomicU64>,
     finished: Arc<Mutex<bool>>,
@@ -145,7 +144,6 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         queued: VecDeque::new(),
         inbox,
         closed: false,
-        late_stops: false,
         allow_unexpected: spec.get("allow_unexpected") == Some(&Value::Bool(true)),
         stop_reading,
         buffered,
@@ -158,7 +156,6 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
             return session.complete(code);
         }
     }
-    session.late_stops = spec.get("allow_late_stops") == Some(&Value::Bool(true));
     let limit = count(spec, "eof_timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
     session.wait_for_eof(Duration::from_millis(limit))?;
     session.complete(status(spec, "exit_code")?.unwrap_or(0))
@@ -441,9 +438,7 @@ impl Session<'_> {
 
     /// Queue a frame the script did not ask for, or fail when none is allowed.
     fn unexpected(&mut self, (frame, size): (Value, u64)) -> Result<(), String> {
-        // Closing a session stops what still runs; a real CLI does not exit on that.
-        let stop = frame["request"]["subtype"] == "interrupt" || frame["method"] == "turn/interrupt";
-        if optional(&frame) || self.late_stops && stop {
+        if optional(&frame) {
             return Ok(());
         }
         if !self.allow_unexpected {

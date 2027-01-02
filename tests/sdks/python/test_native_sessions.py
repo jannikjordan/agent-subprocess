@@ -78,7 +78,6 @@ def claude_scenario(workspace, mode, *steps):
         "session": {
             "vars": {"cwd": str(workspace), "session_id": CLAUDE_ID, "permission_mode": native_mode},
             "script": [claude_control("initialize", "initialize"), {"send": initialize}, *steps],
-            "allow_late_stops": True,
         },
     }
 
@@ -91,9 +90,7 @@ def rpc(method, number, result, *, exact=False, **params):
 def codex_scenario(workspace, *script):
     scenario = {"version": "codex-cli 0.177.0", "account": {"result": CODEX_ACCOUNT}}
     if script:
-        # A real CLI does not exit when closing stops what still runs.
-        scenario["session"] = {"vars": {"cwd": str(workspace)}, "script": list(script),
-                               "allow_late_stops": True}
+        scenario["session"] = {"vars": {"cwd": str(workspace)}, "script": list(script)}
     return scenario
 
 
