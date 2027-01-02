@@ -55,8 +55,6 @@ pub(super) struct Session<'a> {
     pub(super) stop: &'a Stop,
     pub(super) input_closing: bool,
     pub(super) input_closed: bool,
-    /// A chat is closing and nothing failed before: the app wants its CLI gone.
-    pub(super) clean_close: bool,
     /// The CLI went at a stop that close sent, so there is nothing left to drain.
     pub(super) cli_left: bool,
     pub(super) interrupt_ack: bool,
@@ -124,7 +122,6 @@ impl<'a> Session<'a> {
             stop,
             input_closing: false,
             input_closed: false,
-            clean_close: false,
             cli_left: false,
             interrupt_ack: false,
             buffered_at_drain: 0,
@@ -194,7 +191,6 @@ impl<'a> Session<'a> {
         // An error can use the same stdin cutoff as an explicit or idle close.
         if accept_commands && outcome.is_ok() {
             self.gate.lock().unwrap().graceful_close_deadline = Some(until);
-            self.clean_close = self.mode.one_turn().is_none();
         }
         self.closing = true;
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));

@@ -2189,26 +2189,38 @@ mod tests {
     }
 
     #[test]
-    fn a_pipe_closed_after_our_own_close_ends_the_session_closed() {
+    fn a_connection_that_ends_at_a_stop_of_our_close_ends_the_session_closed() {
         let pipe = || crate::base::failure::os_failure(&std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         let other = || Failure::new("provider_error", "The provider connection closed.");
-        // A failure before the close stays, whatever the pipe says after it.
-        for (before, during, expected) in [
-            (Ok(()), pipe(), None),
-            (Ok(()), other(), Some(other())),
-            (Err(other()), pipe(), Some(other())),
+        // A failure before the close stays, and so does one no stop came before.
+        for (before, stopped, during, closed) in [
+            (Ok(()), true, pipe(), true),
+            (Ok(()), true, other().ended(true), true),
+            (Ok(()), true, other(), false),
+            (Ok(()), false, pipe(), false),
+            (Err(other()), true, pipe(), false),
         ] {
             with_turn(|mut session, _controls, provider, mut events, _| {
                 runtime().block_on(async {
                     let (_frames, mut frames) = mpsc::channel(1);
                     let (_close, close) = watch::channel(None);
                     session.closing = true;
+                    session.gate.lock().unwrap().close_stop_written = stopped;
+                    let expected = match &before {
+                        Err(first) => Some(first.clone()),
+                        Ok(()) => (!closed).then(|| during.clone()),
+                    };
                     provider.send(ProviderEvent::Failed(during)).await.unwrap();
                     let until = Instant::now() + CLOSE_GRACE;
                     let outcome = session
                         .drain(before, &mut frames, &close, &mut events, session.stop, until)
                         .await;
-                    assert_eq!(outcome.err(), expected);
+                    assert_eq!(outcome.err().map(|error| error.message), expected.map(|error| error.message));
+                    // The reply that was running still ends with the failure.
+                    let ends: Vec<_> = std::iter::from_fn(|| session.writer.take_session_event())
+                        .filter_map(|event| event["data"]["outcome"].as_str().map(str::to_owned))
+                        .collect();
+                    assert!(!closed || ends == ["failed"], "{ends:?}");
                 });
             });
         }

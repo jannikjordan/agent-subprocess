@@ -170,6 +170,12 @@ impl Writer {
         }
     }
 
+    /// Tell the session of `events` about the stops that reach the CLI.
+    pub(super) fn watching_stops(mut self, events: &ProviderEvents) -> Self {
+        self.wire = self.wire.watching_stops(events);
+        self
+    }
+
     async fn failure(&mut self) -> io::Error {
         self.wire.failure().await
     }

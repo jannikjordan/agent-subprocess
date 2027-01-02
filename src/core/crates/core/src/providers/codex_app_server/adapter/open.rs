@@ -75,7 +75,7 @@ impl<'a> Connection<'a> {
             }
         };
         let reader = rpc::Reader::new(BufReader::new(stdout));
-        let writer = rpc::Writer::new(stdin);
+        let writer = rpc::Writer::new(stdin).watching_stops(&events);
         let mut unsupported = Vec::new();
         let mut chat_account = ChatAccount::default();
         let (reader, writer, initialize) =

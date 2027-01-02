@@ -284,6 +284,6 @@ impl<'a> Connection<'a> {
             // Stdout EOF leaves stdin writable for queued refusals.
             self.writer.finish().await?;
         }
-        Err(connection_closed().into())
+        Err(connection_closed().ended(true).into())
     }
 }

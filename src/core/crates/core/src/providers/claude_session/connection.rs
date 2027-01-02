@@ -41,7 +41,7 @@ impl<'a> Connection<'a> {
             events,
             store,
             pinned,
-            writer: transport::Writer::new(stdin, WRITE_QUEUE, "Claude", "claude-approval-write"),
+            writer: transport::Writer::new(stdin, WRITE_QUEUE, "Claude", "claude-approval-write").watching_stops(events),
             prompt_gate: Arc::new(transport::PromptGate::new(settings.resume.as_deref())),
             reader: transport::Reader::new(BufReader::new(stdout)),
             workspace: crate::session::approval::filesystem::Workspace::retain(Path::new(
@@ -128,14 +128,14 @@ impl<'a> Connection<'a> {
     pub(super) fn send(&self, frame: Value) -> Result<()> {
         self.writer
             .send(frame)
-            .map_err(|_| connection_closed().into())
+            .map_err(|error| connection_closed().from_write(error.kind()).into())
     }
 
-    async fn read(&mut self) -> Result<Value> {
+    pub(super) async fn read(&mut self) -> Result<Value> {
         tokio::select! {
             biased;
             error = self.writer.failure() => Err(error.into()),
-            frame = self.reader.next() => frame.map_err(read_failure)?.ok_or_else(|| connection_closed().into()),
+            frame = self.reader.next() => frame.map_err(read_failure)?.ok_or_else(|| connection_closed().ended(true).into()),
         }
     }
 

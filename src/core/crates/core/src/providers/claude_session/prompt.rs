@@ -109,7 +109,7 @@ impl<'a> Connection<'a> {
                     Arc::clone(self.events),
                     turn,
                 )
-                .map_err(|_| connection_closed())?;
+                .map_err(|error| connection_closed().from_write(error.kind()))?;
             prompt.write = Some(PromptWrite { receipt, id });
         }
         self.prompt_gate.set_deadline(prompt.deadline);
