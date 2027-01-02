@@ -67,18 +67,13 @@ impl<'a> Session<'a> {
             ProviderEvent::InputClosed => self.input_closed = true,
             // A CLI may exit at a stop our close sent, with a later write under way.
             // The app wanted it gone: that is a close, unless something failed before.
-            ProviderEvent::Failed(error) if error.found_closed_pipe() && self.closing_chat() => self.cli_left = true,
+            ProviderEvent::Failed(error) if error.found_closed_pipe() && self.clean_close => self.cli_left = true,
             // Drain keeps its earlier error when shutdown itself fails.
             ProviderEvent::RunCloseFailed(error) => return Err(error),
             ProviderEvent::Failed(error) => return Err(self.provider_failed(error, stop)),
             _ => {}
         }
         Ok(())
-    }
-
-    /// Whether a chat closes without an earlier failure.
-    fn closing_chat(&self) -> bool {
-        self.mode.one_turn().is_none() && self.gate.lock().unwrap().graceful_close_deadline.is_some()
     }
 
     /// A control request of the startup opened or was answered.
