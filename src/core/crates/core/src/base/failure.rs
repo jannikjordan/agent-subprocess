@@ -21,6 +21,8 @@ pub struct Failure {
     defect: bool,
     /// The refusal holds for every CLI of the account, whichever is tried.
     account_wide: bool,
+    /// A write found the CLI's input closed.
+    closed_pipe: bool,
 }
 
 impl Failure {
@@ -34,7 +36,18 @@ impl Failure {
             contradiction: false,
             defect: false,
             account_wide: false,
+            closed_pipe: false,
         }
+    }
+
+    /// Mark the failure of a write by its kind: it found the pipe closed.
+    pub(crate) fn from_write(mut self, kind: io::ErrorKind) -> Self {
+        self.closed_pipe = kind == io::ErrorKind::BrokenPipe;
+        self
+    }
+
+    pub(crate) fn found_closed_pipe(&self) -> bool {
+        self.closed_pipe
     }
 
     pub(crate) fn contradicting(mut self) -> Self {
@@ -262,7 +275,7 @@ pub fn os_failure(error: &io::Error) -> Failure {
     match error.kind() {
         io::ErrorKind::NotFound => Failure::cli_missing(),
         io::ErrorKind::PermissionDenied => Failure::permission_denied(),
-        _ => Failure::provider_unrunnable(),
+        _ => Failure::provider_unrunnable().from_write(error.kind()),
     }
 }
 

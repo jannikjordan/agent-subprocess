@@ -2189,6 +2189,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_closed_after_our_own_close_ends_the_session_closed() {
+        let pipe = || crate::base::failure::os_failure(&std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let other = || Failure::new("provider_error", "The provider connection closed.");
+        // A failure before the close stays, whatever the pipe says after it.
+        for (before, during, expected) in [
+            (Ok(()), pipe(), None),
+            (Ok(()), other(), Some(other())),
+            (Err(other().into()), pipe(), Some(other())),
+        ] {
+            with_turn(|mut session, _controls, provider, mut events, _| {
+                runtime().block_on(async {
+                    let (_frames, mut frames) = mpsc::channel(1);
+                    let (_close, close) = watch::channel(None);
+                    session.closing = true;
+                    provider.send(ProviderEvent::Failed(during)).await.unwrap();
+                    let until = Instant::now() + CLOSE_GRACE;
+                    let outcome = session
+                        .drain(before, &mut frames, &close, &mut events, session.stop, until)
+                        .await;
+                    assert_eq!(outcome.err().map(crate::base::failure::Error::into_failure), expected);
+                });
+            });
+        }
+    }
+
+    #[test]
     fn cancel_interrupts_every_close_mode_before_and_after_stdin_cutoff() {
         for mode in [None, Some(false), Some(true)] {
             for (input_closed, already_cancelled) in [(false, false), (true, false), (false, true)] {

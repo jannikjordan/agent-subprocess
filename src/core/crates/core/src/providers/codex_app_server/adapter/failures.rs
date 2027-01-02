@@ -76,6 +76,10 @@ pub(super) fn control_timeout() -> Failure {
 }
 
 pub(super) fn exchange_failure(stage: &'static str, error: ExchangeError) -> Failure {
+    let written = match &error {
+        ExchangeError::Write(error) => error.kind(),
+        _ => std::io::ErrorKind::Other,
+    };
     let (code, problem) = match error {
         ExchangeError::Timeout => ("timeout", "timed out"),
         ExchangeError::Read(rpc::ReadError::Io(..)) => ("provider_error", "could not read stdout"),
@@ -96,7 +100,7 @@ pub(super) fn exchange_failure(stage: &'static str, error: ExchangeError) -> Fai
         }
         ExchangeError::UnexpectedResponse => ("protocol_error", "returned an unexpected response"),
     };
-    Failure::new(code, format!("Codex App Server {stage} {problem}."))
+    Failure::new(code, format!("Codex App Server {stage} {problem}.")).from_write(written)
 }
 
 pub(in crate::providers::codex_app_server) fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
