@@ -110,8 +110,8 @@ struct Runs<'a> {
     stop: &'a Stop,
     deadline: Instant,
     count: u32,
-    /// The chat the test started itself, with the private folder of its run.
-    chat: &'a mut Option<(String, Option<PathBuf>)>,
+    /// The chat the test started itself, with the private folders of its runs.
+    chat: &'a mut Option<(String, Vec<PathBuf>)>,
 }
 
 impl Runs<'_> {
@@ -142,12 +142,15 @@ impl Runs<'_> {
         let (sent, defect, api_refused) = (ended.prompt_sent, ended.defect, ended.api_refused);
         let turn = Turn { result, sent, defect, api_refused, used_tool };
         report.sent_prompts += u32::from(turn.sent);
-        // Never one that a resume reports: only a fresh start is known to be ours.
-        if settings.persistent
-            && settings.resume.is_none()
-            && let Some(chat) = &turn.result.native_session_id
-        {
-            *self.chat = Some((chat.clone(), ended.private));
+        match (settings.resume, &mut *self.chat) {
+            // Never one that a resume reports: only a fresh start is known to be ours.
+            (None, stored) if settings.persistent => {
+                let started = turn.result.native_session_id.as_ref();
+                *stored = started.map(|chat| (chat.clone(), Vec::from_iter(ended.private)));
+            }
+            // In "local calls only" a resume moves the chat to its own private folder.
+            (Some(asked), Some((chat, folders))) if asked == chat => folders.extend(ended.private),
+            _ => {}
         }
         if let Some(model) = &turn.result.actual_model {
             report.model = Some(model.clone());
@@ -247,7 +250,7 @@ pub(super) async fn carry_out(
     if let (Some((chat, private)), Some(cwd)) = (stored, folder.path().to_str()) {
         // The same CLI as the runs took, and only while it is still that file.
         let replaced = provider == Provider::Codex && host.binary.check().is_err();
-        let made = (cwd, host.argv.as_slice(), private.as_deref());
+        let made = (cwd, host.argv.as_slice(), private.as_slice());
         if replaced || Box::pin(delete_own((provider, &chat), made, (local_only, stop, deadline))).await.is_err() {
             report.kept_chats.push(chat);
         }

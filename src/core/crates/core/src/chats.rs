@@ -117,8 +117,8 @@ pub(crate) struct Target {
     mode: Option<String>,
     /// The chats of this call that a failure leaves unchanged or stored.
     pub(crate) remaining: Vec<String>,
-    /// A private folder that is a working directory of the chat too.
-    pub(crate) private: Option<PathBuf>,
+    /// Private folders that are working directories of the chat too.
+    pub(crate) private: Vec<PathBuf>,
 }
 
 impl Target {
@@ -235,8 +235,8 @@ struct Change<'a> {
     /// The chat was started by this operation itself, so that its claim is all
     /// it takes: a failed run of "local calls only" has no entry.
     own: bool,
-    /// The private folder of the run that stored such a chat.
-    private: Option<&'a Path>,
+    /// The private folders of the runs that worked on such a chat.
+    private: &'a [PathBuf],
 }
 
 async fn carry_out(
@@ -251,7 +251,7 @@ async fn carry_out(
         cwd: &request.cwd,
         executable: request.executable.as_deref(),
         own: false,
-        private: None,
+        private: &[],
     };
     apply(change, remaining, until).await
 }
@@ -260,7 +260,7 @@ async fn carry_out(
 /// its own stop, so that it also runs after the caller gave up.
 pub(crate) async fn delete_own(
     (provider, session_id): (Provider, &str),
-    (cwd, executable, private): (&str, &[String], Option<&Path>),
+    (cwd, executable, private): (&str, &[String], &[PathBuf]),
     (local_only, stop, deadline): (LocalOnly, &Stop, Instant),
 ) -> std::result::Result<(), Failure> {
     let (_alive, fresh) = stop_channel();
@@ -367,7 +367,7 @@ async fn claim(
         recorded,
         mode: entry.flatten(),
         remaining: Vec::new(),
-        private: change.private.map(Path::to_owned),
+        private: change.private.to_vec(),
     })
 }
 

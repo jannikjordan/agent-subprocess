@@ -93,7 +93,7 @@ impl Session<'_> {
     fn own_workspace(&self, thread: &Thread) -> Result<()> {
         let is = |folder: &Path| platform::canonical_lenient(&thread.cwd) == platform::canonical_lenient(folder);
         let own = self.target.recorded.unwrap_or_else(|| {
-            is(&self.target.workspace) || self.target.private.as_deref().is_some_and(is)
+            is(&self.target.workspace) || self.target.private.iter().any(|folder| is(folder))
         });
         if own { Ok(()) } else { Err(AttestationRefusal::ThreadCwd.failure().into()) }
     }

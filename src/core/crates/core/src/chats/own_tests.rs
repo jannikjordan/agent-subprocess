@@ -21,6 +21,7 @@ struct Folders {
     home: PathBuf,
     work: PathBuf,
     private: PathBuf,
+    resumed: PathBuf,
     other: PathBuf,
 }
 
@@ -29,7 +30,7 @@ fn in_child(name: &str, store_variable: &str) -> Option<Folders> {
     if std::env::var_os(CHILD).is_none() {
         let root = TemporaryDirectory::for_test();
         let base = platform::resolve(root.path()).unwrap();
-        for folder in ["home", "work", "private", "other"] {
+        for folder in ["home", "work", "private", "resumed", "other"] {
             std::fs::DirBuilder::new().mode(0o700).create(base.join(folder)).unwrap();
         }
         crate::child_test::run_in_child(
@@ -44,8 +45,9 @@ fn in_child(name: &str, store_variable: &str) -> Option<Folders> {
         return None;
     }
     let base = PathBuf::from(std::env::var_os(CHILD)?);
-    let [home, work, private, other] = ["home", "work", "private", "other"].map(|name| base.join(name));
-    Some(Folders { home, work, private, other })
+    let folder = |name| base.join(name);
+    let (home, work, private) = (folder("home"), folder("work"), folder("private"));
+    Some(Folders { home, work, private, resumed: folder("resumed"), other: folder("other") })
 }
 
 fn write(path: &Path, text: &str, mode: u32) {
@@ -58,7 +60,8 @@ async fn clean_up(provider: Provider, folders: &Folders, executable: &Path, wait
     crate::system::process::start_test_spawner();
     let (_cancel, stop) = stop_channel();
     let executable = [executable.to_str().unwrap().to_owned()];
-    let made = (folders.work.to_str().unwrap(), &executable[..], Some(folders.private.as_path()));
+    let private = [folders.private.clone(), folders.resumed.clone()];
+    let made = (folders.work.to_str().unwrap(), &executable[..], &private[..]);
     let until = (LocalOnly::On(Source::Client), &stop, Instant::now() + wait);
     delete_own((provider, ID), made, until).await.err().map(|failure| failure.code)
 }
@@ -98,12 +101,13 @@ fn codex(folders: &Folders, cwd: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[tokio::test]
-async fn codex_takes_the_chat_of_the_private_folder_of_the_run() {
-    let name = "codex_takes_the_chat_of_the_private_folder_of_the_run";
+async fn codex_takes_the_chat_of_a_private_folder_of_the_runs() {
+    let name = "codex_takes_the_chat_of_a_private_folder_of_the_runs";
     let Some(folders) = in_child(name, "CODEX_HOME") else {
         return;
     };
-    let (executable, rollout) = codex(&folders, &folders.private);
+    // Where the last run that resumed it left it.
+    let (executable, rollout) = codex(&folders, &folders.resumed);
     assert_eq!(clean_up(Provider::Codex, &folders, &executable, Duration::from_secs(20)).await, None);
     assert!(!rollout.exists());
 }
