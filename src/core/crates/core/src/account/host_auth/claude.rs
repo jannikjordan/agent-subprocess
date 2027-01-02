@@ -200,7 +200,7 @@ impl Context {
                     self.directory.path(),
                     stop,
                     deadline,
-                    (detected, self.local_only),
+                    (detected, self.local_only, "host authentication"),
                     async |installation, candidate_deadline| {
                         let commands = installation.declared_commands("auth").await?;
                         let bound = Bound {

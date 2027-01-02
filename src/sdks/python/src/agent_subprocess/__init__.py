@@ -13,6 +13,7 @@ from ._local_only import LocalOnlyFunction, LocalOnlyStatus
 from ._update import CliUpdateCheck, CliUpdateResult, VersionCheck
 from ._api_key import ApiKeyAuth
 from ._compact import CompactResult
+from ._chats import ArchiveChatResult, ChatError, DeleteChatResult
 from ._self_test import SelfTestFeature, SelfTestReport, SelfTestResult
 from ._models import (
     AuthStatus,
@@ -79,6 +80,7 @@ from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustRes
 
 __all__ = [
     "CompactResult",
+    "ArchiveChatResult", "ChatError", "DeleteChatResult",
     "SelfTestFeature",
     "SelfTestReport",
     "SelfTestResult",

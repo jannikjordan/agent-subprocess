@@ -6,9 +6,10 @@
 
 use super::{Claim, Store, claim_directory_in, namespace_paths, session_key, sha256};
 use crate::base::failure::Failure;
-use crate::rules::local_only::refused;
+use crate::rules::local_only::{Operation, Profile, Route, check, refused};
 use crate::system::platform::{self, Identity};
 use crate::providers::Provider;
+use crate::system::policy::{LocalOnly, Source};
 use crate::system::process::{Stop, check_deadline};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -186,7 +187,7 @@ impl StartedChat {
             provider: provider.name().to_owned(),
             store: (store.identity.0, store.identity.1),
             workspace: self.identity,
-            path: sha256::hex(self.workspace.as_os_str().as_encoded_bytes().to_vec()),
+            path: path_hash(&self.workspace),
             mode: self.mode.clone(),
             id: id.to_owned(),
         };
@@ -195,10 +196,52 @@ impl StartedChat {
 }
 
 impl Store {
+    /// The entry of the chat whose writer claim is held: `None` without one,
+    /// `Some(None)` where it is not a valid one of this workspace, and else the
+    /// mode it records.
+    pub(crate) fn recorded_mode(&self, claim: &Claim, workspace: &Path) -> Option<Option<String>> {
+        let directory = self.claim_directory().ok()?;
+        let bytes = match read(&directory.join(&claim.entry)) {
+            // One that a removal emptied is none.
+            Ok(bytes) if bytes == RETRACTED => return None,
+            Ok(bytes) => bytes,
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => {
+                return None;
+            }
+            Err(_) => return Some(None),
+        };
+        let valid = || {
+            let found: Entry = serde_json::from_slice(&bytes).ok()?;
+            let identity = Identity::of(workspace).ok()?;
+            let chat = self.chat((identity.0, identity.1), workspace, found.mode.clone());
+            let (_, expected) = chat.entry(&claim.id).ok()?;
+            (admitted(self.provider, &found.mode) && found == expected).then_some(found.mode)
+        };
+        Some(valid())
+    }
+
+    /// Write the entry again, as a delete that changed nothing does.
+    pub(crate) fn keep_entry(&self, claim: &Claim, workspace: &Path, mode: &str) -> Result<(), Failure> {
+        let identity = Identity::of(workspace).map_err(|_| moved())?;
+        self.chat((identity.0, identity.1), workspace, mode.to_owned()).keep(claim)
+    }
+
+    fn chat(&self, identity: (u64, u64), workspace: &Path, mode: String) -> StartedChat {
+        StartedChat {
+            store: self.clone(),
+            workspace: workspace.to_path_buf(),
+            identity,
+            mode,
+            resumed: None,
+            suspended: false,
+            unvouched: false,
+        }
+    }
+
     /// Remove the entry of the chat whose writer claim is held. Where there is
     /// none, nothing is written.
     #[cfg(unix)]
-    pub(super) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
+    pub(crate) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
         // Without the folder the entry can be neither removed nor emptied.
         let directory = self.claim_directory().map_err(|_| left(UNTAKEN))?;
         let path = directory.join(&claim.entry);
@@ -218,12 +261,12 @@ impl Store {
 
     // Windows keeps no entries.
     #[cfg(not(unix))]
-    pub(super) fn forget(&self, _: &Claim) -> Result<(), Failure> {
+    pub(crate) fn forget(&self, _: &Claim) -> Result<(), Failure> {
         Ok(())
     }
 
     /// The verified directory of the claims of this store's account.
-    fn claim_directory(&self) -> io::Result<PathBuf> {
+    pub(super) fn claim_directory(&self) -> io::Result<PathBuf> {
         #[cfg(test)]
         if let Some(base) = &self.test_namespace {
             return claim_directory_in(base.clone(), base);
@@ -237,6 +280,17 @@ impl Store {
 fn left(text: &'static str) -> Failure {
     eprintln!("{text}");
     Failure::new("core_error", text)
+}
+
+/// How a record names a workspace path.
+/// Whether a run of the mode can have kept a chat under the permissions `mode`.
+pub(super) fn admitted(provider: Provider, mode: &str) -> bool {
+    let route = Route { profile: Profile::parse(mode), ..Route::default() };
+    check(LocalOnly::On(Source::Client), provider, Operation::Run(route)).is_ok()
+}
+
+pub(super) fn path_hash(path: &Path) -> String {
+    sha256::hex(path.as_os_str().as_encoded_bytes().to_vec())
 }
 
 pub(super) fn name(provider: Provider, store: &Identity, id: &str) -> String {

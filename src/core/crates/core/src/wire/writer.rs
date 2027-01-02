@@ -497,6 +497,10 @@ impl Writer {
         self.finish_with("self_test", result);
     }
 
+    pub(crate) fn finish_chat(&self, result: Value) {
+        self.finish_with("chat_change", result);
+    }
+
     pub(crate) fn finish_install(&self, result: Value) {
         self.finish_with("install_cli", result);
     }

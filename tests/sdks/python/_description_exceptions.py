@@ -106,7 +106,7 @@ EXCEPTIONS = [
     Allowed("the validator reads integers beyond 64 bits as doubles", "session_event", "data.exit_code",
             _below_64_bits, lambda value, _: 0),
     *_all("x-frame: an echoed operation ID is any short string", "finished",
-          "cli_update.operation_id install_cli.operation_id self_test.operation_id",
+          "cli_update.operation_id install_cli.operation_id self_test.operation_id chat_change.operation_id",
           lambda value, _: isinstance(value, str) and 0 < len(value) <= 256 and not _WIRE_ID.fullmatch(value),
           lambda value, _: "o1", ONE_OF),
     Allowed("x-frame: a setup page is any short string", "finished", "install_cli.setup_url",

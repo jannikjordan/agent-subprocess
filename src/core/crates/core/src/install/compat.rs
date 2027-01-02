@@ -349,6 +349,7 @@ impl<'a> Installation<'a> {
     pub(crate) async fn auth_version(
         &self,
         minimum: [u32; 3],
+        feature: &str,
     ) -> Result<(Option<String>, Option<Failure>)> {
         let output = self.probe_version(VersionPolicy::Required).await?;
         let parsed = std::str::from_utf8(output.trim_ascii())
@@ -368,7 +369,7 @@ impl<'a> Installation<'a> {
                 },
                 self.provider,
                 minimum,
-                "host authentication",
+                feature,
                 detected,
             )),
         };

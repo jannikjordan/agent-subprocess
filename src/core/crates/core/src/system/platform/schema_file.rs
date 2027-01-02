@@ -4,6 +4,8 @@
 //! or refused cleanup can leave private residue. Cleanup diagnostics contain
 //! fixed text. The process account and host administrators are trusted.
 
+#[cfg(target_os = "linux")]
+mod group;
 #[cfg(unix)]
 #[path = "schema_file/unix.rs"]
 mod os;
@@ -51,6 +53,45 @@ pub(crate) fn policy_mount_accepted(file: &File) -> io::Result<bool> {
         Err(error) if error.raw_os_error().is_none() => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Check that `path`, resolved once, is a folder that nobody but this account
+/// and the administrator can write, as are all folders above it.
+pub(crate) fn verify_trusted_folder(path: &Path) -> io::Result<()> {
+    let namespace = Namespace::new()?;
+    let location = os::location(path)?;
+    let trusted = |file: &File, _, profile_container| {
+        os::verify(&namespace, file, Kind::Directory, Access::Ancestor, profile_container)
+    };
+    Base::walk_checked(&location, |_, _| Ok(()), trusted).map(drop)
+}
+
+/// Check `relative` below the resolved folder `root`, each part opened without
+/// following a link: plain folders and one plain file of this account that no
+/// other account can write, all on the filesystem of `root`. An empty
+/// `relative` checks `root` itself. `private_group` lets the owner's private
+/// group write, as Codex leaves its chats under a umask of 002.
+pub(crate) fn verify_owned(root: &Path, relative: &Path, private_group: bool) -> io::Result<()> {
+    let namespace = Namespace::new()?;
+    let mut parts = relative.components().peekable();
+    let mut handle = os::open_pinned_root(root)?;
+    // The folder lies on a local filesystem that keeps owners and modes.
+    os::verify_mount(&handle, Access::Ancestor)?;
+    let filesystem = os::verify_owned(&namespace, &handle, Kind::Directory, private_group)?;
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(refused());
+        };
+        let kind = if parts.peek().is_none() { Kind::File } else { Kind::Directory };
+        handle = match kind {
+            Kind::Directory => os::open_pinned_child(&handle, name)?,
+            Kind::File => os::open_read_file(&handle, name)?,
+        };
+        if os::verify_owned(&namespace, &handle, kind, private_group)? != filesystem {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 
 /// What a private file holds. The messages name neither its content nor its path.

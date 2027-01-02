@@ -26,6 +26,8 @@ pub(crate) enum Operation {
     Trust,
     Install,
     Update,
+    /// Deleting or archiving a saved chat that the mode started.
+    SavedChat { extra_arguments: bool },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +91,9 @@ fn rule(provider: Provider, operation: Operation) -> Option<(&'static str, &'sta
             "This run",
             route_rule(route).or_else(|| provider_rule(provider, route)),
         ),
+        Operation::SavedChat { extra_arguments } => {
+            named("Changing a saved chat", executable_rule(extra_arguments))
+        }
         Operation::Probe { extra_arguments } => {
             named("Reading the CLI status", executable_rule(extra_arguments))
         }

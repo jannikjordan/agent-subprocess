@@ -200,6 +200,18 @@ pub(super) fn identity(file: &File, kind: Kind) -> io::Result<Id> {
     Ok((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
+/// The volume of an entry that only this account and the system can write.
+pub(super) fn verify_owned(
+    namespace: &Namespace,
+    file: &File,
+    kind: Kind,
+    _private_group: bool,
+) -> io::Result<u64> {
+    let (volume, _) = identity(file, kind)?;
+    namespace.verify_acl(file, false, Container::Regular, |_| true)?;
+    Ok(volume)
+}
+
 pub(super) fn verify(
     namespace: &Namespace,
     file: &File,
