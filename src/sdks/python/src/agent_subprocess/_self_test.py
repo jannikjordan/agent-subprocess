@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import _protocol_frames as frames
 from ._install import accept_operation
-from ._models import Provider, RunError
+from ._models import Provider, RunError, _restore_slots
 from ._codec.outbound import _argv, _encode, _provider
 from ._codec.results import Finished, OperationFacts
 from ._update import VersionCheck
@@ -51,6 +51,8 @@ class SelfTestReport:
     check: VersionCheck | None = None
     error: RunError | None = None
     kept_chats: tuple[str, ...] = ()
+
+    __setstate__ = _restore_slots
 
 
 _FRAMES = {"hello": frames.HELLO, "finished": frames.SELF_TEST_FINISHED}
