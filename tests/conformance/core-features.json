@@ -103,6 +103,7 @@
   "optional": [
     "local_only",
     "api_key_auth",
-    "run_compact"
+    "run_compact",
+    "self_test"
   ]
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.30.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects.
+
+### Added
+
+- **Self test:** `self_test()` shows which features work here, with a known prompt count. [Self test](docs/reference/self-test.md)
+
 ## 0.29.0
 
 <!-- Generated from changes/ -->

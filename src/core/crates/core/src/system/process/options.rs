@@ -1,6 +1,7 @@
 //! What a caller says about one provider invocation: its command line, its
 //! environment and how its records are answered.
 
+use super::PromptWrite;
 use super::sys;
 use crate::base::failure::{Error, Failure, Result};
 use crate::rules::local_only::refused;
@@ -21,39 +22,41 @@ pub(crate) type LaunchGate = Box<dyn FnMut(&Spec) -> std::result::Result<(), Fai
 /// What a process start is asked right before its process is created, on the
 /// spawner thread. Every start takes one by value, so none can lose the check
 /// of "local calls only" by running somewhere else.
-pub struct StartGate(Option<LaunchGate>);
+/// A run that sends a prompt also brings the note of its first write here.
+pub struct StartGate(Option<LaunchGate>, Option<PromptWrite>);
 
 impl StartGate {
     /// A program that is no provider, such as a system tool or the
     /// application's own tool server. "Local calls only" does not check it.
     pub(crate) fn not_a_provider() -> Self {
-        Self(None)
+        Self(None, None)
     }
 
     /// A provider start that the mode has no check for, under the decision of
     /// this operation: open while the mode is off, refused while it is on.
     pub(crate) fn never_in_local_only(local_only: LocalOnly, function: &'static str) -> Self {
-        Self(local_only.is_on().then(|| {
+        let gate = local_only.is_on().then(|| {
             Box::new(move |_: &Spec| Err(refused(function, "this start has no check"))) as LaunchGate
-        }))
+        });
+        Self(gate, None)
     }
 
     /// A Codex start of an offered operation. The mode's environment and pins
     /// close it and there is no source on disk to look at first, so it always
     /// agrees. It counts as a checked start, unlike a start without a gate.
     pub(crate) fn closed_by_launch() -> Self {
-        Self(Some(Box::new(|_| Ok(()))))
+        Self(Some(Box::new(|_| Ok(()))), None)
     }
 
     /// A start in a test that is not about the mode.
     #[cfg(test)]
     pub(crate) fn off() -> Self {
-        Self(None)
+        Self(None, None)
     }
 
     /// A start that only happens while `gate` agrees.
     pub(crate) fn checked(mut gate: InputGate) -> Self {
-        Self(Some(Box::new(move |_| gate())))
+        Self(Some(Box::new(move |_| gate())), None)
     }
 
     /// Ask `then` too, after the checks that are already there.
@@ -63,13 +66,23 @@ impl StartGate {
 
     /// `and` for a check of what is launched.
     pub(crate) fn and_launch(self, mut then: LaunchGate) -> Self {
-        Self(Some(match self.0 {
+        let gate: LaunchGate = match self.0 {
             None => then,
             Some(mut first) => Box::new(move |spec| {
                 first(spec)?;
                 then(spec)
             }),
-        }))
+        };
+        Self(Some(gate), self.1)
+    }
+
+    /// Note on `prompt` when the prompt of this process is first written.
+    pub(crate) fn counting(self, prompt: PromptWrite) -> Self {
+        Self(self.0, Some(prompt))
+    }
+
+    pub(super) fn take_prompt(&mut self) -> Option<PromptWrite> {
+        self.1.take()
     }
 
     #[cfg(test)]
@@ -98,7 +111,11 @@ pub enum Reply {
     Send(Vec<u8>),
     /// Check the admission proof at each actual write, including the JSON terminator.
     SendGuarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
-    /// Wait for the decision without holding up the output, then send as `SendGuarded`.
+    /// `SendGuarded` for the frame that carries the prompt of a held run. Only
+    /// such a frame, and a prompt that is the whole input, count as sent.
+    SendPrompt(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Wait for the decision without holding up the output, then send the prompt
+    /// it released as `SendPrompt`.
     Prepare(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Close the process's stdin.
     Close,

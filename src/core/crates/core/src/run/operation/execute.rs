@@ -15,7 +15,7 @@ use crate::providers::restrict_launch;
 use crate::run::image_input::{self, validator};
 use crate::system::platform::TemporaryDirectory;
 use crate::system::process::{
-    Exit, InputGate, Invocation, RecordMode, Reply, Stop, check_deadline,
+    Exit, InputGate, Invocation, PromptWrite, RecordMode, Reply, Stop, check_deadline,
 };
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -87,7 +87,7 @@ async fn prepare<'a>(
     image_route: Option<ImageRoute>,
     state: &mut RunState<'_>,
 ) -> Result<Prepared<'a>> {
-    let Run { request, stop, deadline, cleanup, local_only } = run;
+    let Run { request, stop, deadline, cleanup, local_only, .. } = run;
     let selection = match checked.selection() {
         Some(selection) => selection,
         None => match RunLaunch::select(request, false)? {
@@ -290,8 +290,9 @@ async fn send_plain(
         label: hook_label!("run"),
     };
     let mut on_record = |record: &[u8]| run_record(state, record, stop, deadline);
+    let prompt = PromptWrite { sent: Arc::clone(run.sent), whole_input: true };
     let exit = crate::system::process::run_child(
-        (invocation, gate), &mut on_record, stop, deadline, Some(&mut started),
+        (invocation, gate.counting(prompt)), &mut on_record, stop, deadline, Some(&mut started),
     ).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     settle_plain(run, state, exit?).await

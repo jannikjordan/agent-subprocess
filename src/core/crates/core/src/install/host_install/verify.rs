@@ -150,7 +150,7 @@ pub(super) fn stage_failure(error: Failure, fallback: Failure) -> Failure {
 
 /// Filesystem work of one stage, off the runtime, that a cancel or the
 /// deadline leaves behind.
-pub(in crate::install) async fn bounded<T: Send + 'static>(
+pub(crate) async fn bounded<T: Send + 'static>(
     stage: &'static str,
     stop: &Stop,
     deadline: Instant,

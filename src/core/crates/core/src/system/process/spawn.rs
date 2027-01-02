@@ -154,6 +154,10 @@ pub(super) async fn start(
         }
     };
     let report_spawn = notice.map(|_| &report_spawn as &(dyn Fn() + Sync));
+    let gate = match stop.start_check() {
+        Some(check) => gate.and(Box::new(move || check())),
+        None => gate,
+    };
     if stop.is_set() {
         return Err(StartFailure::before_spawn(Failure::cancelled()));
     }

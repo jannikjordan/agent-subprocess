@@ -58,9 +58,12 @@ impl<R: Route> HeldTurn<R> {
                     publish(TurnUpdate::Usage(usage.current))?;
                 }
             }
-            "error" if in_turn && params["willRetry"] == false => {
-                let failure = self.route.turn_error(&params["error"]).unwrap_or_else(turn_failed);
-                self.turn_error.get_or_insert(failure);
+            "error" if in_turn => {
+                publish(TurnUpdate::ApiStatus(http_status(&params["error"])))?;
+                if params["willRetry"] == false {
+                    let failure = self.route.turn_error(&params["error"]).unwrap_or_else(turn_failed);
+                    self.turn_error.get_or_insert(failure);
+                }
             }
             "turn/completed" => return self.complete(params, publish),
             _ => {}
@@ -138,8 +141,13 @@ impl<R: Route> HeldTurn<R> {
         params: &Value,
         mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
     ) -> Result<Reply, Failure> {
-        if self.stage == Stage::Finished || params["threadId"] != self.thread {
+        if self.stage == Stage::Finished {
             return Err(unexpected_response());
+        }
+        // A result of another thread is a shown mismatch, a missing ID is not.
+        if params["threadId"] != self.thread {
+            let reported = params["threadId"].as_str();
+            return Err(unexpected_response().differing_chat(reported, Some(&self.thread)));
         }
         self.bind(params)?;
         let confirmed = self.pending.is_none() && self.delivered.load(Ordering::Acquire);
@@ -151,6 +159,7 @@ impl<R: Route> HeldTurn<R> {
         let known = self.turn_error.take();
         self.stage = Stage::Finished;
         if outcome != "completed" || known.is_some() || !error.is_null() {
+            publish(TurnUpdate::ApiStatus(http_status(error)))?;
             let failure = self.route.turn_error(error).or(known).unwrap_or_else(turn_failed);
             publish(TurnUpdate::Failed(failure))?;
             return Ok(Reply::Close);

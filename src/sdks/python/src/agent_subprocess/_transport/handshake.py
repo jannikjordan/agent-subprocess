@@ -10,6 +10,7 @@ from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
 from .._install import InstallOperation
+from .._self_test import SelfTestOperation
 from .._codec.check import LOCAL_ONLY_FEATURE
 from .._api_key import ApiKeyAuth
 from .._models import RunError
@@ -24,6 +25,8 @@ _LOG = logging.getLogger("agent_subprocess")
 API_KEY_FEATURE = "api_key_auth"
 # The `hello` feature of a run that compacts a chat.
 COMPACT_FEATURE = "run_compact"
+# The `hello` feature of a self test.
+SELF_TEST_FEATURE = "self_test"
 
 
 def missing_for(operation: object, hello: Hello) -> RunError | None:
@@ -35,6 +38,8 @@ def missing_for(operation: object, hello: Hello) -> RunError | None:
         return RunError("unsupported_setting", INPUT_MESSAGES["old_core_api_key"])
     if isinstance(operation, RunOperation) and operation.compact and COMPACT_FEATURE not in hello.features:
         return RunError("unsupported_setting", INPUT_MESSAGES["old_core_compact"])
+    if isinstance(operation, SelfTestOperation) and SELF_TEST_FEATURE not in hello.features:
+        return RunError("unsupported_setting", INPUT_MESSAGES["old_core_self_test"])
     return None
 
 

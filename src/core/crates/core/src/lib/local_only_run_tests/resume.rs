@@ -293,7 +293,7 @@ async fn finished(late: Late) -> (Fake, Value) {
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(18);
         let local_only = LocalOnly::On(Source::Client);
         let mut outcome =
-            crate::run::operation::run(request, &writer, &stop, deadline, local_only).await;
+            crate::run::operation::run(request, &writer, &stop, deadline, (local_only, &Default::default())).await;
         let mut cleanup = outcome.settle(&writer, &stop, deadline).await;
         match late {
             Late::Nothing => {}
