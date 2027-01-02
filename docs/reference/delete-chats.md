@@ -26,17 +26,18 @@ Check `result.outcome`.
 
 | Outcome | Meaning |
 | --- | --- |
-| `deleted` | Codex confirmed it and no chat of the call is stored any more |
+| `deleted` | The chat is gone and this library was asked to delete it: no chat of the call is stored any more |
 | `not_found` | This account folder held no such chat before anything was asked |
 | `archived` | The chat and its sub-agents are in Codex's archive |
 | `already_archived` | They were there before the call |
-| `error` | See `result.error`. Where known, `result.error.remaining` names the chats of the call that are still stored or not archived |
+| `error` | See `result.error`. `result.error.remaining` names the chats of the call not proven deleted, or not archived, where known |
 
 `session_busy` means that someone writes to the chat: this library, another Codex process or an unfinished delete.
 
 ## Sub-agents
 
-A delete or archive covers the chat's sub-agents as far as Codex knows them. The chat itself is
+A delete or archive covers the chat's sub-agents as far as Codex knows them, and only those Codex
+shows under this chat. One that hangs under another chat is refused and named. The chat itself is
 certainly gone after `deleted`. Codex lists sub-agents from its own database, and one whose record
 and file it can no longer read is not listed and stays.
 
@@ -51,8 +52,15 @@ again with the same ID and folder. It finishes the delete.
 Until then the library refuses every other write to the chat and to its sub-agents: resume, `compact()`,
 chats and `archive_chat()`.
 
-The record of the unfinished delete lies beside the writer claims, per account folder. Two accounts that share their chats through a linked `sessions` folder do not see each
-other's records: the other account can still open such a chat until the delete is finished.
+A repeat works on the recorded chats and on nothing new. It asks nothing for a chat that now
+belongs elsewhere.
+
+Older versions of the library do not read the record. **Use one version for all apps of one user
+before the first delete.**
+
+The record lies beside the writer claims, per account folder. Two accounts that share their chats
+through a linked `sessions` folder do not see each other's records. The other account can still open
+such a chat until the delete is finished.
 
 If the record cannot be read, the error names its file. Remove that file from the library's claims
 folder and call `delete_chat` again.
@@ -61,8 +69,13 @@ folder and call `delete_chat` again.
 
 - No Codex process outside the library may have the chat open. Codex refuses where it sees this.
 - `sessions` and `archived_sessions` may each be a link, as shared accounts have them. A chat deleted
-  there is gone for every account that shares it. Any other link below them, and folders that another
-  user can write, are refused.
+  there is gone for every account that shares it.
+- Each chat file, its folders and the databases have to be plain files and folders of your own that no
+  other account can write. Any other link below the two folders is refused.
+- The chat folders and files may be group-writable only for your own private group, as a umask of 002
+  leaves them on Linux. Otherwise take group write away: `chmod -R g-w` on the `sessions` folder.
+- These checks run right before each request. A program of your own account that swaps files in that
+  very moment is not held off, as with the writer claims.
 - Codex keeps log rows that name the ID (`logs_2.sqlite`).
 - With [local calls only](local-only.md), only chats that the mode started can be deleted or archived.
 - Without the mode, such a chat is deleted like any other. Its record of the mode goes with it, as a

@@ -496,7 +496,7 @@ class Client:
             self._executables.get(provider),
         ))
 
-    async def _maintain(self, operation: InstallOperation | UpdateOperation | SelfTestOperation):
+    async def _maintain(self, operation: InstallOperation | UpdateOperation | SelfTestOperation | _chats.ChatOperation):
         """Run one operation without events and settle its core when cancelled."""
         transport = self._carry(operation)
         try:
