@@ -980,6 +980,42 @@ async fn a_reset_whose_refusals_cannot_be_queued_fails_the_session() {
 }
 
 #[tokio::test]
+async fn a_failed_clean_up_does_not_replace_the_first_error() {
+    let settings = settings();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (input, _peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.turn = Some(Turn {
+        id: 1,
+        prompt_id: "prompt-1".into(),
+        interrupt: None,
+        interrupt_ack: false,
+        outcome: None,
+        pending_usage: None,
+        initialized: false,
+        refused: false,
+        answered: false,
+        slash: false,
+        compaction: Default::default(),
+        requested: None,
+    });
+    // Nothing can be written any more, so the stop of the clean-up fails.
+    connection.writer.finish().await.unwrap();
+    let first = Failure::new("protocol_error", "Synthetic.");
+    let error = connection.fail(first.clone().into()).await.unwrap_err();
+    assert_eq!(error.into_failure(), first);
+    assert!(matches!(received.try_recv(), Ok(ProviderEvent::Failed(error)) if error == first));
+}
+
+#[tokio::test]
 async fn a_configured_run_follows_no_reset() {
     let settings = settings();
     let (events, _received) = ProviderEvents::for_test();
