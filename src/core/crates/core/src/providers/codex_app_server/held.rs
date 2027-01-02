@@ -231,6 +231,9 @@ pub(crate) struct HeldTurn<R> {
     answer: Option<CodexTurnAnswer>,
     /// The message whose live text was published last.
     shown: Option<String>,
+    /// Live text that waits for the reply to `turn/start`.
+    held_back: Vec<TurnUpdate>,
+    held_bytes: usize,
     answer_bytes: usize,
     /// A hash of every completed side message.
     side_notes: HashMap<String, u64>,
@@ -265,6 +268,8 @@ impl<R: Route> HeldTurn<R> {
             delivered: Arc::default(),
             answer: None,
             shown: None,
+            held_back: Vec::new(),
+            held_bytes: 0,
             answer_bytes: 0,
             side_notes: HashMap::new(),
             hasher: RandomState::new(),
@@ -508,6 +513,9 @@ impl<R: Route> HeldTurn<R> {
                     self.acknowledged(result)?;
                 } else {
                     self.bind(result)?;
+                    for update in self.held_back.drain(..) {
+                        publish(update)?;
+                    }
                 }
                 Ok(Reply::Nothing)
             }

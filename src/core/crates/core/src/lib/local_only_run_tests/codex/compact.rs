@@ -46,10 +46,7 @@ async fn chat(local_only: bool, after: Vec<Value>) -> Fake {
     script.extend(after);
     install_script(&fake, script);
     if !local_only {
-        let path = fake.root.path().join("scenario.json");
-        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        scenario["session"].as_object_mut().unwrap().remove("first");
-        fs::write(path, scenario.to_string()).unwrap();
+        without_first(&fake);
     }
     fake
 }
@@ -200,4 +197,33 @@ async fn a_compaction_that_ends_before_the_request_keeps_the_entry() {
     assert_eq!(result["status"], "timed_out", "{result}");
     assert!(sent(&fake, "thread/compact/start").is_empty());
     assert_eq!(entries(&fake).len(), 1);
+}
+
+/// Before the request nothing was rewritten, after it Codex may still be at it.
+/// Either way the chat stays known.
+#[tokio::test]
+async fn a_cancel_around_the_request_keeps_the_entry() {
+    let proving = |fake: &Fake| {
+        let mut script = Server::resumed().script();
+        script.truncate(8);
+        script.push(json!({"sleep_ms":60000}));
+        install_script(fake, script);
+    };
+    for after_the_request in [false, true] {
+        let mut steps = turn();
+        steps.truncate(4);
+        steps.push(json!({"sleep_ms":60000}));
+        let fake = chat(true, steps).await;
+        let sent_method = if after_the_request {
+            "thread/compact/start"
+        } else {
+            proving(&fake);
+            "config/read"
+        };
+        let cancel = received(&fake, sent_method, Duration::from_secs(1));
+        let (result, _) = dispatch_cancelling(&fake, frame(&fake, json!({})), true, cancel).await;
+        assert_eq!(result["status"], "cancelled", "{after_the_request}: {result}");
+        assert_eq!(sent(&fake, "thread/compact/start").len(), usize::from(after_the_request));
+        assert_eq!(entries(&fake).len(), 1, "{after_the_request}");
+    }
 }

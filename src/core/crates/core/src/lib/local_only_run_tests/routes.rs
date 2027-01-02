@@ -59,6 +59,16 @@ pub(super) async fn dispatch(fake: &Fake, frame: Value, local_only: bool) -> Val
 
 /// The result of a dispatch and the events that went out before it.
 pub(super) async fn dispatch_heard(fake: &Fake, frame: Value, local_only: bool) -> (Value, Vec<Value>) {
+    dispatch_cancelling(fake, frame, local_only, std::future::pending()).await
+}
+
+/// As `dispatch_heard`, and send `cancel` once `when` is over.
+pub(super) async fn dispatch_cancelling(
+    fake: &Fake,
+    frame: Value,
+    local_only: bool,
+    when: impl Future<Output = ()> + Send + 'static,
+) -> (Value, Vec<Value>) {
     process::start_test_spawner();
     let writer = Writer::new();
     let asked = Asked { local_only, require: false };
@@ -70,7 +80,15 @@ pub(super) async fn dispatch_heard(fake: &Fake, frame: Value, local_only: bool) 
                 sender.try_send(Inbound::LocalOnly(asked)).expect("send wishes");
             }
             sender.try_send(first).expect("send request");
-            Ok((writer.clone(), move || drop(sender)))
+            let cancel = sender.clone();
+            let cancelling = tokio::spawn(async move {
+                when.await;
+                let _ = cancel.send(Inbound::Cancel).await;
+            });
+            Ok((writer.clone(), move || {
+                cancelling.abort();
+                drop(sender);
+            }))
         });
         with_guard_route(serve).await
     };

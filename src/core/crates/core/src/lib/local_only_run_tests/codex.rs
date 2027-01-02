@@ -4,7 +4,7 @@
 
 use super::super::codex_image_tests::{THREAD, TURN, answer, notify, respond, turn_ended};
 use super::super::codex_quota_replies;
-use super::routes::{claims, dispatch, dispatch_heard, launcher, run_frame, scoped};
+use super::routes::{claims, dispatch, dispatch_cancelling, dispatch_heard, launcher, run_frame, scoped};
 use super::*;
 use crate::providers::codex_local_only_settings;
 use crate::run::operation::TEST_KILLED_BEFORE_FINISH;
@@ -34,6 +34,8 @@ struct Server {
     resumed: bool,
     /// What Codex reports while the thread is being checked.
     held: Vec<Value>,
+    /// What Codex sends before it answers `turn/start`.
+    early: Vec<Value>,
     /// What follows the prompt.
     turn: Vec<Value>,
 }
@@ -94,6 +96,7 @@ impl Server {
                 "serviceTier":null, "instructionSources":[]}),
             resumed: false,
             held: Vec::new(),
+            early: Vec::new(),
             turn,
         }
     }
@@ -150,6 +153,7 @@ impl Server {
         script.extend(self.held.clone());
         script.push(respond(8, self.servers.clone()));
         script.push(asked(9, "turn/start"));
+        script.extend(self.early.clone());
         script.push(respond(9, json!({"turn":{"id":TURN, "status":"inProgress"}})));
         script.extend(self.turn.clone());
         script
@@ -202,6 +206,14 @@ fn install_script(fake: &Fake, script: Vec<Value>) {
     fs::write(path, scenario.to_string()).unwrap();
 }
 
+/// Without the mode the account process asks nothing about the computer.
+fn without_first(fake: &Fake) {
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["session"].as_object_mut().unwrap().remove("first");
+    fs::write(path, scenario.to_string()).unwrap();
+}
+
 fn host() -> Fake {
     let fake = Fake::new(Provider::Codex, true, Vec::new(), Vec::new());
     fs::create_dir(fake.root.path().join(".codex")).unwrap();
@@ -220,6 +232,17 @@ fn sent(fake: &Fake, method: &str) -> Vec<Value> {
         .filter(|row| row["received"]["method"] == method)
         .map(|row| row["received"]["params"].clone())
         .collect()
+}
+
+/// Over once the fake was sent `method`, and a while later.
+fn received(fake: &Fake, method: &'static str, later: Duration) -> impl Future<Output = ()> + Send + 'static {
+    let path = fake.root.path().join("observations.jsonl");
+    async move {
+        while !fs::read_to_string(&path).unwrap_or_default().contains(method) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(later).await;
+    }
 }
 
 fn entries(fake: &Fake) -> Vec<PathBuf> {

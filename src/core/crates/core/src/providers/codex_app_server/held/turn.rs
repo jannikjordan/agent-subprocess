@@ -80,8 +80,8 @@ impl<R: Route> HeldTurn<R> {
         Ok(Reply::Nothing)
     }
 
-    /// Publish the live text of one delta. A new message replaces what is
-    /// shown instead of extending it.
+    /// Publish the live text of one delta, if its message is known to be the
+    /// answer. A new message replaces what is shown instead of extending it.
     fn delta(
         &mut self,
         params: &Value,
@@ -92,7 +92,21 @@ impl<R: Route> HeldTurn<R> {
         let Some((item, text)) = answer.delta(params, finished)? else {
             return Ok(());
         };
-        if starts_another(&mut self.shown, item) {
+        if !answer.declared_final(item) {
+            return Ok(());
+        }
+        let restart = starts_another(&mut self.shown, item);
+        // Until Codex answers `turn/start`, its turn ID can still be refuted.
+        if self.pending.is_some() {
+            self.held_bytes += text.len();
+            check_answer_bytes(self.held_bytes, MAX_ANSWER_BYTES)?;
+            if restart {
+                self.held_back.push(TurnUpdate::Restart);
+            }
+            self.held_back.push(TurnUpdate::Delta(text.to_owned()));
+            return Ok(());
+        }
+        if restart {
             publish(TurnUpdate::Restart)?;
         }
         publish(TurnUpdate::Delta(text.to_owned()))

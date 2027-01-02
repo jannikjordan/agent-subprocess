@@ -33,10 +33,10 @@ fn writes(mut server: Server, messages: Vec<Value>) -> Server {
 
 fn one_message(server: Server) -> Server {
     writes(server, vec![
-        item("item/started", "a", None, ""),
+        item("item/started", "a", Some("final_answer"), ""),
         delta("a", "Dra"),
         delta("a", "ft"),
-        item("item/completed", "a", None, "Final"),
+        item("item/completed", "a", Some("final_answer"), "Final"),
     ])
 }
 
@@ -44,11 +44,7 @@ fn one_message(server: Server) -> Server {
 async fn heard(fake: &Fake, server: &Server, extra: Value, local_only: bool) -> (Value, Vec<(String, String)>) {
     server.install(fake);
     if !local_only {
-        // Without the mode the account process asks nothing about the computer.
-        let path = fake.root.path().join("scenario.json");
-        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        scenario["session"].as_object_mut().unwrap().remove("first");
-        fs::write(path, scenario.to_string()).unwrap();
+        without_first(fake);
     }
     let mut frame = json!({"provider":"codex", "answer_deltas":true});
     frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -104,25 +100,98 @@ async fn a_kept_chat_streams_and_so_does_its_resume() {
 }
 
 #[tokio::test]
-async fn a_new_message_resets_the_text_and_commentary_is_never_shown() {
+async fn commentary_is_never_shown() {
     let fake = host();
     let server = writes(Server::new(), vec![
         item("item/started", "c", Some("commentary"), ""),
         delta("c", "thinking aloud"),
         item("item/completed", "c", Some("commentary"), "thinking aloud"),
-        item("item/started", "a", None, ""),
+        item("item/started", "a", Some("final_answer"), ""),
         delta("a", "one"),
-        item("item/completed", "a", None, "one"),
+        item("item/completed", "a", Some("final_answer"), "one"),
+    ]);
+    let (result, events) = heard(&fake, &server, json!({}), true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(texts(&events), [("answer_delta", "one"), ("answer_snapshot", "one")]);
+}
+
+/// Two answers make none, and the app saw the second one replace the first.
+#[tokio::test]
+async fn a_second_answer_empties_the_text() {
+    let fake = host();
+    let server = writes(Server::new(), vec![
+        item("item/started", "a", Some("final_answer"), ""),
+        delta("a", "one"),
+        item("item/completed", "a", Some("final_answer"), "one"),
         item("item/started", "b", Some("final_answer"), ""),
         delta("b", "two"),
         item("item/completed", "b", Some("final_answer"), "two"),
     ]);
     let (result, events) = heard(&fake, &server, json!({}), true).await;
-    assert_eq!(result["status"], "succeeded", "{result}");
-    assert_eq!(texts(&events), [
-        ("answer_delta", "one"), ("answer_snapshot", ""),
-        ("answer_delta", "two"), ("answer_snapshot", "two"),
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(texts(&events), [("answer_delta", "one"), ("answer_snapshot", ""), ("answer_delta", "two")]);
+}
+
+/// Such an item can still turn out to be commentary.
+#[tokio::test]
+async fn a_message_without_a_phase_shows_only_its_completion() {
+    let fake = host();
+    let server = writes(Server::new(), vec![
+        item("item/started", "a", None, ""),
+        delta("a", "thinking aloud"),
+        item("item/completed", "a", None, "Final"),
     ]);
+    let (result, events) = heard(&fake, &server, json!({}), true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(texts(&events), [("answer_snapshot", "Final")]);
+}
+
+/// The turn starts and writes before Codex has answered `turn/start`.
+fn ahead_of_the_reply() -> Server {
+    let mut server = Server::new();
+    server.early = vec![
+        server.turn.remove(0),
+        item("item/started", "a", Some("final_answer"), ""),
+        delta("a", "Dra"),
+        delta("a", "ft"),
+    ];
+    server.turn = vec![
+        item("item/completed", "a", Some("final_answer"), "Final"),
+        turn_ended("completed", Value::Null),
+    ];
+    server
+}
+
+#[tokio::test]
+async fn text_before_the_turn_is_confirmed_waits_for_the_reply() {
+    let fake = host();
+    let (result, events) = heard(&fake, &ahead_of_the_reply(), json!({}), true).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(texts(&events), LIVE);
+
+    // The reply names another turn, so none of the text ever leaves.
+    let fake = host();
+    let mut script = ahead_of_the_reply().script();
+    let reply = script.iter_mut().find(|step| step["send"]["result"]["turn"].is_object()).unwrap();
+    reply["send"]["result"]["turn"]["id"] = json!("another");
+    install_script(&fake, script);
+    let frame = run_frame(&fake, &json!({"provider":"codex", "answer_deltas":true}));
+    let (result, events) = dispatch_heard(&fake, frame, true).await;
+    assert_eq!(result["status"], "failed", "{result}");
+    assert!(events.iter().all(|event| event["kind"] != "answer_delta"), "{events:?}");
+}
+
+/// Without the mode the run takes the same proof, which a managed layer fails.
+#[tokio::test]
+async fn a_managed_layer_ends_the_run_before_the_prompt() {
+    let fake = host();
+    let mut server = Server::new();
+    server.layers = json!([{"name":{"type":"sessionFlags"}},
+        {"name":{"type":"legacyManagedConfigTomlFromFile"}}]);
+    let (result, events) = heard(&fake, &server, json!({}), false).await;
+    assert_eq!(result["error"]["code"], "unsupported_setting", "{result}");
+    assert!(sent(&fake, "turn/start").is_empty());
+    assert!(events.is_empty(), "{events:?}");
 }
 
 #[tokio::test]
@@ -155,7 +224,7 @@ async fn a_delta_of_another_thread_turn_or_item_publishes_nothing() {
     ];
     for (name, message) in cases {
         let fake = host();
-        let server = writes(Server::new(), vec![item("item/started", "a", None, ""), message]);
+        let server = writes(Server::new(), vec![item("item/started", "a", Some("final_answer"), ""), message]);
         let (result, events) = heard(&fake, &server, json!({}), true).await;
         assert_eq!(result["error"]["code"], "protocol_error", "{name}: {result}");
         assert!(events.is_empty(), "{name}: {events:?}");
@@ -203,19 +272,22 @@ async fn live_text_over_the_output_budget_ends_the_run() {
     let fake = host();
     // The fake writes out `$repeat`: a scenario is too small to hold the text.
     let part = json!({"$repeat":"x", "count":MAX_ANSWER_BYTES / 4});
-    let large = in_turn("item/agentMessage/delta", json!({"itemId":"a", "delta":part}));
-    let mut messages = vec![item("item/started", "a", None, "")];
+    // Only `emit` writes `$repeat` out.
+    let large = json!({"emit":in_turn("item/agentMessage/delta", json!({"itemId":"a", "delta":part}))["send"]});
+    let mut messages = vec![item("item/started", "a", Some("final_answer"), "")];
     messages.extend((0..5).map(|_| large.clone()));
     let server = writes(Server::new(), messages);
     let (result, events) = heard(&fake, &server, json!({}), true).await;
     assert_eq!(result["status"], "failed", "{result}");
-    assert!(events.len() < 5, "{}", events.len());
+    assert_eq!(result["error"]["code"], "protocol_error", "{result}");
+    assert_eq!(result["error"]["message"], "The CLI exceeded the 4 MiB answer limit.", "{result}");
+    assert_eq!(events.len(), 4, "{}", events.len());
 }
 
 #[tokio::test]
 async fn a_deadline_between_deltas_ends_the_run_with_what_was_written() {
     let fake = host();
-    let mut server = writes(Server::new(), vec![item("item/started", "a", None, ""), delta("a", "Dra")]);
+    let mut server = writes(Server::new(), vec![item("item/started", "a", Some("final_answer"), ""), delta("a", "Dra")]);
     server.turn.pop();
     server.turn.push(json!({"sleep_ms":60000}));
     let (result, events) = heard(&fake, &server, json!({"deadline_seconds":6.0}), true).await;
@@ -223,16 +295,39 @@ async fn a_deadline_between_deltas_ends_the_run_with_what_was_written() {
     assert_eq!(texts(&events), [("answer_delta", "Dra")]);
 }
 
+/// The app cancels while Codex is writing, once with nobody reading a long text.
+#[tokio::test]
+async fn a_cancel_between_deltas_ends_the_run() {
+    for (written, local_only) in [(1, true), (1, false), (2000, true)] {
+        let fake = host();
+        let mut messages = vec![item("item/started", "a", Some("final_answer"), "")];
+        messages.extend((0..written).map(|_| delta("a", "x")));
+        let mut server = writes(Server::new(), messages);
+        server.turn.pop();
+        server.turn.push(json!({"sleep_ms":60000}));
+        server.install(&fake);
+        if !local_only {
+            without_first(&fake);
+        }
+        let frame = run_frame(&fake, &json!({"provider":"codex", "answer_deltas":true}));
+        let cancel = received(&fake, "turn/start", Duration::from_secs(2));
+        let (result, events) = dispatch_cancelling(&fake, frame, local_only, cancel).await;
+        assert_eq!(result["status"], "cancelled", "{written} {local_only}: {result}");
+        assert!(events.iter().any(|event| event["kind"] == "answer_delta"), "{events:?}");
+    }
+}
+
 /// The app reads nothing until the run ends.
 #[tokio::test]
 async fn many_deltas_that_nobody_reads_keep_the_final_answer() {
     let fake = host();
-    let mut messages = vec![item("item/started", "a", None, "")];
+    let mut messages = vec![item("item/started", "a", Some("final_answer"), "")];
     messages.extend((0..2000).map(|_| delta("a", "x")));
-    messages.push(item("item/completed", "a", None, "Final"));
-    let (result, _) = heard(&fake, &writes(Server::new(), messages), json!({}), true).await;
+    messages.push(item("item/completed", "a", Some("final_answer"), "Final"));
+    let (result, events) = heard(&fake, &writes(Server::new(), messages), json!({}), true).await;
     assert_eq!(result["status"], "succeeded", "{result}");
     assert_eq!(result["text"], "Final");
+    assert_eq!(events.last().map(|(kind, text)| (kind.as_str(), text.as_str())), Some(("answer_snapshot", "Final")));
 }
 
 /// Give the installed CLI the release before the floor of the isolated thread.
