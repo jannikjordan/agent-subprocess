@@ -259,8 +259,8 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
         }
         None => open_plain(ask, name, names),
     };
-    if name == evidence::ANSWER_DELTAS {
-        isolated_floor(ask, names, &mut status);
+    if names.contains(&evidence::ANSWER_DELTAS) {
+        isolated_floor(ask, names, name == evidence::ANSWER_DELTAS, &mut status);
     }
     if ask.query.chat && ask.retention() == "ephemeral" {
         status.minimum_version = ask.chat_facts().map(|facts| facts.minimum_version.clone());
@@ -271,9 +271,10 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
     status
 }
 
-/// Live text of a restricted Codex run takes the isolated thread, whose floor
-/// the row names and holds the candidate to.
-fn isolated_floor(ask: &Ask, names: &[&str], status: &mut Status) {
+/// Live text of a restricted Codex run takes the isolated thread. Its floor
+/// closes every row of a selection that asks for it, and the live text row
+/// names it.
+fn isolated_floor(ask: &Ask, names: &[&str], names_the_floor: bool, status: &mut Status) {
     let restricted = !ask.query.chat && ask.route_of(names).0 == "prompt_only";
     if ask.facts.provider != Provider::Codex || !restricted || !status.available {
         return;
@@ -286,7 +287,9 @@ fn isolated_floor(ask: &Ask, names: &[&str], status: &mut Status) {
             .replace("{version}", &minimum);
         *status = Status::closed(status.name, "unsupported_setting", message);
     }
-    status.minimum_version = Some(minimum);
+    if names_the_floor {
+        status.minimum_version = Some(minimum);
+    }
 }
 
 fn open_plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {

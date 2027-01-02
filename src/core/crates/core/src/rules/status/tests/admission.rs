@@ -262,18 +262,24 @@ fn short_names_are_closed_where_workspace_reads_are() {
 
 #[test]
 fn live_text_of_a_restricted_codex_run_names_its_floor() {
-    let row = |version: &str| {
+    let asked_of = |version: &str, name: &str| {
         let mut asked = candidate("codex", &[]);
         // Every check of one candidate names the same release.
         let entry = asked.entry.to_string().replace("codex-cli 0.200.0", &format!("codex-cli {version}"));
         asked.entry = serde_json::from_str(&entry).unwrap();
         let receipts = asked.entry["feature_checks"]["run"]["evidence"].as_array_mut().unwrap();
         receipts.push(json!(["answer_deltas", "prompt_only", "ephemeral"]));
-        status(&asked, Platform::Linux, Vec::new(), "answer_deltas", run(&[]))
+        status(&asked, Platform::Linux, Vec::new(), name, run(&["answer_deltas"]))
     };
+    let row = |version: &str| asked_of(version, "answer_deltas");
     let open = row("0.180.0");
     assert_eq!((&open["available"], &open["minimum_version"]), (&json!(true), &json!("0.180.0")), "{open}");
     let old = row("0.179.0");
     assert_eq!((&old["available"], &old["code"]), (&json!(false), &json!("unsupported_setting")), "{old}");
     assert_eq!(old["message"], "Live text of a restricted Codex run requires Codex CLI 0.180.0 or newer.");
+    // Nothing else of a selection that asks for it is available either.
+    assert_eq!(asked_of("0.180.0", "text")["available"], true);
+    let other = asked_of("0.179.0", "text");
+    assert_eq!((&other["available"], &other["message"]), (&json!(false), &old["message"]), "{other}");
+    assert_eq!(other["minimum_version"], json!(null));
 }

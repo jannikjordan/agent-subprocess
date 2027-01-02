@@ -64,7 +64,6 @@ pub(crate) struct Route {
     /// Additions to a text answer, offered where the held route serves them.
     pub(crate) output_schema: bool,
     pub(crate) reports: bool,
-    pub(crate) answer_deltas: bool,
     pub(crate) turn_limit: bool,
 }
 
