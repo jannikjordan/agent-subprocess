@@ -903,9 +903,7 @@ def main() -> int:
     unpassed_parser.add_argument("--sdk", required=True)
     unpassed_parser.add_argument("--manifest", type=Path, required=True)
     unpassed_parser.add_argument("--record", type=Path, required=True)
-    unpassed_parser.add_argument(
-        "--pre-feature", action="store_true", help="rehearsal only: admit derived feature skips"
-    )
+    unpassed_parser.add_argument("--pre-feature", action="store_true", help="rehearsal only: admit derived feature skips")
     smoke_parser = commands.add_parser("smoke", help="test an installed wheel")
     smoke_parser.add_argument("--harness", type=Path, required=True)
     smoke_parser.add_argument(
@@ -913,6 +911,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        if getattr(args, "out", None) and any(args.out.glob("*")):
+            raise ValueError(f"{args.out} is not empty; give a new folder, so no file in it is replaced.")
         if args.command == "check-core":
             check_core(args.target, args.core)
             print(f"{args.core} is a clean {args.target} core.")
