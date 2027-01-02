@@ -2,7 +2,7 @@
 //! claims: one file per chat of the set, each with the same content. As long as
 //! a chat has one, no route writes to it; only a repeated delete finishes it.
 
-use super::{Claim, Store, open_claim, sha256};
+use super::{Claim, Namespace, Store, sha256};
 use crate::base::failure::Failure;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -108,12 +108,8 @@ impl Store {
 
     /// Opened and checked as a claim file is.
     fn marker_file(&self, claim: &Claim) -> io::Result<File> {
-        let name = marker_name(claim);
-        #[cfg(test)]
-        if let Some(base) = &self.test_namespace {
-            return super::open_claim_in(base.clone(), base, &name);
-        }
-        open_claim(&name)
+        let path = self.claim_directory()?.join(marker_name(claim));
+        Namespace::new()?.open_record(&path)
     }
 }
 

@@ -53,10 +53,16 @@ impl Namespace {
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = Self::lock_options().create(true).mode(0o600).open(path)?;
+        let file = self.open_record(path)?;
         Self::verify_lock(&file)?;
+        Ok(file)
+    }
+
+    /// A claim file that may hold a record, private to this account.
+    pub(crate) fn open_record(&self, path: &Path) -> io::Result<File> {
+        let file = Self::lock_options().create(true).mode(0o600).open(path)?;
         let info = file.metadata()?;
-        if info.uid() != self.0 || info.mode() & 0o777 != 0o600 {
+        if !info.is_file() || info.uid() != self.0 || info.mode() & 0o777 != 0o600 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         #[cfg(target_os = "macos")]

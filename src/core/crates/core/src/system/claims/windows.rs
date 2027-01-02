@@ -238,6 +238,11 @@ impl Namespace {
         Ok(file)
     }
 
+    /// A claim file may hold a record; Windows checks both the same way.
+    pub(crate) fn open_record(&self, path: &Path) -> io::Result<File> {
+        self.open_file(path)
+    }
+
     /// Open a trust lock without imposing the session-claim ownership policy.
     pub(crate) fn open_workspace_lock(path: &Path) -> io::Result<File> {
         let open_existing = |access| Self::open_lock(path, null_mut(), access, OPEN_EXISTING);
