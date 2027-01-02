@@ -55,6 +55,7 @@
         "planned_prompts": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-integer": "whole"},
         "sent_prompts": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-integer": "whole", "description": "Prompts whose first write the core began. An SDK that gets no result reports no count."},
         "results": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+        "kept_chats": {"type": "array", "items": {"type": "string"}, "description": "IDs of chats the test stored and could not delete again."},
         "error": {"$ref": "common.schema.json#/$defs/run_error"}
       }
     }

@@ -226,7 +226,7 @@ impl Session<'_> {
         let chats: Vec<String> = chats.into_iter().collect();
         self.target.remaining.clone_from(&chats);
         let fresh = self.target.recorded_chats().is_none();
-        self.target.record(&chats, || self.folders.due())?;
+        self.target.record(&chats, None, || self.folders.due())?;
         // A repeat for a chat that is gone asks for nothing.
         let asked = if stored { self.request_delete(&chats, &listed).await } else { Ok(()) };
         // Read first: what Codex says until here still counts.
@@ -287,7 +287,7 @@ impl Session<'_> {
     async fn archive(mut self) -> Result<Outcome> {
         let id = self.target.id.clone();
         let Some(thread) = self.read(&id).await? else {
-            return Err(Failure::new("session_not_found", "The CLI found no session with this ID.").into());
+            return Err(crate::chats::no_session().into());
         };
         self.own_workspace(&thread)?;
         let listed = self.sub_agents().await?;

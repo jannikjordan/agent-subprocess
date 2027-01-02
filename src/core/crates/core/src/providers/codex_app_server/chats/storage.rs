@@ -4,8 +4,9 @@
 
 use super::server::open_outcome;
 use crate::base::failure::{Failure, Result as Outcome};
-use crate::system::platform::{self, Identity, schema_file};
-use crate::system::process::{Stop, check_deadline};
+use crate::chats::roots::{self, Root, Unread};
+use crate::system::platform::{self, schema_file};
+use crate::system::process::Stop;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,15 +16,6 @@ const NAMES: [&str; 2] = ["sessions", "archived_sessions"];
 /// Deeper than Codex's year, month and day folders.
 const DEPTH: usize = 8;
 const UNTRUSTED: &str = "The session folders, chat files or databases of the Codex account folder are not ones the library can vouch for: each must be a plain file or folder of this account that no other account can write, and a link is taken only at sessions and archived_sessions themselves. Where group write is the cause, take it away from these folders.";
-
-/// One folder of chats as it was found.
-#[derive(PartialEq)]
-struct Root {
-    /// Where the name points, where it is a link.
-    link: Option<PathBuf>,
-    resolved: PathBuf,
-    identity: (u64, u64),
-}
 
 pub(super) struct Folders<'a> {
     home: PathBuf,
@@ -54,10 +46,7 @@ impl<'a> Folders<'a> {
 
     /// Whether the call was stopped or its time is over.
     pub(super) fn due(&self) -> Result<(), Failure> {
-        if self.until.0.is_set() {
-            return Err(Failure::cancelled());
-        }
-        check_deadline(self.until.1)
+        crate::chats::due(self.until.0, self.until.1)
     }
 
     /// The folders and their links are still the checked ones. Codex may have
@@ -82,7 +71,7 @@ impl<'a> Folders<'a> {
         // A database folder lies in the account folder.
         let mut inside = folder.ancestors().take_while(|above| above.starts_with(&self.home) && *above != self.home);
         let own = inside.all(|below| schema_file::verify_owned(below, Path::new(""), true).is_ok());
-        if !same || !own || own_folder(&self.home).is_err() {
+        if !same || !own || roots::own_folder(&self.home).is_err() {
             return Err(untrusted());
         }
         let entries = std::fs::read_dir(folder).map_err(|_| open_outcome())?;
@@ -161,34 +150,12 @@ impl<'a> Folders<'a> {
     }
 }
 
-/// An account folder, by the rule of the chat files, and the folders above it
-/// as for a private file.
-fn own_folder(folder: &Path) -> io::Result<()> {
-    schema_file::verify_owned(folder, Path::new(""), true)?;
-    folder.parent().map_or(Ok(()), schema_file::verify_trusted_folder)
-}
-
-/// The folder `name` of `home`: none only where it verifiably does not exist.
+/// The folder `name` of `home`, by the shared rule of linked chat folders.
 fn look(home: &Path, name: &str) -> Result<Option<Root>, Failure> {
-    let named = home.join(name);
-    let info = match std::fs::symlink_metadata(&named) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        info => info.map_err(|_| open_outcome())?,
-    };
-    let link = match info.is_symlink() {
-        true => Some(std::fs::read_link(&named).map_err(|_| open_outcome())?),
-        false => None,
-    };
-    let checked = || -> io::Result<Root> {
-        let resolved = platform::resolve(&named)?;
-        if let Some(account) = resolved.parent() {
-            own_folder(account)?;
-        }
-        schema_file::verify_owned(&resolved, Path::new(""), true)?;
-        let identity = Identity::of(&resolved)?;
-        Ok(Root { link, identity: (identity.0, identity.1), resolved })
-    };
-    checked().map(Some).map_err(|_| untrusted())
+    roots::look(home, name).map_err(|unread| match unread {
+        Unread::Unknown => open_outcome(),
+        Unread::Untrusted => untrusted(),
+    })
 }
 
 #[cfg(test)]

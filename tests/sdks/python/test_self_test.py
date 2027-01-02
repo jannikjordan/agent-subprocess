@@ -139,6 +139,24 @@ class Features(Case):
                 self.assertEqual(report.check.status, "ok")
 
 
+class ChatCleanup(Case):
+    async def test_a_chat_the_test_cannot_delete_is_named(self):
+        # Records of another folder: the core does not take it for its own chat.
+        project = self.store / "projects" / "-elsewhere"
+        project.mkdir(parents=True, mode=0o700)
+        (self.store / "projects").chmod(0o700)
+        transcript = project / f"{SESSION}.jsonl"
+        transcript.write_text(json.dumps({"type": "user", "sessionId": SESSION, "cwd": str(self.folder)}) + "\n", "utf-8")
+        transcript.chmod(0o600)
+        report = await self.report(self.install("claude", claude_answers()), "claude", ("persistent",))
+        self.assertEqual((report.outcome, report.kept_chats), ("tested", (SESSION,)), report)
+        self.assertTrue(transcript.exists())
+        transcript.unlink()
+        self.setUp()
+        report = await self.report(self.install("claude", claude_answers()), "claude", ("persistent",))
+        self.assertEqual(report.kept_chats, (), report)
+
+
 class Defects(Case):
     async def test_a_word_of_the_folder_in_the_answer_is_broken(self):
         client = self.install("claude", claude_answers(first=claude_turn("It says {secret}.")))

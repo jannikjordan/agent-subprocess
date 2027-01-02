@@ -10,7 +10,7 @@ mod unix;
 mod windows;
 
 pub(crate) use entry::StartedChat;
-pub(crate) use marker::Marker;
+pub(crate) use marker::{ChatFiles, Marker};
 #[cfg(test)]
 pub(crate) use entry::TEST_REMOVAL_FAILS;
 pub(crate) use namespace::open_claim;

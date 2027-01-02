@@ -1,14 +1,18 @@
 # Delete and archive a chat
 
-Remove or archive one saved Codex chat by its ID. **A deleted chat cannot be restored.**
+Remove or archive one saved Codex or Claude Code chat by its ID. **A deleted chat cannot be restored.**
 
 ```python
-result = await client.delete_chat("codex", session_id, cwd=workspace)
-result = await client.archive_chat("codex", session_id, cwd=workspace)
+result = await client.delete_chat(provider, session_id, cwd=workspace)
+result = await client.archive_chat(provider, session_id, cwd=workspace)
 ```
 
-Neither call sends a prompt, so neither costs usage. Both work signed out where Codex allows it.
-Claude Code chats are not offered yet: both calls answer `unsupported_setting` for `claude`.
+`provider` is `codex` or `claude`, and an app switches nothing else. Names, results and errors are
+the same for both.
+
+Neither call sends a prompt, so neither costs usage. Both work signed out. For Codex the library asks
+the CLI's App Server. For Claude Code it starts no CLI and changes the files itself, as the vendor's
+SDK functions `deleteSession` and `archiveSession` do.
 
 ## Arguments
 
@@ -18,7 +22,7 @@ Claude Code chats are not offered yet: both calls answer `unsupported_setting` f
 | `cwd` | The chat's own working directory, which has to exist. Another folder is refused |
 | `deadline_seconds` | The time for the whole call, 60 by default |
 
-The account folder is the one of `CODEX_HOME`, as for every other call.
+The account folder is the one of `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, as for every other call.
 
 ## Results
 
@@ -28,13 +32,49 @@ Check `result.outcome`.
 | --- | --- |
 | `deleted` | The chat is gone and this library was asked to delete it: no chat of the call is stored any more |
 | `not_found` | This account folder held no such chat before anything was asked |
-| `archived` | The chat and its sub-agents are in Codex's archive |
+| `archived` | The chat is marked as archived. For Codex, it and its sub-agents are in Codex's archive |
 | `already_archived` | They were there before the call |
 | `error` | See `result.error`. `result.error.remaining` names the chats of the call not proven deleted, or not archived, where known |
 
-`session_busy` means that someone writes to the chat: this library, another Codex process or an unfinished delete.
+`session_busy` means that someone writes to the chat: this library, another Codex process, a
+transcript of Claude Code that changed during the call, or an unfinished delete.
 
-## Sub-agents
+`Client.self_test()` deletes the chats it stored itself. `SelfTestReport.kept_chats` names one it
+could not delete.
+
+## Claude Code: what is removed
+
+Only what carries the full ID, in the one project folder that holds it:
+
+- `projects/<folder>/<id>.jsonl`, the transcript, which goes last
+- `projects/<folder>/<id>/`, with sub-agent transcripts, tool results and the archive mark
+- `projects/<folder>/<id>.jsonl.superseded-*` and `<id>.superseded-*/`
+- `file-history/<id>/` and `session-env/<id>/`
+
+The records of the transcript must name this ID and the `cwd` of the call. A chat in two project
+folders, a transcript without such a record or a folder of the ID without a transcript is refused
+as `unsupported_setting`, and nothing is touched.
+
+Two empty files are written to `state/deleted-transcripts/` of the account folder, named as the
+vendor's `deleteSession` names them. With them a running Claude Code stops saving the chat. A call
+that deletes nothing takes back what it wrote. A chat that is resumed after such a note was written
+is saved as usual, so a chat that still has its transcript is deleted like any other.
+
+What stays: lines of `history.jsonl`, logs, `tasks/`, `dev-mods/`, `uploads/`, `image-cache/`,
+the temporary folder (`claude-<uid>/<folder>/<id>/` below `/tmp`, `claude/` below the user's
+temporary folder on Windows) and entries in `.claude.json`.
+
+## Claude Code: the archive
+
+`archive_chat` writes `projects/<folder>/<id>/archived.json`, the mark the vendor's
+`archiveSession` writes, and leaves the transcript as it is. The Agent SDK lists the chat as
+`archived` until a later prompt. Then `archive_chat` marks it again; before that it answers
+`already_archived`. The library offers no way back.
+
+Claude Code's own `/resume` list does not show chats that the library started, archived or not, and
+with telemetry off it has no archive. So for most chats only a program that reads the mark sees it.
+
+## Sub-agents of Codex
 
 A call asks Codex once, for the chat you name. Codex takes the chat's sub-agents with it.
 
@@ -55,11 +95,15 @@ it is not ends with an error that names the sub-agent.
 
 ## A delete that did not finish
 
-After a failure whose outcome is open, such as a deadline or a CLI that stopped, call `delete_chat`
+After a failure whose outcome is open, such as a deadline, a CLI that stopped or a file that could
+not be removed, call `delete_chat`
 again with the same ID and folder. It finishes the delete.
 
 Until then the library refuses every other write to the chat and to its sub-agents: resume, `compact()`,
 chats and `archive_chat()`.
+
+For Claude Code a repeat removes only the files that were recorded. A file that was replaced since
+is refused.
 
 A repeat works on the recorded chats and on nothing new. It asks nothing for a chat that now
 belongs elsewhere, and sends nothing when the named chat is already gone.
@@ -76,11 +120,16 @@ folder and call `delete_chat` again.
 
 ## Limits
 
-- No Codex process outside the library may have the chat open. Codex refuses where it sees this.
-- `sessions` and `archived_sessions` may each be a link, as shared accounts have them. A chat deleted
-  there is gone for every account that shares it.
+- No CLI outside the library may have the chat open. Codex refuses where it sees this. For Claude
+  Code the library refuses only a transcript that changes while it looks.
+- `sessions` and `archived_sessions` of Codex, and `projects`, `file-history` and `session-env` of
+  Claude Code, may each be a link, as shared accounts have them. A chat deleted there is gone for
+  every account that shares it. The Claude Code notes of a delete lie in the account folder of the
+  call only.
 - Each chat file, its folders and the databases have to be plain files and folders of your own that no
-  other account can write. Any other link below the two folders is refused.
+  other account can write. Any other link below these folders is refused, as is a file with a second
+  hard link. Claude Code can link the edited files of a forked chat to those of its origin; such a
+  chat is refused.
 - On Linux your own private group may write the account folder, the databases and the chats, as a
   umask of 002 leaves them.
 - That holds only where `/etc/group` and `/etc/passwd` name the group and your account, and the entry

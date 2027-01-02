@@ -6,6 +6,7 @@ use super::report::Report;
 use super::verdict::{self, Finding};
 use super::{Feature, Request};
 use crate::base::failure::{Failure, Result, os_failure};
+use crate::chats::delete_own;
 use crate::install::host_install::bounded;
 use crate::install::qualify;
 use crate::providers::Provider;
@@ -108,6 +109,8 @@ struct Runs<'a> {
     stop: &'a Stop,
     deadline: Instant,
     count: u32,
+    /// The chats the runs stored, each once.
+    chats: &'a mut Vec<String>,
 }
 
 impl Runs<'_> {
@@ -138,6 +141,12 @@ impl Runs<'_> {
         let (sent, defect, api_refused) = (ended.prompt_sent, ended.defect, ended.api_refused);
         let turn = Turn { result, sent, defect, api_refused, used_tool };
         report.sent_prompts += u32::from(turn.sent);
+        if settings.persistent
+            && let Some(chat) = &turn.result.native_session_id
+            && !self.chats.contains(chat)
+        {
+            self.chats.push(chat.clone());
+        }
         if let Some(model) = &turn.result.actual_model {
             report.model = Some(model.clone());
         }
@@ -210,6 +219,7 @@ pub(super) async fn carry_out(
         probe_directory(provider).map_err(|error| os_failure(&error))
     })
     .await?;
+    let mut chats = Vec::new();
     let sending = async {
         // Read before the word is planted: a path no frame can name gets none.
         let cwd = folder.path().to_str().ok_or_else(Failure::missing_directory)?.to_owned();
@@ -219,7 +229,7 @@ pub(super) async fn carry_out(
         })
         .await?;
         // The host's stop holds every start of a run to the selected file.
-        let mut runs = Runs { id, request, host, cwd, local_only, stop: &host.stop, deadline, count: 0 };
+        let mut runs = Runs { id, request, host, cwd, local_only, stop: &host.stop, deadline, count: 0, chats: &mut chats };
         let plan = Plan::new(request, &mut runs, report)?;
         report.planned_prompts = plan.prompts();
         if report.planned_prompts > request.max_prompts {
@@ -231,6 +241,16 @@ pub(super) async fn carry_out(
     };
     let sent: Result<()> = sending.await;
     let sent = sent.map_err(crate::base::failure::Error::into_failure);
+    // The test removes what it stored, while the folder of the chats exists.
+    if let Some(cwd) = folder.path().to_str() {
+        for chat in chats {
+            let made = (cwd, request.executable.as_deref());
+            let removed = Box::pin(delete_own((provider, &chat), made, (local_only, stop, deadline))).await;
+            if removed.is_err() {
+                report.kept_chats.push(chat);
+            }
+        }
+    }
     // The folder holds the planted word: a test that leaves it behind passes nothing.
     if let Err(failure) = qualify::remove_folder(folder) {
         report.unverified(&failure);

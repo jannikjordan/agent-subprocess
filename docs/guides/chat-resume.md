@@ -25,7 +25,11 @@ The app manages its transcript in either case.
 If `SessionFinished.result.error.code` is `session_not_found`, show that native history
 is unavailable. Offer a new chat and keep the app transcript available.
 
-- The SDK has no history listing or transcript restore.
+- Chats that the library started are missing in Claude Code's own `/resume` list and for
+  `claude --continue`. `claude --resume <id>` continues them, and a chat from the terminal can be
+  continued in the library by its ID.
+- The SDK has no history listing or transcript restore. [Delete and archive](../reference/delete-chats.md)
+  removes or marks a saved chat.
 - Inline selections as text. Chat accepts text messages and has no attachment input.
 - Pass `title` at open or call `set_title()` between turns if supported.
   A resumed Claude session may have an unknown title.
