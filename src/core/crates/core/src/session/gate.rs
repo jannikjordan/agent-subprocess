@@ -23,8 +23,6 @@ pub(super) struct ProviderState {
     pub(super) draining: bool,
     pub(super) input_closed: bool,
     pub(super) graceful_close_deadline: Option<Instant>,
-    /// A stop of a close that nothing had failed before was written completely.
-    pub(super) close_stop_written: bool,
     pub(super) account: crate::account::auth::Evidence,
 }
 
@@ -47,7 +45,6 @@ impl Default for ProviderState {
             draining: false,
             input_closed: false,
             graceful_close_deadline: None,
-            close_stop_written: false,
             account: crate::account::auth::Evidence::default(),
         }
     }

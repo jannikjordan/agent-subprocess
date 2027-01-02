@@ -19,8 +19,6 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-mod ending;
-use ending::{Ending, closed_writer, writer_closed};
 mod prompt;
 pub(crate) use prompt::{Attestation, PromptGate, PromptReceipt};
 use prompt::{GuardedPrompt, PromptWrite, WritePoll};
@@ -104,8 +102,7 @@ impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
 type EncodeApproval = Box<dyn Fn(&approval::Reply) -> Option<Value> + Send + Sync>;
 
 enum Outbound {
-    /// A line, its flush receipt, and whether it is a stop of a close.
-    Frame(Vec<u8>, Option<oneshot::Sender<()>>, bool),
+    Frame(Vec<u8>, Option<oneshot::Sender<()>>),
     Prompt(Box<GuardedPrompt>),
     TurnStart(Vec<u8>, Arc<ProviderEvents>, u64, oneshot::Sender<()>),
     Approval(Arc<ProviderEvents>, Box<approval::Dispatch>, EncodeApproval),
@@ -115,7 +112,6 @@ enum Outbound {
 pub(crate) struct Writer {
     queue: mpsc::Sender<Outbound>,
     worker: Option<JoinHandle<io::Result<()>>>,
-    end: Ending,
 }
 
 pub(crate) trait Input: AsyncWrite + Unpin + Send + 'static {
@@ -187,11 +183,9 @@ impl Writer {
         approval_gate: &'static str,
     ) -> Self {
         let (queue, mut pending) = mpsc::channel::<Outbound>(capacity);
-        let end = Ending::default();
-        let watch = end.clone();
         #[cfg(test)]
         let prompt_hold = TEST_PROMPT_HOLD.try_with(Arc::clone).ok();
-        let worker = tokio::spawn(end.clone().noting_broken_pipe(async move {
+        let worker = tokio::spawn(async move {
             let mut prompt: Option<Box<GuardedPrompt>> = None;
             loop {
                 let gate = prompt.as_ref().map(|prompt| Arc::clone(&prompt.gate));
@@ -218,12 +212,9 @@ impl Writer {
                     return Ok(());
                 };
                 match frame {
-                    Outbound::Frame(line, flushed, stop) => {
+                    Outbound::Frame(line, flushed) => {
                         output.write_all(&line).await?;
                         output.flush().await?;
-                        if stop {
-                            watch.stop_written();
-                        }
                         #[cfg(debug_assertions)]
                         crate::base::hooks::written_frame(&line);
                         // On Unix the flush never yields and the runtime has
@@ -270,23 +261,15 @@ impl Writer {
                     }
                 }
             }
-        }));
+        });
         Self {
             queue,
             worker: Some(worker),
-            end,
         }
     }
 
     fn enqueue(&self, message: Value, flushed: Option<oneshot::Sender<()>>) -> io::Result<()> {
-        let stop = self.end.is_stop_of_close(&message);
-        self.queue(Outbound::Frame(encode(message)?, flushed, stop))
-    }
-
-    /// Tell the session of `events` about the stops of its close that reach the CLI.
-    pub(crate) fn watching_stops(self, events: &ProviderEvents) -> Self {
-        self.end.watch(events);
-        self
+        self.queue(Outbound::Frame(encode(message)?, flushed))
     }
 
     fn queue(&self, frame: Outbound) -> io::Result<()> {
@@ -294,19 +277,19 @@ impl Writer {
             mpsc::error::TrySendError::Full(_) => {
                 io::Error::new(io::ErrorKind::WouldBlock, "Provider write queue is full")
             }
-            mpsc::error::TrySendError::Closed(_) => self.end.closed(),
+            mpsc::error::TrySendError::Closed(_) => writer_closed(),
         })
     }
 
     pub(crate) async fn failure(&mut self) -> io::Error {
         let Some(worker) = &mut self.worker else {
-            return self.end.closed();
+            return writer_closed();
         };
         let outcome = worker.await;
         self.worker = None;
         match outcome {
             Ok(Err(error)) => error,
-            _ => self.end.closed(),
+            _ => writer_closed(),
         }
     }
 
@@ -499,10 +482,7 @@ async fn write_approval(
     let mut end = 0;
     #[cfg(windows)]
     let mut cancelled = false;
-    // Only a pipe the system reports as broken may look like one to the session.
-    let mut piped = false;
-    let mut lost = |error: Option<io::Error>| {
-        piped |= error.is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe);
+    let failed = || {
         Failure::new(
             "provider_error",
             format!("The {provider} approval reply could not be written."),
@@ -521,13 +501,13 @@ async fn write_approval(
                         }
                         // Mio reports the completion status on the next write.
                         // A zero-byte probe observes it after CancelIoEx as well.
-                        ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|error| lost(Some(error)))?;
+                        ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|_| failed())?;
                     }
                     #[cfg(unix)]
                     if cancel {
                         return Poll::Ready(Err(Failure::timeout()));
                     }
-                    return Pin::new(&mut *output).poll_flush(cx).map_err(|error| lost(Some(error)));
+                    return Pin::new(&mut *output).poll_flush(cx).map_err(|_| failed());
                 }
                 ApprovalWrite::Abandon => {
                     return Poll::Ready(if offset == 0 {
@@ -535,25 +515,24 @@ async fn write_approval(
                     } else {
                         #[cfg(windows)]
                         output.abandon_write();
-                        Err(lost(None))
+                        Err(failed())
                     });
                 }
             };
             if decision != reply.decision {
                 if offset != 0 {
-                    return Poll::Ready(Err(lost(None)));
+                    return Poll::Ready(Err(failed()));
                 }
-                let frame = encode_reply(reply).ok_or_else(|| lost(None))?;
-                line = encode(frame).map_err(|error| lost(Some(error)))?;
+                line = encode(encode_reply(reply).ok_or_else(failed)?).map_err(|_| failed())?;
                 // On Windows make the closing brace a one-byte write. A
                 // cancelled short write must leave invalid JSON even at EOF.
                 end = line.len() - usize::from(cfg!(windows));
                 decision.clone_from(&reply.decision);
             }
-            poll_frame(output, cx, &line, &mut offset, end).map_err(|error| lost(Some(error)))
+            poll_frame(output, cx, &line, &mut offset, end).map_err(|_| failed())
         })
         .await
-        .map_err(|_| closed_writer(piped))?;
+        .map_err(|_| writer_closed())?;
     #[cfg(windows)]
     if offset != 0 {
         // A CLI can read a final unterminated line at EOF. Delimit the committed
@@ -573,6 +552,10 @@ impl Drop for Writer {
             worker.abort();
         }
     }
+}
+
+fn writer_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "Provider writer closed")
 }
 
 /// Keep control alive after a provider failure until the session driver drains.

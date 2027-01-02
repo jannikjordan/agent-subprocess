@@ -76,11 +76,6 @@ pub(super) fn control_timeout() -> Failure {
 }
 
 pub(super) fn exchange_failure(stage: &'static str, error: ExchangeError) -> Failure {
-    let ended = match &error {
-        ExchangeError::Write(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
-        ExchangeError::Eof => true,
-        _ => false,
-    };
     let (code, problem) = match error {
         ExchangeError::Timeout => ("timeout", "timed out"),
         ExchangeError::Read(rpc::ReadError::Io(..)) => ("provider_error", "could not read stdout"),
@@ -101,7 +96,7 @@ pub(super) fn exchange_failure(stage: &'static str, error: ExchangeError) -> Fai
         }
         ExchangeError::UnexpectedResponse => ("protocol_error", "returned an unexpected response"),
     };
-    Failure::new(code, format!("Codex App Server {stage} {problem}.")).ended(ended)
+    Failure::new(code, format!("Codex App Server {stage} {problem}."))
 }
 
 pub(in crate::providers::codex_app_server) fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
@@ -119,65 +114,4 @@ pub(in crate::providers::codex_app_server) fn remote_failure(error: &RemoteError
         .and_then(|id| missing_session_failure(Provider::Codex, &error.message, id))
         .or_else(|| crate::providers::recognized_error(&error.message))
         .unwrap_or_else(|| Failure::new("provider_error", "Codex rejected an App Server request."))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::{ProviderEvent, ProviderEvents};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    /// The same for Codex as for Claude: a CLI that takes the stop of a close and
-    /// exits ends its connection, whichever side the core sees first.
-    #[tokio::test]
-    async fn a_cli_that_goes_at_a_stop_of_the_close_ends_its_connection_either_way() {
-        // A close has begun, the stop reaches the CLI, what is seen first, and the mark.
-        for (close, stop_taken, seen, ended) in [
-            (true, true, "write", true),
-            (true, true, "end", true),
-            (true, true, "broken line", false),
-            (false, true, "end", false),
-            (true, false, "write", false),
-            (true, false, "end", false),
-        ] {
-            let (events, mut received) = ProviderEvents::for_test();
-            let (input, peer) = tokio::io::duplex(8192);
-            let (mut stdout, output) = tokio::io::duplex(64);
-            let mut writer = rpc::Writer::new(input).watching_stops(&events);
-            let mut reader = rpc::Reader::new(BufReader::new(output));
-            let mut peer = Some(BufReader::new(peer).lines());
-            if close {
-                events.begin_close_for_test();
-            }
-            if !stop_taken {
-                peer = None;
-            }
-            writer.request("turn/interrupt", serde_json::json!({})).unwrap();
-            if let Some(peer) = &mut peer {
-                // The line arrives only once the stop is written.
-                assert!(peer.next_line().await.unwrap().unwrap().contains("turn/interrupt"));
-            }
-            match seen {
-                "write" => {
-                    drop(peer);
-                    let _ = writer.request("turn/interrupt", serde_json::json!({}));
-                }
-                "end" => drop(stdout),
-                _ => {
-                    stdout.write_all(b"{").await.unwrap();
-                    drop(stdout);
-                }
-            }
-            let frame = rpc::receive_raw(&mut reader, &mut writer).await;
-            let Err(error) = frame.and_then(|frame| frame.ok_or(ExchangeError::Eof)) else {
-                panic!("{close} {stop_taken} {seen}: a message arrived");
-            };
-            let failure = exchange_failure("session", error);
-            events.send(ProviderEvent::Failed(failure)).await.unwrap();
-            assert!(
-                matches!(received.try_recv(), Ok(ProviderEvent::Failed(error)) if error.connection_ended() == ended),
-                "{close} {stop_taken} {seen}",
-            );
-        }
-    }
 }

@@ -569,7 +569,7 @@ async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal()
                 .await
                 .unwrap()
                 .kind(),
-            io::ErrorKind::Other
+            io::ErrorKind::BrokenPipe
         );
         let Some(ProviderEvent::ApprovalDispatched(id, outcome)) = rx.try_recv().ok() else {
             panic!("expected an approval dispatch receipt");
@@ -646,7 +646,7 @@ async fn windows_revokes_turn_start_on_a_quota_full_pipe() {
                     .await
                     .unwrap()
                     .kind(),
-                io::ErrorKind::Other
+                io::ErrorKind::BrokenPipe
             );
             let mut bytes = Vec::new();
             let _ = peer.read_to_end(&mut bytes);
@@ -801,7 +801,7 @@ async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
                 .await
                 .unwrap()
                 .kind(),
-            io::ErrorKind::Other
+            io::ErrorKind::BrokenPipe
         );
     }
 }

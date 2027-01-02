@@ -21,8 +21,6 @@ pub struct Failure {
     defect: bool,
     /// The refusal holds for every CLI of the account, whichever is tried.
     account_wide: bool,
-    /// The CLI's connection ended: its input was closed or its output was over.
-    connection_ended: bool,
 }
 
 impl Failure {
@@ -36,24 +34,7 @@ impl Failure {
             contradiction: false,
             defect: false,
             account_wide: false,
-            connection_ended: false,
         }
-    }
-
-    /// Mark the failure of a write by its kind: a broken pipe ends the connection.
-    pub(crate) fn from_write(mut self, kind: io::ErrorKind) -> Self {
-        self.connection_ended = kind == io::ErrorKind::BrokenPipe;
-        self
-    }
-
-    /// Mark or unmark that the CLI's connection ended, as by the end of its output.
-    pub(crate) fn ended(mut self, ended: bool) -> Self {
-        self.connection_ended = ended;
-        self
-    }
-
-    pub(crate) fn connection_ended(&self) -> bool {
-        self.connection_ended
     }
 
     pub(crate) fn contradicting(mut self) -> Self {
@@ -281,7 +262,7 @@ pub fn os_failure(error: &io::Error) -> Failure {
     match error.kind() {
         io::ErrorKind::NotFound => Failure::cli_missing(),
         io::ErrorKind::PermissionDenied => Failure::permission_denied(),
-        _ => Failure::provider_unrunnable().from_write(error.kind()),
+        _ => Failure::provider_unrunnable(),
     }
 }
 

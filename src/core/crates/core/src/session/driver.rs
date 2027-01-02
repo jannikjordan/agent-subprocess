@@ -55,8 +55,6 @@ pub(super) struct Session<'a> {
     pub(super) stop: &'a Stop,
     pub(super) input_closing: bool,
     pub(super) input_closed: bool,
-    /// The CLI went at a stop that close sent, so there is nothing left to drain.
-    pub(super) cli_left: bool,
     pub(super) interrupt_ack: bool,
     pub(super) buffered_at_drain: usize,
     pub(super) staged_provider_event: Option<ProviderEvent>,
@@ -122,7 +120,6 @@ impl<'a> Session<'a> {
             stop,
             input_closing: false,
             input_closed: false,
-            cli_left: false,
             interrupt_ack: false,
             buffered_at_drain: 0,
             staged_provider_event: None,
@@ -217,7 +214,7 @@ impl<'a> Session<'a> {
                 );
             }
             outcome = outcome.and(polled);
-            if events.is_closed() && events.is_empty() || self.cli_left {
+            if events.is_closed() && events.is_empty() {
                 break;
             }
             if self.turns().any(|turn| turn.end.is_none()) && self.interrupt.is_none()
@@ -244,7 +241,7 @@ impl<'a> Session<'a> {
             }
         }
         let state = self.gate.lock().unwrap();
-        if !state.connected && !state.input_closed && !self.cli_left {
+        if !state.connected && !state.input_closed {
             return outcome.and(Err(provider_exit()));
         }
         outcome

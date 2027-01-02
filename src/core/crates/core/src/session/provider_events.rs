@@ -65,15 +65,6 @@ impl<'a> Session<'a> {
                 self.acknowledge_interrupt(stop)
             }
             ProviderEvent::InputClosed => self.input_closed = true,
-            // A CLI may exit at a stop our close sent. Whether the next write or the
-            // end of its output shows that, the app wanted it gone: that is a close.
-            ProviderEvent::Failed(error) if error.connection_ended() && self.mode.one_turn().is_none() => {
-                // A reply still running ends as it would without the close.
-                if self.turns().any(|turn| turn.end.is_none()) {
-                    self.end_turns("failed", &error);
-                }
-                self.cli_left = true;
-            }
             // Drain keeps its earlier error when shutdown itself fails.
             ProviderEvent::RunCloseFailed(error) => return Err(error),
             ProviderEvent::Failed(error) => return Err(self.provider_failed(error, stop)),

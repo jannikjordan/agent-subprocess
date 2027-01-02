@@ -87,12 +87,6 @@ impl ProviderEvents {
         Self::for_test_with_store(Store::new(Provider::Claude, None))
     }
 
-    /// A close that nothing failed before has begun.
-    #[cfg(test)]
-    pub(crate) fn begin_close_for_test(&self) {
-        self.gate.lock().unwrap().graceful_close_deadline = Some(Instant::now());
-    }
-
     #[cfg(test)]
     pub(crate) fn for_test_with_store(store: Store) -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
@@ -171,12 +165,6 @@ impl ProviderEvents {
     }
 
     async fn deliver(&self, mut event: ProviderEvent) -> Result<bool> {
-        // A connection that ends counts only after a stop this close wrote: judged
-        // here, where the adapter saw the end, not when the driver reads it.
-        if let ProviderEvent::Failed(error) = &mut event {
-            let stopped = self.gate.lock().unwrap().close_stop_written;
-            *error = error.clone().ended(error.connection_ended() && stopped);
-        }
         if let ProviderEvent::Failed(error) | ProviderEvent::RunCloseFailed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);

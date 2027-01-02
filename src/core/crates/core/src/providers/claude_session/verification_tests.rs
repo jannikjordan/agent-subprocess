@@ -1049,58 +1049,6 @@ async fn a_failure_ends_the_grants_before_anything_is_awaited() {
     assert!(events.grants_stopped(1));
 }
 
-/// A CLI that takes the stop of a close and exits: the next write or the end of
-/// its output shows that, and both say the same.
-#[tokio::test]
-async fn a_cli_that_goes_at_a_stop_of_the_close_ends_its_connection_either_way() {
-    // A close has begun, the stop reaches the CLI, what is seen first, and the mark.
-    for (close, stop_taken, seen, ended) in [
-        (true, true, "write", true),
-        (true, true, "end", true),
-        (true, true, "broken line", false),
-        (false, true, "end", false),
-        (true, false, "write", false),
-        (true, false, "end", false),
-    ] {
-        let mut settings = settings();
-        settings.configured = None;
-        let store = Store::new(Provider::Claude, None);
-        let (events, mut received) = ProviderEvents::for_test();
-        let (input, peer) = tokio::io::duplex(8192);
-        let (mut stdout, output) = tokio::io::duplex(64);
-        let mut connection = Connection::new(&settings, &events, &store, false, input, Box::new(output));
-        let mut peer = Some(tokio::io::BufReader::new(peer).lines());
-        if close {
-            events.begin_close_for_test();
-        }
-        if !stop_taken {
-            peer = None;
-        }
-        connection.send(codec::control("stop", "interrupt")).unwrap();
-        if let Some(peer) = &mut peer {
-            // The line arrives only once the stop is written.
-            assert!(peer.next_line().await.unwrap().unwrap().contains("interrupt"));
-        }
-        match seen {
-            "write" => {
-                drop(peer);
-                let _ = connection.send(codec::control("late", "interrupt"));
-            }
-            "end" => drop(stdout),
-            _ => {
-                stdout.write_all(b"{").await.unwrap();
-                drop(stdout);
-            }
-        }
-        let error = connection.read().await.unwrap_err();
-        events.send(ProviderEvent::Failed(error.into_failure())).await.unwrap();
-        assert!(
-            matches!(received.try_recv(), Ok(ProviderEvent::Failed(error)) if error.connection_ended() == ended),
-            "{close} {stop_taken} {seen}",
-        );
-    }
-}
-
 #[tokio::test]
 async fn a_configured_run_follows_no_reset() {
     let settings = settings();
