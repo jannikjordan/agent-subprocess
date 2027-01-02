@@ -6,9 +6,10 @@
 
 use super::{Claim, Store, claim_directory_in, namespace_paths, session_key, sha256};
 use crate::base::failure::Failure;
-use crate::rules::local_only::{Profile, refused};
+use crate::rules::local_only::{Operation, Profile, Route, check, refused};
 use crate::system::platform::{self, Identity};
 use crate::providers::Provider;
+use crate::system::policy::{LocalOnly, Source};
 use crate::system::process::{Stop, check_deadline};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -201,6 +202,8 @@ impl Store {
     pub(crate) fn recorded_mode(&self, claim: &Claim, workspace: &Path) -> Option<Option<String>> {
         let directory = self.claim_directory().ok()?;
         let bytes = match read(&directory.join(&claim.entry)) {
+            // One that a removal emptied is none.
+            Ok(bytes) if bytes == RETRACTED => return None,
             Ok(bytes) => bytes,
             Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => {
                 return None;
@@ -212,8 +215,7 @@ impl Store {
             let identity = Identity::of(workspace).ok()?;
             let chat = self.chat((identity.0, identity.1), workspace, found.mode.clone());
             let (_, expected) = chat.entry(&claim.id).ok()?;
-            let known = Profile::parse(&found.mode) != Profile::Unlisted;
-            (known && found == expected).then_some(found.mode)
+            (admitted(self.provider, &found.mode) && found == expected).then_some(found.mode)
         };
         Some(valid())
     }
@@ -281,6 +283,12 @@ fn left(text: &'static str) -> Failure {
 }
 
 /// How a record names a workspace path.
+/// Whether a run of the mode can have kept a chat under the permissions `mode`.
+pub(super) fn admitted(provider: Provider, mode: &str) -> bool {
+    let route = Route { profile: Profile::parse(mode), ..Route::default() };
+    check(LocalOnly::On(Source::Client), provider, Operation::Run(route)).is_ok()
+}
+
 pub(super) fn path_hash(path: &Path) -> String {
     sha256::hex(path.as_os_str().as_encoded_bytes().to_vec())
 }

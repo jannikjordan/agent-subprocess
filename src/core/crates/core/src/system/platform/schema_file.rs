@@ -4,7 +4,7 @@
 //! or refused cleanup can leave private residue. Cleanup diagnostics contain
 //! fixed text. The process account and host administrators are trusted.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod group;
 #[cfg(unix)]
 #[path = "schema_file/unix.rs"]
@@ -75,6 +75,8 @@ pub(crate) fn verify_owned(root: &Path, relative: &Path, private_group: bool) ->
     let namespace = Namespace::new()?;
     let mut parts = relative.components().peekable();
     let mut handle = os::open_pinned_root(root)?;
+    // The folder lies on a local filesystem that keeps owners and modes.
+    os::verify_mount(&handle, Access::Ancestor)?;
     let filesystem = os::verify_owned(&namespace, &handle, Kind::Directory, private_group)?;
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {

@@ -114,8 +114,12 @@ pub(super) fn verify_owned(
     let (filesystem, _) = identity(file, kind)?;
     let info = file.metadata()?;
     let group_writes = info.mode() & 0o020 != 0;
-    let shared = group_writes && !(private_group && super::group::is_private(info.gid()));
-    if info.uid() != namespace.0 || info.mode() & 0o002 != 0 || shared {
+    #[cfg(target_os = "linux")]
+    let tolerated = private_group && super::group::tolerates(file, info.gid());
+    // Elsewhere the members of a group cannot be told from local files.
+    #[cfg(not(target_os = "linux"))]
+    let tolerated = private_group && false;
+    if info.uid() != namespace.0 || info.mode() & 0o002 != 0 || group_writes && !tolerated {
         return Err(refused());
     }
     #[cfg(target_os = "macos")]

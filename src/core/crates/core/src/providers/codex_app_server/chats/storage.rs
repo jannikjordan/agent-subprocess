@@ -14,7 +14,7 @@ use tokio::time::Instant;
 const NAMES: [&str; 2] = ["sessions", "archived_sessions"];
 /// Deeper than Codex's year, month and day folders.
 const DEPTH: usize = 8;
-const UNTRUSTED: &str = "The session folders, chat files or databases of the Codex account folder are not ones the library can vouch for: each must be a plain file or folder of this account that no other account can write, and a link is taken only at sessions and archived_sessions themselves. Where group write is the cause, take it away from the sessions folder.";
+const UNTRUSTED: &str = "The session folders, chat files or databases of the Codex account folder are not ones the library can vouch for: each must be a plain file or folder of this account that no other account can write, and a link is taken only at sessions and archived_sessions themselves. Where group write is the cause, take it away from these folders.";
 
 /// One folder of chats as it was found.
 #[derive(PartialEq)]
@@ -27,7 +27,8 @@ struct Root {
 
 pub(super) struct Folders<'a> {
     home: PathBuf,
-    databases: PathBuf,
+    /// The database folder as configured, and where it pointed.
+    databases: (PathBuf, PathBuf),
     /// None where the folder does not exist.
     roots: [Option<Root>; 2],
     until: (&'a Stop, Instant),
@@ -41,6 +42,8 @@ impl<'a> Folders<'a> {
     /// Check the chat folders of the resolved account folder and the databases.
     pub(super) fn check(home: &Path, databases: Option<PathBuf>, until: (&'a Stop, Instant)) -> Outcome<Self> {
         let databases = databases.unwrap_or_else(|| home.to_owned());
+        let resolved = platform::resolve(&databases).map_err(|_| untrusted())?;
+        let databases = (databases, resolved);
         let roots = [look(home, NAMES[0])?, look(home, NAMES[1])?];
         let folders = Self { home: home.to_owned(), databases, roots, until };
         folders.check_databases()?;
@@ -71,12 +74,20 @@ impl<'a> Folders<'a> {
         self.check_databases()
     }
 
+    /// The database folder and every database in it are own and unshared, and
+    /// the configured path still points to that folder.
     fn check_databases(&self) -> Result<(), Failure> {
-        let entries = std::fs::read_dir(&self.databases).map_err(|_| open_outcome())?;
+        let (configured, folder) = &self.databases;
+        let same = platform::resolve(configured).is_ok_and(|now| now == *folder);
+        if !same || schema_file::verify_owned(folder, Path::new(""), false).is_err() {
+            return Err(untrusted());
+        }
+        let entries = std::fs::read_dir(folder).map_err(|_| open_outcome())?;
         for entry in entries {
+            self.due()?;
             let name = entry.map_err(|_| open_outcome())?.file_name();
             if name.to_string_lossy().contains(".sqlite") {
-                schema_file::verify_owned(&self.databases, Path::new(&name), false).map_err(|_| untrusted())?;
+                schema_file::verify_owned(folder, Path::new(&name), false).map_err(|_| untrusted())?;
             }
         }
         Ok(())

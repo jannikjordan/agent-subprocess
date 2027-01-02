@@ -36,9 +36,12 @@ pub(super) fn verify_sqlite_home(
     } else {
         return Ok(None);
     };
-    let resolved = platform::resolve(&path).ok().filter(|_| path.is_absolute());
-    let inside = resolved.filter(|path| path.starts_with(codex_home) && path.is_dir());
-    inside.map(Some).ok_or_else(refused)
+    let inside = platform::resolve(&path).is_ok_and(|path| path.starts_with(codex_home) && path.is_dir());
+    if !path.is_absolute() || !inside {
+        return Err(refused());
+    }
+    // The configured path, so that a later check resolves it again.
+    Ok(Some(path))
 }
 
 fn environment_path(

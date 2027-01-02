@@ -112,7 +112,11 @@ impl Target {
 
     /// Record the delete of `chats` before anything is asked, and take the
     /// entry of "local calls only" away so that nothing resumes the chat.
-    pub(crate) fn record(&mut self, chats: &[String]) -> std::result::Result<(), Failure> {
+    pub(crate) fn record(
+        &mut self,
+        chats: &[String],
+        due: impl Fn() -> std::result::Result<(), Failure>,
+    ) -> std::result::Result<(), Failure> {
         let fresh = self.marker.is_none();
         let mode = match &self.marker {
             Some(marker) => marker.mode.clone(),
@@ -123,7 +127,14 @@ impl Target {
         let written = self
             .held
             .iter()
-            .try_for_each(|claim| self.store.write_marker(claim, &marker))
+            .try_for_each(|claim| {
+                due()?;
+                // A record that already agrees is not written again.
+                if self.store.marker(claim, &self.id, &self.workspace)?.as_ref() == Some(&marker) {
+                    return Ok(());
+                }
+                self.store.write_marker(claim, &marker)
+            })
             .and_then(|()| self.held.first().map_or(Ok(()), |root| self.store.forget(root)));
         if written.is_err() && fresh {
             self.withdraw()?;
@@ -292,7 +303,7 @@ async fn on_codex(request: &Request, target: &mut Target, stop: &Stop, deadline:
         cwd,
         stop,
         deadline,
-        (&mut detected, target.local_only),
+        (&mut detected, target.local_only, "deleting or archiving a chat"),
         async |mut installation, _| {
             installation.check(&[&launch]).await?;
             if !installation.compatible() {

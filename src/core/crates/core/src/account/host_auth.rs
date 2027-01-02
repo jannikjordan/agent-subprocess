@@ -377,7 +377,7 @@ pub(crate) async fn select<'a, T>(
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
-    (detected, local_only): (&mut Detection, LocalOnly),
+    (detected, local_only, feature): (&mut Detection, LocalOnly, &str),
     mut qualify: impl AsyncFnMut(Installation<'a>, Instant) -> Result<T>,
 ) -> Result<T> {
     let platform = operation::check_platform()?;
@@ -424,7 +424,7 @@ pub(crate) async fn select<'a, T>(
                 HelpCache::default(),
             )
             .local_only(local_only);
-            let (version, failure) = installation.auth_version(minimum(provider)).await?;
+            let (version, failure) = installation.auth_version(minimum(provider), feature).await?;
             facts.version = version;
             if let Some(failure) = failure {
                 return Err(failure.into());
@@ -549,7 +549,7 @@ mod tests {
             root.path(),
             &stop,
             Instant::now() + Duration::from_secs(8),
-            (&mut detected, local_only),
+            (&mut detected, local_only, "host authentication"),
             async |_, _| Ok(()),
         );
         let search = operation::TEST_DISCOVERY_CANDIDATES.scope(candidates, search);

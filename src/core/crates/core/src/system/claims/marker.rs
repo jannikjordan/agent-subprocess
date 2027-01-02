@@ -2,7 +2,7 @@
 //! claims: one file per chat of the set, each with the same content. As long as
 //! a chat has one, no route writes to it; only a repeated delete finishes it.
 
-use super::entry::path_hash;
+use super::entry::{admitted, path_hash};
 use super::{Claim, Namespace, Store};
 use crate::base::failure::Failure;
 use crate::providers::is_session_id;
@@ -72,7 +72,8 @@ impl Store {
 
     /// The record on the chat whose claim is held, for a delete of `root`. A
     /// record that cannot be read or is of something else stops the call and is
-    /// never passed over.
+    /// never passed over. The one of a former root that lists `root` does not
+    /// stand in the way of its own delete and counts as none.
     pub(crate) fn marker(&self, claim: &Claim, root: &str, workspace: &Path) -> Result<Option<Marker>, Failure> {
         let path = self.marker_path(claim)?;
         match std::fs::symlink_metadata(&path) {
@@ -81,12 +82,20 @@ impl Store {
         }
         let read = || -> io::Result<Marker> {
             let mut bytes = Vec::new();
-            Namespace::new()?.open_record(&path)?.take(MAX_MARKER_BYTES).read_to_end(&mut bytes)?;
+            Namespace::new()?.open_record(&path)?.take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_MARKER_BYTES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             Ok(serde_json::from_slice(&bytes)?)
         };
         let found = read().map_err(|_| unusable(&path))?;
         if found.root != root {
-            return Err(Failure::new("session_busy", PART_OF));
+            let former = found.chats.iter().any(|chat| chat == root);
+            return if former { Ok(None) } else { Err(Failure::new("session_busy", PART_OF)) };
+        }
+        let mode = found.mode.as_deref();
+        if mode.is_some_and(|mode| !admitted(self.provider, mode)) {
+            return Err(unusable(&path));
         }
         let expected = self.marker_of(root, workspace, &found.chats, found.mode.clone())?;
         let chats: BTreeSet<&str> = found.chats.iter().map(String::as_str).filter(|id| is_session_id(id)).collect();
