@@ -1050,8 +1050,9 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 (gate / "resume").touch()
                 await self.terminal(events, "failed")
                 await reply
-        self.assertNotIn({"decision": "accept"}, [
-            entry["received"].get("result") for entry in observations(self.root) if "received" in entry])
+        answers = {entry["received"]["id"]: entry["received"]["result"]
+                   for entry in observations(self.root) if "result" in entry.get("received", {})}
+        self.assertEqual(answers, {100: {"decision": "decline"}, 101: {"decision": "decline"}})
 
     async def held_send(self, *steps):
         """A Codex chat whose second send waits at its store check while
