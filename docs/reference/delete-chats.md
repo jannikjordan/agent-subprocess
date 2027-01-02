@@ -81,9 +81,10 @@ folder and call `delete_chat` again.
   there is gone for every account that shares it.
 - Each chat file, its folders and the databases have to be plain files and folders of your own that no
   other account can write. Any other link below the two folders is refused.
-- On Linux the account folder, the databases and the chat folders and files may be group-writable for
-  your own private group, as a umask of 002 leaves them. The group and your account have to be in `/etc/group` and `/etc/passwd`, and the
-  entry may have no access list.
+- On Linux your own private group may write the account folder, the databases and the chats, as a
+  umask of 002 leaves them.
+- That holds only where `/etc/group` and `/etc/passwd` name the group and your account, and the entry
+  has no access list.
 - Otherwise, and always on macOS, take group write away: `chmod -R g-w` on the `sessions` folder.
 - A folder mounted again inside the same file system is not noticed. Only an administrator can do that.
 - These checks run right before each request. A program of your own account that swaps files in that
