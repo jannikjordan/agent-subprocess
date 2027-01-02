@@ -22,6 +22,7 @@ from pathlib import Path
 # The help format is shared with the release scripts.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import package  # noqa: E402
+import process_tree  # noqa: E402
 
 SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[2]
@@ -111,20 +112,20 @@ def discover(root: Path, suite: str) -> dict[str, dict]:
 def run_tree(command: list[str], root: Path, log, timeout: float) -> int | None:
     """Run `command` and end what it leaves behind; None when it passed `timeout`."""
     if os.name == "nt":
-        options = {"creationflags": package.CREATE_SUSPENDED}
+        options = {"creationflags": process_tree.CREATE_SUSPENDED}
     else:
         options = {"start_new_session": True}
     process = subprocess.Popen(
         command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **options
     )
-    kill = package.windows_job(process) if os.name == "nt" else lambda: package.group_kill(process)
+    kill = process_tree.windows_job(process) if os.name == "nt" else lambda: process_tree.group_kill(process)
     try:
-        ended = package.await_exit(process, timeout)
+        ended = process_tree.await_exit(process, timeout)
     finally:
         try:
             kill()
         finally:
-            package.reap(process)
+            process_tree.reap(process)
     return process.returncode if ended else None
 
 

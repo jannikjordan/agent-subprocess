@@ -28,14 +28,21 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "release" / "package.
 SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
 package = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package)
-import process_tree  # noqa: E402  (on the path once package.py ran)
+# Import helpers from their defining modules after loading the entry point.
+import argument_gate  # noqa: E402
+import asset_catalog  # noqa: E402
+import binary_checks  # noqa: E402
+import install_checks  # noqa: E402
+import package_smoke  # noqa: E402
+import process_tree  # noqa: E402
+import wheel_build  # noqa: E402
 # The SDK test helpers locate (or build) the debug core and the fake CLI.
 sys.path.insert(0, str(SCRIPT.parents[2] / "tests" / "sdks" / "python"))
 import _binaries  # noqa: E402
 from _scenarios import workspace_directory  # noqa: E402
 
 INFO = "agent_subprocess-0.3.0.dist-info"
-DECLARED_FEATURES = package.supported_features("python")
+DECLARED_FEATURES = package_smoke.supported_features("python")
 # What `launch` returns for a wheel whose core advertises Python's features.
 LAUNCHED = (Path("core"), {"features": sorted(DECLARED_FEATURES)})
 NEWER_FEATURES = DECLARED_FEATURES | {"test_extra_feature"}
@@ -88,10 +95,10 @@ class PackageTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         # CI exports the debug core as an override, which the smoke refuses.
-        environment = patch.dict(package.os.environ)
+        environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        self.core_override = package.os.environ.pop(package.CORE_PATH_VARIABLE, None)
+        self.core_override = os.environ.pop(install_checks.CORE_PATH_VARIABLE, None)
 
     def write(self, name: str, data: bytes) -> Path:
         path = self.root / name
@@ -107,7 +114,7 @@ class PackageTest(unittest.TestCase):
         }
         for triple, data in cases.items():
             with self.subTest(triple=triple):
-                package.check_core(triple, self.write("core", data))
+                binary_checks.check_core(triple, self.write("core", data))
 
     def test_check_core_rejects_wrong_or_unsafe_binaries(self):
         cases = (
@@ -123,7 +130,7 @@ class PackageTest(unittest.TestCase):
         for triple, data, message in cases:
             with self.subTest(triple=triple, message=message):
                 with self.assertRaisesRegex(ValueError, message):
-                    package.check_core(triple, self.write("core", data))
+                    binary_checks.check_core(triple, self.write("core", data))
 
     def test_platform_wheel_carries_an_executable_core_and_valid_record(self):
         pure = self.root / "agent_subprocess-0.3.0-py3-none-any.whl"
@@ -134,8 +141,8 @@ class PackageTest(unittest.TestCase):
         core = self.write("agent-subprocess-core", b"core")
         out = self.root / "out"
         out.mkdir()
-        spec = package.TARGETS["x86_64-unknown-linux-musl"]
-        built = package.platform_wheel(pure, spec, core, out)
+        spec = asset_catalog.TARGETS["x86_64-unknown-linux-musl"]
+        built = wheel_build.platform_wheel(pure, spec, core, out)
         self.assertEqual(
             built.name,
             "agent_subprocess-0.3.0-py3-none-manylinux_2_17_x86_64."
@@ -160,8 +167,8 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(int(size), len(data))
 
     def test_relative_output_paths_survive_the_build_directory(self):
-        with patch.object(package.subprocess, "check_output", return_value="x.tar.gz\n") as run:
-            built = package.setuptools_build("build_sdist", Path("dist"))
+        with patch.object(subprocess, "check_output", return_value="x.tar.gz\n") as run:
+            built = wheel_build.setuptools_build("build_sdist", Path("dist"))
         out = Path("dist").resolve()
         self.assertEqual(run.call_args.args[0][-1], str(out))
         self.assertEqual(built, out / "x.tar.gz")
@@ -172,16 +179,16 @@ class PackageTest(unittest.TestCase):
             info = tarfile.TarInfo("agent_subprocess-0.3.0/tests/test_x.py")
             archive.addfile(info, io.BytesIO(b""))
         with self.assertRaisesRegex(ValueError, "tests/test_x.py"):
-            package.check_sdist(sdist)
+            install_checks.check_sdist(sdist)
 
     def test_release_set_is_five_cores_five_wheels_and_the_sdist(self):
-        names = package.asset_names("1.2.3")
+        names = asset_catalog.asset_names("1.2.3")
         self.assertEqual(len(names), 11)
         self.assertEqual(sum(name.endswith(".whl") for name in names), 5)
-        self.assertEqual(sum(name.startswith(package.CORE) for name in names), 5)
+        self.assertEqual(sum(name.startswith(asset_catalog.CORE) for name in names), 5)
 
     def test_test_binaries_are_never_release_assets(self):
-        for name in package.asset_names("1.2.3"):
+        for name in asset_catalog.asset_names("1.2.3"):
             self.assertNotIn("fake-core", name)
             self.assertNotIn("fake-cli", name)
 
@@ -200,10 +207,10 @@ class PackageTest(unittest.TestCase):
         marker = b"staged-test-binary-7f3c"
         cores, python, out = self.root / "cores", self.root / "python", self.root / "assets"
         for triple, header in headers.items():
-            spec = package.TARGETS[triple]
+            spec = asset_catalog.TARGETS[triple]
             release = self.root / "release" / triple
             release.mkdir(parents=True)
-            (release / spec.executable(package.CORE)).write_bytes(header)
+            (release / spec.executable(asset_catalog.CORE)).write_bytes(header)
             for name in ("fake-cli", "fake-core"):
                 (release / spec.executable(name)).write_bytes(header + marker)
             harness = self.write(f"conformance-{triple}", marker)
@@ -211,32 +218,32 @@ class PackageTest(unittest.TestCase):
                 "reason": "compiler-artifact", "target": {"name": "conformance"},
                 "profile": {"test": True}, "executable": str(harness),
             }).encode())  # fmt: skip
-            with redirect_stdout(io.StringIO()), patch.object(package, "check_argument_gate") as gate:
-                package.stage(triple, release, messages, cores / f"core-{triple}")
-            gate.assert_called_once_with(release / spec.executable(package.CORE), release / spec.executable("fake-cli"))
+            with redirect_stdout(io.StringIO()), patch.object(binary_checks, "check_argument_gate") as gate:
+                binary_checks.stage(triple, release, messages, cores / f"core-{triple}")
+            gate.assert_called_once_with(release / spec.executable(asset_catalog.CORE), release / spec.executable("fake-cli"))
             self.assertTrue((cores / f"core-{triple}" / spec.executable("fake-core")).is_file())
         # Built from a copy, so the checkout gets no build state and none is reused.
         source = self.root / "source"
-        shutil.copytree(package.PYTHON, source, ignore=shutil.ignore_patterns("build", "*.egg-info"))
-        before = sorted(package.PYTHON.rglob("*"))
-        check_output, hooks = package.subprocess.check_output, []
+        shutil.copytree(asset_catalog.PYTHON, source, ignore=shutil.ignore_patterns("build", "*.egg-info"))
+        before = sorted(asset_catalog.PYTHON.rglob("*"))
+        check_output, hooks = subprocess.check_output, []
 
         def build(command, **kwargs):
             hooks.append((command[2].split("print(b.")[1].split("(")[0], Path(kwargs["cwd"])))
             return check_output(command, **kwargs)
 
         with (
-            patch.object(package, "PYTHON", source),
-            patch.object(package.subprocess, "check_output", build),
+            patch.object(wheel_build, "PYTHON", source),
+            patch.object(subprocess, "check_output", build),
             redirect_stdout(io.StringIO()),
         ):
-            package.wheels(cores, python)
-            package.assets(cores, python, out)
+            wheel_build.wheels(cores, python)
+            wheel_build.assets(cores, python, out)
         self.assertEqual(hooks, [("build_sdist", source), ("build_wheel", source)], "a hook ran outside the copy")
-        self.assertEqual(sorted(package.PYTHON.rglob("*")), before, "the build wrote into the checkout")
-        version = package.project_version()
+        self.assertEqual(sorted(asset_catalog.PYTHON.rglob("*")), before, "the build wrote into the checkout")
+        version = asset_catalog.project_version()
         shipped = {path.name for path in out.iterdir()}
-        self.assertEqual(shipped, package.asset_names(version) | {"SHA256SUMS"})
+        self.assertEqual(shipped, asset_catalog.asset_names(version) | {"SHA256SUMS"})
         for path in out.iterdir():
             entries = self.entries(path)
             for name, data in entries:
@@ -290,14 +297,14 @@ class PackageTest(unittest.TestCase):
         for name in ("fake-cli", "fake-core", "conformance"):
             (harness / f"{name}{suffix}").write_bytes(b"")
         if record:
-            (harness / package.RELEASE_SKIPS).write_text("a\n", "utf-8")
+            (harness / package_smoke.RELEASE_SKIPS).write_text("a\n", "utf-8")
         return harness
 
     def test_smoke_refuses_a_harness_without_the_release_skip_record(self):
         harness = self.harness(record=False)
-        with patch.object(package, "launch") as launch, patch.object(package.subprocess, "run") as run:
-            with self.assertRaisesRegex(ValueError, package.RELEASE_SKIPS):
-                package.smoke(harness)
+        with patch.object(package_smoke, "launch") as launch, patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, package_smoke.RELEASE_SKIPS):
+                package_smoke.smoke(harness)
         launch.assert_not_called()
         run.assert_not_called()
 
@@ -305,18 +312,18 @@ class PackageTest(unittest.TestCase):
         """Run the smoke with test runs whose conformance runner did not pass `paths`."""
 
         def run(command, env, **options):
-            self.assertNotIn(package.CORE_PATH_VARIABLE, env)
+            self.assertNotIn(install_checks.CORE_PATH_VARIABLE, env)
             if "unittest" in command and report:
                 Path(env["AGENT_SUBPROCESS_UNPASSED_CASES"]).write_text(
                     "".join(f"{path}\tunpassed\n" for path in paths), "utf-8"
                 )
 
         with (
-            patch.object(package, "launch", return_value=LAUNCHED),
-            patch.object(package.subprocess, "run", side_effect=run) as runs,
+            patch.object(package_smoke, "launch", return_value=LAUNCHED),
+            patch.object(subprocess, "run", side_effect=run) as runs,
             redirect_stdout(io.StringIO()),
         ):
-            package.smoke(harness)
+            package_smoke.smoke(harness)
         return runs
 
     def unpassed(self, **reasons: str) -> Path:
@@ -324,29 +331,29 @@ class PackageTest(unittest.TestCase):
 
     def test_check_unpassed_names_both_sides_of_a_difference(self):
         record = self.write("record", b"a\nb\n")
-        package.check_unpassed("python", self.unpassed(a="unpassed", b="unpassed"), record)
+        package_smoke.check_unpassed("python", self.unpassed(a="unpassed", b="unpassed"), record)
         for reasons, message in (
             ({"a": "unpassed"}, r"only python \[\], only Rust \['b'\]"),
             ({"a": "unpassed", "b": "unpassed", "c": "unpassed"}, r"only python \['c'\], only Rust \[\]"),
             ({"a": "unpassed", "b": "skipped"}, "unexpected line"),
         ):
             with self.subTest(reasons=reasons), self.assertRaisesRegex(ValueError, message):
-                package.check_unpassed("python", self.unpassed(**reasons), record)
+                package_smoke.check_unpassed("python", self.unpassed(**reasons), record)
         with self.assertRaisesRegex(ValueError, "no outcomes"):
-            package.check_unpassed("python", self.root / "missing", record)
+            package_smoke.check_unpassed("python", self.root / "missing", record)
 
     def test_a_release_comparison_admits_no_feature_skip(self):
         record = self.write("record", b"a\n")
         manifest = self.unpassed(a="unpassed", f="feature_skipped")
         with self.assertRaisesRegex(ValueError, r"admits no feature skip.*\['f'\]"):
-            package.check_unpassed("python", manifest, record)
-        with patch.object(package, "feature_skips", return_value={"f"}), redirect_stdout(io.StringIO()):
-            package.check_unpassed("python", manifest, record, pre_feature=True)
+            package_smoke.check_unpassed("python", manifest, record)
+        with patch.object(package_smoke, "feature_skips", return_value={"f"}), redirect_stdout(io.StringIO()):
+            package_smoke.check_unpassed("python", manifest, record, pre_feature=True)
         mismatches = (({"f", "g"}, r"only python \[\], only derived \['g'\]"), (set(), r"only python \['f'\]"))
         for derived, message in mismatches:
-            with self.subTest(derived=derived), patch.object(package, "feature_skips", return_value=derived):
+            with self.subTest(derived=derived), patch.object(package_smoke, "feature_skips", return_value=derived):
                 with self.assertRaisesRegex(ValueError, message):
-                    package.check_unpassed("python", manifest, record, pre_feature=True)
+                    package_smoke.check_unpassed("python", manifest, record, pre_feature=True)
 
     def test_feature_skips_are_derived_from_the_case_files(self):
         root, cases = self.root / "repository", self.root / "repository" / "cases"
@@ -375,46 +382,46 @@ class PackageTest(unittest.TestCase):
         for name, case in files.items():
             (cases / name).parent.mkdir(parents=True, exist_ok=True)
             (cases / f"{name}.json").write_text(json.dumps(case), "utf-8")
-        with patch.object(package, "ROOT", root), patch.object(package, "WIRE_CASES", cases):
-            self.assertEqual(package.rust_only_cases(), {"discover", "frames", "raw_schema"})
-            self.assertEqual(package.feature_skips("python"), {"skipped", "schema"})
+        with patch.object(package_smoke, "ROOT", root), patch.object(package_smoke, "WIRE_CASES", cases):
+            self.assertEqual(package_smoke.rust_only_cases(), {"discover", "frames", "raw_schema"})
+            self.assertEqual(package_smoke.feature_skips("python"), {"skipped", "schema"})
             # A hook or seam case that also requires an unsupported feature stays a release skip.
             # The Rust record also lists a raw seam case, which no SDK runner takes.
             record = self.write("record", b"discovery/release\nframes\nhooked\nraw_schema\nseam\n")
             reasons = {"discovery/release": "unpassed", "hooked": "unpassed", "seam": "unpassed"}
             pre_feature = self.unpassed(**reasons, skipped="feature_skipped", schema="feature_skipped")
             with redirect_stdout(io.StringIO()):
-                package.check_unpassed("python", pre_feature, record, pre_feature=True)
+                package_smoke.check_unpassed("python", pre_feature, record, pre_feature=True)
                 # A strict release comparison accepts the seam cases as release skips.
-                package.check_unpassed("python", self.unpassed(**reasons), record)
+                package_smoke.check_unpassed("python", self.unpassed(**reasons), record)
             # It still rejects a production feature the SDK skips.
             with self.assertRaisesRegex(ValueError, "admits no feature skip"):
-                package.check_unpassed("python", self.unpassed(**reasons, skipped="feature_skipped"), record)
+                package_smoke.check_unpassed("python", self.unpassed(**reasons, skipped="feature_skipped"), record)
 
     def test_windows_release_feature_skips_include_invalid_resumes(self):
-        with patch.dict(package.HOST_TAGS, windows_only=True), patch.object(package, "supported_features", return_value=set()):
-            skipped = package.feature_skips("python")
+        with patch.dict(package_smoke.HOST_TAGS, windows_only=True), patch.object(package_smoke, "supported_features", return_value=set()):
+            skipped = package_smoke.feature_skips("python")
         self.assertIn("errors/resume_id_not_canonical", skipped)
         self.assertIn("errors/codex_resume_missing_cd", skipped)
         self.assertNotIn("argv/codex_resume_prompt_only", skipped)
 
     def test_python_declares_wire_features_only(self):
-        features = json.loads(package.CORE_FEATURES.read_text("utf-8"))
+        features = json.loads(package_smoke.CORE_FEATURES.read_text("utf-8"))
         production = set(features["release"] + features["optional"]) - set(features["debug_only"])
         self.assertLessEqual(DECLARED_FEATURES, production)
 
     def test_feature_skip_accounting_respects_case_evidence_conditions(self):
-        with patch.object(package, "supported_features", return_value=set()):
-            self.assertTrue(package.feature_skips("python"))
-            with patch.object(package, "evidence_allows", return_value=False):
-                self.assertEqual(package.feature_skips("python"), set())
+        with patch.object(package_smoke, "supported_features", return_value=set()):
+            self.assertTrue(package_smoke.feature_skips("python"))
+            with patch.object(package_smoke, "evidence_allows", return_value=False):
+                self.assertEqual(package_smoke.feature_skips("python"), set())
 
     def test_packaged_inventory_covers_codex_interactive(self):
         name = "inventory/signed_in_without_usage"
-        case = json.loads((package.WIRE_CASES / f"{name}.json").read_text("utf-8"))
+        case = json.loads((package_smoke.WIRE_CASES / f"{name}.json").read_text("utf-8"))
         self.assertIn("interactive", case["requires"])
         self.assertIn("interactive", case["expect"]["providers"][0]["features"])
-        self.assertNotIn(name, package.feature_skips("python"))
+        self.assertNotIn(name, package_smoke.feature_skips("python"))
 
     def test_smoke_runs_only_the_wire_cases_through_the_wheel(self):
         runs = self.smoke_reporting(self.harness(record=True), "a")
@@ -423,22 +430,22 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(len(commands), 2, "the conformance cases, then the Rust harness")
 
     def test_declared_features_must_equal_the_core_features(self):
-        package.check_features("python", DECLARED_FEATURES, pre_feature=False)
+        package_smoke.check_features("python", DECLARED_FEATURES, pre_feature=False)
         for advertised in (set(), NEWER_FEATURES):
             with self.subTest(advertised=advertised), self.assertRaisesRegex(ValueError, "the core advertises"):
-                package.check_features("python", advertised, pre_feature=False)
-        package.check_features("python", NEWER_FEATURES, pre_feature=True)
+                package_smoke.check_features("python", advertised, pre_feature=False)
+        package_smoke.check_features("python", NEWER_FEATURES, pre_feature=True)
         with self.assertRaisesRegex(ValueError, "the core advertises"):
-            package.check_features("python", set(), pre_feature=True)
+            package_smoke.check_features("python", set(), pre_feature=True)
 
     def test_smoke_refuses_a_core_with_other_features(self):
         harness = self.harness(record=True)
         with (
-            patch.object(package, "launch", return_value=(Path("core"), {"features": sorted(NEWER_FEATURES)})),
-            patch.object(package.subprocess, "run") as run,
+            patch.object(package_smoke, "launch", return_value=(Path("core"), {"features": sorted(NEWER_FEATURES)})),
+            patch.object(subprocess, "run") as run,
             self.assertRaisesRegex(ValueError, "the core advertises"),
         ):
-            package.smoke(harness)
+            package_smoke.smoke(harness)
         run.assert_not_called()
 
     def run_main(self, *arguments: str) -> tuple[int, str]:
@@ -470,7 +477,7 @@ class PackageTest(unittest.TestCase):
         record = self.write("record", b"hooked\n")
         manifest = self.unpassed(reports="feature_skipped", hooked="unpassed")
         arguments = ("check-unpassed", "--sdk", "python", "--manifest", str(manifest), "--record", str(record))
-        with patch.object(package, "ROOT", root), patch.object(package, "WIRE_CASES", cases):
+        with patch.object(package_smoke, "ROOT", root), patch.object(package_smoke, "WIRE_CASES", cases):
             self.assertEqual(self.run_main(*arguments, "--pre-feature")[0], 0)
             code, stderr = self.run_main(*arguments)
         self.assertEqual(code, 1)
@@ -480,18 +487,18 @@ class PackageTest(unittest.TestCase):
         harness = self.harness(record=True)
         runs = self.smoke_reporting(harness, "a")
         env = runs.call_args.kwargs["env"]
-        record = (harness / package.RELEASE_SKIPS).resolve()
+        record = (harness / package_smoke.RELEASE_SKIPS).resolve()
         self.assertEqual(env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"], str(record))
 
     def test_smoke_passes_pre_feature_through(self):
         harness = self.harness(record=True)
         with (
-            patch.object(package, "check_unpassed") as check,
-            patch.object(package, "launch", return_value=LAUNCHED),
-            patch.object(package.subprocess, "run"),
+            patch.object(package_smoke, "check_unpassed") as check,
+            patch.object(package_smoke, "launch", return_value=LAUNCHED),
+            patch.object(subprocess, "run"),
             redirect_stdout(io.StringIO()),
         ):
-            package.smoke(harness, pre_feature=True)
+            package_smoke.smoke(harness, pre_feature=True)
         self.assertEqual(check.call_args.args[0], "python")
         self.assertIs(check.call_args.args[3], True)
 
@@ -508,14 +515,14 @@ class PackageTest(unittest.TestCase):
 
     def test_smoke_refuses_a_core_override(self):
         harness = self.harness(record=True)
-        override = {package.CORE_PATH_VARIABLE: str(self.root / "other-core")}
+        override = {install_checks.CORE_PATH_VARIABLE: str(self.root / "other-core")}
         with (
-            patch.dict(package.os.environ, override),
-            patch.object(package, "launch") as launch,
-            patch.object(package.subprocess, "run") as run,
+            patch.dict(os.environ, override),
+            patch.object(package_smoke, "launch") as launch,
+            patch.object(subprocess, "run") as run,
         ):
-            with self.assertRaisesRegex(ValueError, package.CORE_PATH_VARIABLE):
-                package.smoke(harness)
+            with self.assertRaisesRegex(ValueError, install_checks.CORE_PATH_VARIABLE):
+                package_smoke.smoke(harness)
         launch.assert_not_called()
         run.assert_not_called()
 
@@ -529,11 +536,11 @@ class PackageTest(unittest.TestCase):
 
         with (
             patch("agent_subprocess._core_path", return_value=Path(sys.executable)),
-            patch.object(package.importlib.metadata, "version", return_value="1.2.3"),
-            patch.object(package.subprocess, "run", fake_core),
+            patch.object(importlib.metadata, "version", return_value="1.2.3"),
+            patch.object(subprocess, "run", fake_core),
             self.assertRaises(subprocess.CalledProcessError) as failure,
         ):
-            package.launch()
+            install_checks.launch()
         self.assertEqual(failure.exception.returncode, 17)
 
     def test_launch_returns_the_core_and_its_hello(self):
@@ -545,11 +552,11 @@ class PackageTest(unittest.TestCase):
 
         with (
             patch("agent_subprocess._core_path", return_value=Path(sys.executable)),
-            patch.object(package.importlib.metadata, "version", return_value="1.2.3"),
-            patch.object(package.subprocess, "run", fake_core),
+            patch.object(importlib.metadata, "version", return_value="1.2.3"),
+            patch.object(subprocess, "run", fake_core),
             redirect_stdout(io.StringIO()),
         ):
-            core, said = package.launch()
+            core, said = install_checks.launch()
         self.assertEqual((core, said["features"]), (Path(sys.executable), ["session"]))
 
     def stand_in_core(self, *steps: dict, directory: Path | None = None, observe: str = "observations.jsonl") -> Path:
@@ -566,16 +573,16 @@ class PackageTest(unittest.TestCase):
             return nullcontext()
 
         def native(command, fake, empty):
-            return command, package.gate_environment(fake.parent, empty, os.environ)
+            return command, argument_gate.gate_environment(fake.parent, empty, os.environ)
 
         # The real Linux staging gate uses static release binaries, while
         # these tests check process handling with the host's debug fixtures.
-        return patch.object(package, "linux_gate_command", side_effect=native)
+        return patch.object(argument_gate, "linux_gate_command", side_effect=native)
 
     def check_argument_gate(self, core, fake):
         """Run the shared argument gate with the test fixtures."""
         with self.native_gate():
-            package.check_argument_gate(core, fake)
+            argument_gate.check_argument_gate(core, fake)
 
     def test_a_reused_output_folder_is_refused_before_anything_is_written(self):
         out = self.root / "out"
@@ -613,7 +620,7 @@ class PackageTest(unittest.TestCase):
         core = self.stand_in_core(*steps, directory=Path(temporary.name))
         started = time.monotonic()
         # The gate's limit includes the start of the core, so this test brings a generous one of its own.
-        with patch.object(package, "ARGUMENT_GATE_SECONDS", 20):
+        with patch.object(argument_gate, "ARGUMENT_GATE_SECONDS", 20):
             with self.assertRaisesRegex(ValueError, "left stdout open"):
                 self.check_argument_gate(core, _binaries.fake_cli())
         self.assertLess(time.monotonic() - started, sleep_seconds, "the gate waited for the descendant")
@@ -622,36 +629,36 @@ class PackageTest(unittest.TestCase):
 
     def test_staging_checks_a_core_from_a_relative_release_directory(self):
         triple = "x86_64-pc-windows-msvc" if os.name == "nt" else "x86_64-unknown-linux-musl"
-        spec = package.target(triple)
+        spec = asset_catalog.target(triple)
         release = self.root / "release"
         release.mkdir()
-        for name in (package.CORE, "fake-cli", "fake-core"):
+        for name in (asset_catalog.CORE, "fake-cli", "fake-core"):
             shutil.copy2(_binaries.fake_cli(), release / spec.executable(name))
         scenario = {"run": {"steps": [{"exit": 2}]}, "observe": "observations.jsonl"}
-        (release / (spec.executable(package.CORE) + ".scenario.json")).write_text(json.dumps(scenario), "utf-8")
+        (release / (spec.executable(asset_catalog.CORE) + ".scenario.json")).write_text(json.dumps(scenario), "utf-8")
         messages = self.write("messages.json", json.dumps({
             "reason": "compiler-artifact", "target": {"name": "conformance"},
             "profile": {"test": True}, "executable": str(_binaries.fake_cli()),
         }).encode())  # fmt: skip
         with (
             chdir(self.root),
-            patch.object(package, "check_core"),
-            patch.object(package, "check_static_elf"),
+            patch.object(binary_checks, "check_core"),
+            patch.object(binary_checks, "check_static_elf"),
             self.native_gate(),
             redirect_stdout(io.StringIO()),
         ):
-            package.stage(triple, Path("release"), messages, Path("out"))
-        self.assertTrue((self.root / "out" / spec.executable(package.CORE)).is_file())
+            binary_checks.stage(triple, Path("release"), messages, Path("out"))
+        self.assertTrue((self.root / "out" / spec.executable(asset_catalog.CORE)).is_file())
 
     def test_linux_stage_rejects_a_canary_that_needs_a_dynamic_loader(self):
-        self.write(package.CORE, elf(62, interpreter=False))
+        self.write(asset_catalog.CORE, elf(62, interpreter=False))
         self.write("fake-cli", elf(62, interpreter=True))
         out = self.root / "staged"
         with (
-            patch.object(package, "check_argument_gate") as gate,
+            patch.object(binary_checks, "check_argument_gate") as gate,
             self.assertRaisesRegex(ValueError, "fake-cli is dynamically linked"),
         ):
-            package.stage("x86_64-unknown-linux-musl", self.root, self.root / "messages.json", out)
+            binary_checks.stage("x86_64-unknown-linux-musl", self.root, self.root / "messages.json", out)
         gate.assert_not_called()
         self.assertFalse(out.exists())
 
@@ -665,10 +672,10 @@ class PackageTest(unittest.TestCase):
             except ValueError as error:
                 failures.append(error)
 
-        with patch.object(package, "group_kill"):
+        with patch.object(argument_gate, "group_kill"):
             checker = threading.Thread(target=gate, daemon=True)
             checker.start()
-            checker.join(3 * package.ARGUMENT_GATE_SECONDS + 5)
+            checker.join(3 * argument_gate.ARGUMENT_GATE_SECONDS + 5)
         self.assertFalse(checker.is_alive(), "the gate waited without bound")
         self.assertRegex(str(failures[0]), "got no exit")
 
@@ -685,23 +692,23 @@ class PackageTest(unittest.TestCase):
 
         core = self.stand_in_core({"exit": 2})
         with (
-            patch.object(package.subprocess, "Popen", recorded),
-            patch.object(package, "windows_job" if os.name == "nt" else "group_kill",
+            patch.object(subprocess, "Popen", recorded),
+            patch.object(argument_gate, "windows_job" if os.name == "nt" else "group_kill",
                          (lambda process: refuse) if os.name == "nt" else refuse),
             self.assertRaises(PermissionError),
         ):  # fmt: skip
-            package.run_refused([str(core)], dict(os.environ), self.root)
+            argument_gate.run_refused([str(core)], dict(os.environ), self.root)
         self.assertTrue(started[0].stdin.closed)
         self.assertTrue(started[0].stdout.closed)
 
     def test_argument_gate_ends_the_core_when_waiting_for_it_fails(self):
         failure = OSError(24, "too many open files")
         with (
-            patch.object(package, "await_exit", side_effect=failure),
-            patch.object(package, "reap", wraps=package.reap) as reap,
+            patch.object(argument_gate, "await_exit", side_effect=failure),
+            patch.object(argument_gate, "reap", wraps=process_tree.reap) as reap,
             self.assertRaises(OSError) as raised,
         ):
-            package.run_refused([str(self.stand_in_core({"read_stdin": {}}))], dict(os.environ), self.root)
+            argument_gate.run_refused([str(self.stand_in_core({"read_stdin": {}}))], dict(os.environ), self.root)
         self.assertIs(raised.exception, failure)
         process = reap.call_args.args[0]
         self.assertIsNotNone(process.returncode)
@@ -715,7 +722,7 @@ class PackageTest(unittest.TestCase):
 
     def test_argument_gate_raises_a_failed_stdout_read(self):
         failure = OSError(5, "read failed")
-        with patch.object(package, "count_bytes", side_effect=failure), self.assertRaises(OSError) as raised:
+        with patch.object(argument_gate, "count_bytes", side_effect=failure), self.assertRaises(OSError) as raised:
             self.check_argument_gate(self.stand_in_core({"exit": 2}), _binaries.fake_cli())
         self.assertIs(raised.exception, failure)
 
@@ -725,13 +732,13 @@ class PackageTest(unittest.TestCase):
         def refused(command, env, cwd):
             names = sorted(path.name for path in Path(env["PATH"]).iterdir())
             seen.update(env=env, cwd=cwd, entries=list(cwd.iterdir()), names=names)
-            return package.ARGUMENT_GATE_EXIT, 0, False
+            return argument_gate.ARGUMENT_GATE_EXIT, 0, False
 
         with patch.dict(os.environ, {"CODEX_HOME": "/home/codex", "home": "/lowercase"}):
-            with patch.object(package, "run_refused", refused):
+            with patch.object(argument_gate, "run_refused", refused):
                 self.check_argument_gate(Path(sys.executable), _binaries.fake_cli())
         self.assertEqual(seen["entries"], [])
-        for name in (*package.DISCOVERY_ROOTS, *package.CONFIG_HOMES):
+        for name in (*argument_gate.DISCOVERY_ROOTS, *argument_gate.CONFIG_HOMES):
             self.assertEqual(seen["env"][name], str(seen["cwd"]), name)
         self.assertNotIn("home", seen["env"])
         codex = "codex.exe" if os.name == "nt" else "codex"
@@ -740,12 +747,12 @@ class PackageTest(unittest.TestCase):
     def test_linux_argument_gate_requires_proot(self):
         fake = self.write("fake", b"fixture")
         with (
-            patch.object(package.sys, "platform", "linux"),
-            patch.object(package.shutil, "which", return_value=None),
-            patch.object(package, "run_refused") as run,
+            patch.object(sys, "platform", "linux"),
+            patch.object(shutil, "which", return_value=None),
+            patch.object(argument_gate, "run_refused") as run,
             self.assertRaisesRegex(ValueError, "requires PRoot"),
         ):
-            package.check_argument_gate(fake, fake)
+            argument_gate.check_argument_gate(fake, fake)
         run.assert_not_called()
 
     def test_linux_argument_gate_rejects_unexpected_canary_visibility(self):
@@ -759,7 +766,7 @@ class PackageTest(unittest.TestCase):
                     root = Path(command[2])
                     index = command.index("--package-paths-absent")
                     paths = [root / path.lstrip("/") for path in command[index + 1 :]]
-                    outside = command[index - 1] == package.LINUX_CANARY
+                    outside = command[index - 1] == argument_gate.LINUX_CANARY
                     if outside and description == "visible outside the gate":
                         paths[0].unlink()
                     elif not outside and description == "absent inside the gate":
@@ -769,13 +776,13 @@ class PackageTest(unittest.TestCase):
                     return run([fake, command[index], *paths], **options)
 
                 with (
-                    patch.object(package.sys, "platform", "linux"),
-                    patch.object(package.shutil, "which", return_value="/usr/bin/proot"),
-                    patch.object(package.subprocess, "run", side_effect=probe),
-                    patch.object(package, "run_refused", return_value=(package.ARGUMENT_GATE_EXIT, 0, False)) as refused,
+                    patch.object(sys, "platform", "linux"),
+                    patch.object(shutil, "which", return_value="/usr/bin/proot"),
+                    patch.object(subprocess, "run", side_effect=probe),
+                    patch.object(argument_gate, "run_refused", return_value=(argument_gate.ARGUMENT_GATE_EXIT, 0, False)) as refused,
                     self.assertRaisesRegex(ValueError, f"canary must be {description}"),
                 ):
-                    package.check_argument_gate(fake, fake)
+                    argument_gate.check_argument_gate(fake, fake)
                 refused.assert_not_called()
 
     def test_linux_argument_gate_uses_the_fixture_paths_in_the_guest(self):
@@ -785,37 +792,37 @@ class PackageTest(unittest.TestCase):
         fake.parent.mkdir()
         fake.write_bytes(b"fixture")
         with (
-            patch.object(package.shutil, "which", return_value="/usr/bin/proot"),
-            patch.object(package, "check_gate_canary") as canary,
-            patch.object(package, "check_gate_provider") as provider,
+            patch.object(shutil, "which", return_value="/usr/bin/proot"),
+            patch.object(argument_gate, "check_gate_canary") as canary,
+            patch.object(argument_gate, "check_gate_provider") as provider,
         ):
-            command, env = package.linux_gate_command([str(fake), "--test-discover", "codex"], fake, empty)
+            command, env = argument_gate.linux_gate_command([str(fake), "--test-discover", "codex"], fake, empty)
         self.assertEqual(env["PATH"], "/renamed-bin")
-        for name in (*package.DISCOVERY_ROOTS, *package.CONFIG_HOMES):
+        for name in (*argument_gate.DISCOVERY_ROOTS, *argument_gate.CONFIG_HOMES):
             self.assertEqual(env[name], "/renamed-workdir", name)
         self.assertEqual(command[command.index("-w") + 1], "/renamed-workdir")
         wrapper = command[:-3]
         self.assertEqual(canary.call_args.args[0][: len(wrapper) + 1], [*wrapper, "/renamed-bin/codex"])
         provider.assert_called_once_with(
-            [*wrapper, "/renamed-bin/codex", "--version"], env, fake.with_name(package.GATE_OBSERVATIONS)
+            [*wrapper, "/renamed-bin/codex", "--version"], env, fake.with_name(argument_gate.GATE_OBSERVATIONS)
         )
 
     def test_linux_argument_gate_provider_preflight_consumes_the_invocation_record(self):
         fake = self.root / ("codex.exe" if os.name == "nt" else "codex")
         shutil.copy2(_binaries.fake_cli(), fake)
-        observations = fake.with_name(package.GATE_OBSERVATIONS)
+        observations = fake.with_name(argument_gate.GATE_OBSERVATIONS)
         scenario = {"version": "codex-cli 0.0.0", "observe": observations.name}
         self.write(fake.name + ".scenario.json", json.dumps(scenario).encode())
-        package.check_gate_provider([str(fake), "--version"], dict(os.environ), observations)
+        argument_gate.check_gate_provider([str(fake), "--version"], dict(os.environ), observations)
         self.assertFalse(observations.exists())
         with self.assertRaisesRegex(ValueError, "no valid invocation record"):
-            package.check_gate_provider([sys.executable, "-c", "pass"], dict(os.environ), observations)
+            argument_gate.check_gate_provider([sys.executable, "-c", "pass"], dict(os.environ), observations)
 
     def test_linux_stage_rejects_an_unreadable_provider_sidecar(self):
         release = os.environ.get("AGENT_SUBPROCESS_LINUX_GATE_RELEASE_DIR")
         if not release:
             self.skipTest("needs the Linux release binaries and PRoot from the Build artifacts job")
-        prepare = package.linux_gate_command
+        prepare = argument_gate.linux_gate_command
 
         def hide_sidecar(command, fake, empty):
             fake.with_name(fake.name + ".scenario.json").chmod(0)
@@ -823,27 +830,27 @@ class PackageTest(unittest.TestCase):
 
         out = self.root / "staged"
         with (
-            patch.object(package, "linux_gate_command", side_effect=hide_sidecar),
-            patch.object(package, "run_refused") as refused,
+            patch.object(argument_gate, "linux_gate_command", side_effect=hide_sidecar),
+            patch.object(argument_gate, "run_refused") as refused,
             self.assertRaisesRegex(ValueError, "provider preflight exited with 2.*cannot read scenario"),
         ):
-            package.stage(os.environ["TARGET"], Path(release), self.root / "messages.json", out)
+            binary_checks.stage(os.environ["TARGET"], Path(release), self.root / "messages.json", out)
         refused.assert_not_called()
         self.assertFalse(out.exists())
 
     @_binaries.needs_debug_core
     def test_argument_gate_hides_the_fixed_discovery_roots(self):
         if self.core_override:
-            package.os.environ[package.CORE_PATH_VARIABLE] = self.core_override
+            os.environ[install_checks.CORE_PATH_VARIABLE] = self.core_override
         command = [str(_binaries.debug_core()), "--test-discover"]
         if sys.platform != "darwin":
-            self.assertEqual(package.hidden(command), command)
+            self.assertEqual(argument_gate.hidden(command), command)
             return
         environment = {"HOME": str(self.root / "home"), "PATH": str(self.root / "empty")}
         for provider in ("codex", "claude"):
             with self.subTest(provider=provider):
                 run = subprocess.run(
-                    package.hidden([*command, provider]), env=environment, capture_output=True, text=True, check=True
+                    argument_gate.hidden([*command, provider]), env=environment, capture_output=True, text=True, check=True
                 )
                 found = json.loads(run.stdout)
                 self.assertEqual(found["kept"] + found["dropped"], [], run.stdout)
@@ -853,9 +860,9 @@ class PackageTest(unittest.TestCase):
         gate = self.root / "gate"
         gate.mkdir()
         fixtures = "rootfs/fixture-bin" if sys.platform == "linux" else "bin"
-        observed = f"{fixtures}/{package.GATE_OBSERVATIONS}"
+        observed = f"{fixtures}/{argument_gate.GATE_OBSERVATIONS}"
         core = self.stand_in_core({"exit": 2}, directory=gate, observe=observed)
-        temporary = patch.object(package.tempfile, "TemporaryDirectory", return_value=nullcontext(str(gate)))
+        temporary = patch.object(tempfile, "TemporaryDirectory", return_value=nullcontext(str(gate)))
         with temporary, self.assertRaisesRegex(ValueError, "started a provider"):
             self.check_argument_gate(core, _binaries.fake_cli())
 
@@ -863,12 +870,12 @@ class PackageTest(unittest.TestCase):
     def test_argument_gate_rejects_the_debug_core_and_its_probe(self):
         # Required mode takes the debug core only from the override setUp hid.
         if self.core_override:
-            package.os.environ[package.CORE_PATH_VARIABLE] = self.core_override
+            os.environ[install_checks.CORE_PATH_VARIABLE] = self.core_override
         with self.assertRaisesRegex(ValueError, r"exit with 2 .* got 0"):
             self.check_argument_gate(_binaries.debug_core(), _binaries.fake_cli())
 
     def windows_job(self, *, create=1, assign=1, resume=0, terminate=1):
-        """Run `package.windows_job` against stand-ins for the native calls."""
+        """Run `process_tree.windows_job` against stand-ins for the native calls."""
         kernel32, ntdll, process = MagicMock(), MagicMock(), MagicMock(_handle=7)
         kernel32.CreateJobObjectW.return_value = create
         kernel32.AssignProcessToJobObject.return_value = assign
@@ -880,7 +887,7 @@ class PackageTest(unittest.TestCase):
             patch.object(process_tree.ctypes, "get_last_error", return_value=5, create=True),
         ):
             try:
-                package.windows_job(process)()
+                process_tree.windows_job(process)()
             except OSError as error:
                 return kernel32, process, error
         return kernel32, process, None
@@ -904,8 +911,8 @@ class PackageTest(unittest.TestCase):
         process.kill.assert_not_called()
 
     def test_windows_targets_bundle_an_exe(self):
-        spec = package.TARGETS["aarch64-pc-windows-msvc"]
-        self.assertEqual(spec.executable(package.CORE), "agent-subprocess-core.exe")
+        spec = asset_catalog.TARGETS["aarch64-pc-windows-msvc"]
+        self.assertEqual(spec.executable(asset_catalog.CORE), "agent-subprocess-core.exe")
         self.assertEqual(spec.platforms, ("win_arm64",))
 
     def test_package_license_is_the_root_license(self):
@@ -949,21 +956,21 @@ class GroupKillTest(unittest.TestCase):
                     leader.kill()
                     leader.wait(timeout=30)
                 self.await_unsignalable(leader.pid)
-                package.group_kill(leader)
+                process_tree.group_kill(leader)
 
     def test_a_living_process_that_cannot_be_killed_is_an_error_that_names_it(self):
         leader = self.start("import time; time.sleep(60)")
         member = self.start("import time; time.sleep(60)", leader.pid)
         with (
-            patch.object(package.os, "killpg", side_effect=PermissionError(1, "not permitted")),
+            patch.object(os, "killpg", side_effect=PermissionError(1, "not permitted")),
             patch.object(process_tree, "END_SECONDS", 1),
             self.assertRaisesRegex(OSError, rf"\b{member.pid}\b" if sys.platform == "darwin" else "not permitted"),
         ):
-            package.group_kill(leader)
+            process_tree.group_kill(leader)
 
     def test_waiting_for_the_leader_leaves_it_unreaped(self):
         leader = self.start("")
-        self.assertTrue(package.await_exit(leader, 30))
+        self.assertTrue(process_tree.await_exit(leader, 30))
         self.assertIsNone(leader.returncode)
         self.assertEqual(os.waitpid(leader.pid, os.WNOHANG)[0], leader.pid)
 
@@ -974,9 +981,9 @@ class GroupKillTest(unittest.TestCase):
             with self.subTest(code=code), patch.object(process_tree.select, "kqueue") as queue:
                 queue.return_value.control.return_value = [event]
                 if code == errno.ESRCH:
-                    self.assertTrue(package.await_exit(MagicMock(pid=1), 1))
+                    self.assertTrue(process_tree.await_exit(MagicMock(pid=1), 1))
                 else:
-                    self.assertRaises(OSError, package.await_exit, MagicMock(pid=1), 1)
+                    self.assertRaises(OSError, process_tree.await_exit, MagicMock(pid=1), 1)
 
     def test_a_ps_row_without_a_command_counts_and_an_unreadable_one_is_an_error(self):
         with patch.object(process_tree.subprocess, "run", return_value=MagicMock(stdout="8 7 S\n9 7 Z x\n")):
@@ -990,11 +997,11 @@ class GroupKillTest(unittest.TestCase):
     def test_a_refused_kill_stays_an_error_outside_macos(self):
         refusal = PermissionError(1, "not permitted")
         with (
-            patch.object(package.sys, "platform", "linux"),
-            patch.object(package.os, "killpg", side_effect=refusal),
+            patch.object(sys, "platform", "linux"),
+            patch.object(os, "killpg", side_effect=refusal),
             self.assertRaises(PermissionError) as raised,
         ):
-            package.group_kill(MagicMock(pid=1))
+            process_tree.group_kill(MagicMock(pid=1))
         self.assertIs(raised.exception, refusal)
 
 

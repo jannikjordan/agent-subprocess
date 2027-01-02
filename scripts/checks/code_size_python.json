@@ -1,7 +1,5 @@
 {
   "files": {
-    "scripts/release/package.py": [947],
-    "scripts/release/release.py": [806],
     "tests/live/live-run": [2686],
     "tests/live/live_boundary.py": [834],
     "tests/live/live_elevated.py": [671],
