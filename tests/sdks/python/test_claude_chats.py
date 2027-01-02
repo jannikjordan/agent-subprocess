@@ -89,6 +89,9 @@ class ClaudeChatCase(unittest.IsolatedAsyncioTestCase):
         home = home or self.home
         return sorted(path.relative_to(home).as_posix() for path in home.rglob(f"*{chat}*"))
 
+    def files(self):
+        return sorted(path.relative_to(self.home).as_posix() for path in self.home.rglob("*") if path.is_file())
+
     def notes(self):
         return sorted((self.home / "state" / "deleted-transcripts").glob("*"))
 
@@ -312,11 +315,12 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
 
     async def test_a_deadline_between_two_files_is_finished_by_a_repeat(self):
         self.chat()
-        before = self.carrying()
+        before = self.files()
         async with self.held("chat-removing", deadline_seconds=3) as running:
             await asyncio.sleep(3.5)
         self.assert_failed(await running, "timeout")
-        self.assertLess(len(self.carrying()), len(before))
+        # Without the two notes.
+        self.assertLess(len(self.files()) - 2, len(before))
         self.assertIn(f"projects/{self.folder}/{CHAT}.jsonl", self.carrying(), "the transcript goes last")
         self.assertEqual((len(self.notes()), len(self.markers())), (2, 1))
         self.assert_failed(await self.archive(), "session_busy", "delete")
