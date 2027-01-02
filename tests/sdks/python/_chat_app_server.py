@@ -131,7 +131,13 @@ def main():
                 refuse("thread 00000000-0000-4000-8000-00000000ffff already has an active writer")
             elif mode == "child_held" and chats[chat].get("parent"):
                 refuse(f"thread {chat} already has an active writer")
-            elif mode in ("stale", "no_notice", "bad_notice", "stray_response", "extra_answer"):
+            elif mode == "stale":
+                # The notice went out before the request; only the answer follows.
+                for member in tree(chat):
+                    for path in files(member):
+                        path.unlink()
+                send({"id": request, "result": {}})
+            elif mode in ("no_notice", "bad_notice", "stray_response", "extra_answer"):
                 for path in files(chat):
                     path.unlink()
                 send({"id": request, "result": {"x": 1} if mode == "extra_answer" else {}})
@@ -141,7 +147,7 @@ def main():
                     send({"id": 999, "result": {}})
                 if mode in ("bad_notice", "stray_response", "extra_answer"):
                     notice("thread/deleted", chat)
-                if mode in ("no_notice", "stale"):
+                if mode == "no_notice":
                     return
             else:
                 send({"id": request, "result": {}})

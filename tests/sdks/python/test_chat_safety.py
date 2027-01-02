@@ -90,7 +90,7 @@ class ChatSafetyTest(ChatCase):
                 await self.assert_untouched(words="listed completely")
 
     async def test_only_a_confirmation_of_this_request_counts(self):
-        for mode in ("stale", "no_notice", "bad_notice", "stray_response", "extra_answer",
+        for mode in ("no_notice", "bad_notice", "stray_response", "extra_answer",
                      "renames_upper", "other_held"):
             with self.subTest(mode):
                 self.family(mode)
@@ -106,6 +106,11 @@ class ChatSafetyTest(ChatCase):
                 for path in self.home.glob("sessions/**/rollout-*"):
                     path.unlink()
 
+    async def test_a_notification_from_before_the_request_does_not_count(self):
+        self.family("stale")
+        self.assert_failed(await self.delete(deadline_seconds=5), "timeout")
+        self.assertEqual(len(self.markers()), 3)
+
     async def test_a_refusal_after_a_change_keeps_the_record_and_names_the_rest(self):
         self.family("child_held")
         result = await self.delete()
@@ -116,12 +121,15 @@ class ChatSafetyTest(ChatCase):
     async def test_a_record_that_disagrees_is_not_used(self):
         self.family("dies")
         await self.delete()
-        marker = self.claim_file(CHILD, "deleting")
-        record = json.loads(marker.read_text("utf-8"))
-        for chats in ([ROOT_ID, CHILD], [*record["chats"], CHILD]):
-            with self.subTest(len(chats)):
-                marker.write_text(json.dumps({**record, "chats": chats}), "utf-8")
-                self.assert_failed(await self.delete(), "core_error", marker.name)
+        markers = [self.claim_file(chat, "deleting") for chat in SET]
+        record = json.loads(markers[0].read_text("utf-8"))
+        twice = {**record, "chats": [*record["chats"], CHILD]}
+        other = {**record, "chats": [ROOT_ID, CHILD]}
+        for name, changed, altered in (("an ID twice", markers, twice), ("one differs", markers[1:2], other)):
+            with self.subTest(name):
+                for marker in markers:
+                    marker.write_text(json.dumps(altered if marker in changed else record), "utf-8")
+                self.assert_failed(await self.delete(), "core_error", "cannot be used")
         self.assertEqual(len(self.stored()), 4)
 
     async def test_an_open_record_holds_every_run_that_would_write(self):
