@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 HELP = Path("@HELP@")
@@ -54,7 +55,10 @@ def main():
         elif method == "configRequirements/read":
             send({"id": request, "result": {"requirements": None}})
         elif method == "config/read":
-            send({"id": request, "result": {"config": {}, "layers": []}})
+            # As Codex does, report what the launch set.
+            settings = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag in ("-c", "--config")]
+            send({"id": request, "result": {"config": tomllib.loads("\n".join(settings)),
+                                            "layers": [{"name": {"type": "sessionFlags"}}]}})
         elif method == "thread/read":
             found = files(chat)
             if not found:
