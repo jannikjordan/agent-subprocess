@@ -648,6 +648,12 @@ fn final_failure(
     state: &mut State,
     diagnostic: bool,
 ) -> Option<Failure> {
+    // A failed test shows this: a run once ended "cancelled" with no cancel in it.
+    #[cfg(test)]
+    eprintln!(
+        "final failure from: stop {:?}, execution {:?}, recorded {:?}, interrupted {}, completed {}",
+        stop.reason(), execution.as_ref().err().map(|f| f.code), state.failure_code(), state.interrupted, state.completed,
+    );
     if stop.reason() == Some(StopReason::Invalid) {
         Some(invalid())
     } else if stop.is_set() {

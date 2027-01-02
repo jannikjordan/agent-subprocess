@@ -151,6 +151,7 @@ MCP servers and plugins.
 | 0.29.0 | An app can update Codex with local calls only, and the new version has to show that it is closed |
 | 0.30.0 | An app can test which features work with the installed CLI and account, with a number of prompts known beforehand |
 | 0.31.0 | Restricted Codex runs show the answer word by word, and restricted Codex chats can be compacted |
+| 0.32.0 | An app can delete and archive saved Codex and Claude Code chats, and the self test removes its own |
 
 ### Verification goals and limits
 

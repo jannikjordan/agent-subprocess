@@ -35,6 +35,9 @@ pub(super) struct Report {
     pub(super) planned_prompts: u32,
     pub(super) sent_prompts: u32,
     results: Vec<Row>,
+    /// Chats the test started and could not remove again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) kept_chats: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<Value>,
 }
@@ -58,6 +61,7 @@ impl Report {
             planned_prompts: 0,
             sent_prompts: 0,
             results,
+            kept_chats: Vec::new(),
             error: None,
         }
     }

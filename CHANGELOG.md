@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.32.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Before the first `delete_chat()`, update all apps of one user: older versions ignore the record of an unfinished delete.
+
+### Added
+
+- **Chats:** `delete_chat()` and `archive_chat()` work for Codex and Claude Code, and `self_test()` deletes its own chat. [Guide](docs/reference/delete-chats.md)
+
+### Fixed
+
+- **Sessions:** a failed Claude session reports its first error, even when a later clean-up step fails too.
+
 ## 0.31.0
 
 <!-- Generated from changes/ -->

@@ -222,6 +222,7 @@ internal static class Frames
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Closed: true, Head:
     new Dictionary<string, Field>
     {
@@ -340,6 +341,7 @@ internal static class Frames
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -356,6 +358,7 @@ internal static class Frames
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -420,6 +423,7 @@ internal static class Frames
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -480,6 +484,7 @@ internal static class Frames
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -522,6 +527,7 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -589,6 +595,7 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["self_test"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -627,6 +634,7 @@ internal static class Frames
             [
                 new Rule("if", new Rule("member", "status", new Rule("in", "broken", "not_tested")), new Rule("requires", "code", "message"), new Rule("all")),
             ])), Unique: true),
+            ["kept_chats"] = new(new("array", new Check("is_str"), 0m, null, false), Required: false, Inner: new Items(null), Unique: true),
             ["error"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
             {
                 ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "local_only_required", "local_only_refused", "policy_invalid", "auth_mismatch", "credentials_refused", "credit_exhausted", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
@@ -650,6 +658,37 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+        ["chat_change"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
+    });
+
+    public static readonly Table ChatChangeFinished = new Table(new Dictionary<string, Field>
+    {
+        ["chat_change"] = new(new("is_object"), Inner: new Table(new Dictionary<string, Field>
+        {
+            ["operation_id"] = new(new("text", 1m, 256m, null), Unique: true),
+            ["provider"] = new(new("one_of", "codex", "claude"), Unique: true),
+            ["outcome"] = new(new("one_of", "deleted", "not_found", "archived", "already_archived", "error"), Unique: true),
+            ["error"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
+            {
+                ["code"] = new(new("is_str"), Unique: true),
+                ["message"] = new(new("is_str"), Unique: true),
+                ["reason"] = new(new("is_str"), Required: false, Unique: true),
+                ["remedy"] = new(new("is_str"), Required: false, Unique: true),
+                ["remaining"] = new(new("array", new Check("is_str"), 0m, null, false), Required: false, Inner: new Items(null), Unique: true),
+            }), Unique: true),
+        }), Unique: true),
+        ["auth"] = Field.Forbidden,
+        ["result"] = Field.Forbidden,
+        ["providers"] = Field.Forbidden,
+        ["session"] = Field.Forbidden,
+        ["workspace_trust"] = Field.Forbidden,
+        ["install_cli"] = Field.Forbidden,
+        ["cli_update"] = Field.Forbidden,
+        ["self_test"] = Field.Forbidden,
     }, Head:
     new Dictionary<string, Field>
     {
@@ -1288,6 +1327,7 @@ internal static class Frames
         ["install_cli"] = InstallFinished,
         ["cli_update"] = UpdateFinished,
         ["self_test"] = SelfTestFinished,
+        ["chat_change"] = ChatChangeFinished,
     };
 
     public static readonly IReadOnlyDictionary<string, Table> CommandsDoneByReader = new Dictionary<string, Table>

@@ -91,7 +91,8 @@ makes. For Codex the isolated thread of the mode shows that the run is closed.
 
 - The count is what the library sends. A CLI can repeat a request by itself, so
   it is no billing guarantee.
-- `persistent` leaves one short chat in the history of the CLI.
+- `persistent` deletes the chat it stored, also after a stop or a failure as far as the deadline
+  allows. `kept_chats` of the report names one it could not delete.
 - The report is a snapshot of one account on one computer. The library stores
   nothing. Keep it by `provider`, `version` and `system`.
 - A core older than the SDK has no self test. The report then has the error

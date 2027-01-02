@@ -7,7 +7,7 @@ mod turns;
 mod verdict;
 
 use crate::base::failure::Failure;
-use crate::wire::fields::{deadline, executable};
+use crate::wire::fields::{deadline_field, executable_field};
 use crate::rules::local_only::{Operation, Profile, Route};
 use crate::run::operation::{check_executable, deadline_after};
 use crate::system::policy::LocalOnly;
@@ -16,7 +16,7 @@ use crate::wire::protocol::RunIdentity;
 use report::Report;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::time::Instant;
 
 /// The `hello` feature of the operation.
@@ -56,9 +56,9 @@ pub(crate) struct Request {
     features: Vec<Feature>,
     #[serde(deserialize_with = "prompt_limit")]
     max_prompts: u32,
-    #[serde(deserialize_with = "seconds")]
+    #[serde(deserialize_with = "deadline_field")]
     deadline_seconds: f64,
-    #[serde(default, deserialize_with = "launcher")]
+    #[serde(default, deserialize_with = "executable_field")]
     executable: Option<Vec<String>>,
     model: Option<String>,
     /// Read as given, null included: the run frame's parser judges them.
@@ -81,16 +81,6 @@ fn feature_list<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Feature>, D::
 fn prompt_limit<'de, D: Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
     let prompts = u32::deserialize(input)?;
     within(prompts <= MOST_PROMPTS, prompts)
-}
-
-fn seconds<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
-    let frame = Map::from_iter([("deadline_seconds".to_owned(), Value::deserialize(input)?)]);
-    deadline(&frame).map_err(|()| D::Error::custom("deadline_seconds"))
-}
-
-fn launcher<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
-    let value = Value::deserialize(input)?;
-    executable(Some(&value)).map_err(|()| D::Error::custom("executable"))
 }
 
 fn within<T, E: Error>(holds: bool, value: T) -> Result<T, E> {

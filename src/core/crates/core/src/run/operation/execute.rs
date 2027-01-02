@@ -107,6 +107,9 @@ async fn prepare<'a>(
     let templates = (generation && media.is_some()).then(|| validator::without_ancillary(&request.images));
     let probe = probe_directory(request.provider)?;
     let settings = checked.settings();
+    if isolated_codex(run) {
+        let _ = run.private.set(probe.path().to_owned());
+    }
     let mut launch = if isolated_codex(run) {
         codex_app_server::local_only::launch(config_path(probe.path())?)
     } else if generation {

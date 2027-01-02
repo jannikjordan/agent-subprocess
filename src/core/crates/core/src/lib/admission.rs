@@ -7,7 +7,7 @@ use crate::providers::Provider;
 use crate::rules::local_only::{Operation, Profile, Route, check};
 use crate::system::policy::{Asked, LocalOnly};
 use crate::wire::protocol::{Inbound, RunFrame, RunIdentity, Writer, failed_result};
-use crate::{run, session};
+use crate::{chats, run, session};
 use serde_json::{Value, json};
 
 /// The decision for the operation of `first`, or nothing where it was refused
@@ -52,6 +52,9 @@ fn operation(first: &Inbound) -> Option<(Provider, Operation)> {
             request.as_ref().map(|_| (id.provider, Operation::Update))
         }
         Inbound::SelfTest(id, request) => {
+            request.as_ref().map(|request| (id.provider, request.operation()))
+        }
+        Inbound::ChatChange(id, request) => {
             request.as_ref().map(|request| (id.provider, request.operation()))
         }
         Inbound::Inventory(_)
@@ -99,6 +102,7 @@ fn refuse(first: &Inbound, failure: &Failure, writer: &Writer) {
         Inbound::SelfTest(id, request) => {
             writer.finish_self_test(run::self_test::refused(id, request.as_ref(), failure));
         }
+        Inbound::ChatChange(id, _) => writer.finish_chat(chats::refused(id, failure)),
         _ => writer.close(),
     }
 }

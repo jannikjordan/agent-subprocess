@@ -9,8 +9,8 @@ use crate::system::platform::{self, Platform};
 use crate::system::policy::LocalOnly;
 use crate::system::process::{Stop, check_deadline, command, restricted_environment};
 use crate::wire::protocol::{RunFrame, Writer};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -111,6 +111,8 @@ struct Run<'a> {
     local_only: LocalOnly,
     /// Set right before the prompt goes to the CLI, and never cleared.
     sent: &'a Arc<AtomicBool>,
+    /// The private folder a Codex run of "local calls only" works in.
+    private: &'a OnceLock<PathBuf>,
 }
 
 /// How a run that was carried to its end left things.
@@ -121,6 +123,8 @@ pub(crate) struct Ended {
     pub(crate) defect: bool,
     /// The provider's API refused the account.
     pub(crate) api_refused: bool,
+    /// The private folder a Codex chat of "local calls only" works in.
+    pub(crate) private: Option<PathBuf>,
 }
 
 /// Run, settle and finish one run: the one way for a `run` frame and for `self_test`.
@@ -132,12 +136,13 @@ pub(crate) async fn run_to_end(
     local_only: LocalOnly,
 ) -> Ended {
     let sent = Arc::new(AtomicBool::new(false));
-    let mut outcome = run(request, writer, stop, deadline, (local_only, &sent)).await;
+    let private = OnceLock::new();
+    let mut outcome = run(request, writer, stop, deadline, (local_only, &sent, &private)).await;
     let defect = outcome.error.as_ref().is_some_and(Failure::shows_a_defect);
     let api_refused = outcome.error.is_some() && outcome.decoder.api_refused;
     let cleanup = outcome.settle(writer, stop, deadline).await;
     outcome.finish(writer, stop, cleanup, deadline);
-    Ended { prompt_sent: sent.load(Ordering::SeqCst), defect, api_refused }
+    Ended { prompt_sent: sent.load(Ordering::SeqCst), defect, api_refused, private: private.into_inner() }
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.
@@ -347,7 +352,7 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     deadline: Instant,
-    (local_only, sent): (LocalOnly, &Arc<AtomicBool>),
+    (local_only, sent, private): (LocalOnly, &Arc<AtomicBool>, &OnceLock<PathBuf>),
 ) -> RunOutcome {
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
@@ -380,7 +385,7 @@ pub(crate) async fn run(
             || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
     let cleanup = RunCleanup::new(writer, &request.run_id, request.provider, stop);
-    let run = Run { request: &request, stop, deadline, cleanup: &cleanup, local_only, sent };
+    let run = Run { request: &request, stop, deadline, cleanup: &cleanup, local_only, sent, private };
     let execution = async {
         check_deadline(deadline)?;
         let image_route = new_admission(&request)?;

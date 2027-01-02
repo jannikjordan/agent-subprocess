@@ -19,7 +19,7 @@ import unittest
 import warnings
 import zipfile
 from collections import Counter
-from contextlib import chdir, nullcontext, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from importlib import metadata
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -576,6 +576,22 @@ class PackageTest(unittest.TestCase):
         """Run the shared argument gate with the test fixtures."""
         with self.native_gate():
             package.check_argument_gate(core, fake)
+
+    def test_a_reused_output_folder_is_refused_before_anything_is_written(self):
+        out = self.root / "out"
+        out.mkdir()
+        (out / "agent-subprocess-core").write_bytes(b"earlier")
+        for command in ("stage --target t --release-dir r --cargo-messages m", "wheels --cores c",
+                        "assets --cores c --python p"):
+            errors = io.StringIO()
+            with (
+                self.subTest(command=command),
+                patch.object(sys, "argv", ["package.py", *command.split(), "--out", str(out)]),
+                redirect_stderr(errors),
+            ):
+                self.assertEqual(package.main(), 1)
+                self.assertIn("is not empty", errors.getvalue())
+        self.assertEqual((out / "agent-subprocess-core").read_bytes(), b"earlier")
 
     def test_argument_gate_accepts_a_core_that_refuses_at_once(self):
         self.check_argument_gate(self.stand_in_core({"exit": 2}), _binaries.fake_cli())

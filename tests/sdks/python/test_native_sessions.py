@@ -82,6 +82,12 @@ def claude_scenario(workspace, mode, *steps):
     }
 
 
+def late_stops(scenario):
+    """Closing this chat stops what still runs, which the fake takes after its script."""
+    scenario["session"]["allow_late_stops"] = True
+    return scenario
+
+
 def rpc(method, number, result, *, exact=False, **params):
     return [expected({"method": method, "id": number, **({"params": params} if params else {})}, exact=exact),
             {"send": {"id": number, "result": result}}]
