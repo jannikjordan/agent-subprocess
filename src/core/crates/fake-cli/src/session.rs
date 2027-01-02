@@ -24,6 +24,7 @@
 
 mod command;
 mod features;
+mod late_stops;
 
 use crate::scenario::Observer;
 use crate::stdio::{self, Stream};
@@ -31,6 +32,7 @@ use crate::steps::{
     StepResult, common_step, count, hold_lock, lock_held, status, stdout, wait_for_file,
     write_bytes,
 };
+use late_stops::LateStops;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
@@ -95,7 +97,7 @@ struct Session<'a> {
     inbox: Receiver<Inbound>,
     closed: bool,
     allow_unexpected: bool,
-    late_stops: bool,
+    late_stops: LateStops,
     stop_reading: Arc<AtomicBool>,
     buffered: Arc<AtomicU64>,
     finished: Arc<Mutex<bool>>,
@@ -145,7 +147,7 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         queued: VecDeque::new(),
         inbox,
         closed: false,
-        late_stops: false,
+        late_stops: LateStops::default(),
         allow_unexpected: spec.get("allow_unexpected") == Some(&Value::Bool(true)),
         stop_reading,
         buffered,
@@ -158,7 +160,7 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
             return session.complete(code);
         }
     }
-    session.late_stops = spec.get("allow_late_stops") == Some(&Value::Bool(true));
+    session.late_stops = LateStops::of(spec);
     let limit = count(spec, "eof_timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
     session.wait_for_eof(Duration::from_millis(limit))?;
     session.complete(status(spec, "exit_code")?.unwrap_or(0))
@@ -441,9 +443,7 @@ impl Session<'_> {
 
     /// Queue a frame the script did not ask for, or fail when none is allowed.
     fn unexpected(&mut self, (frame, size): (Value, u64)) -> Result<(), String> {
-        // Closing a session stops what still runs; a real CLI does not exit on that.
-        let stop = frame["request"]["subtype"] == "interrupt" || frame["method"] == "turn/interrupt";
-        if optional(&frame) || self.late_stops && stop {
+        if optional(&frame) || self.late_stops.allow(&frame) {
             return Ok(());
         }
         if !self.allow_unexpected {

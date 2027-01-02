@@ -259,6 +259,10 @@
           "description": "Accept input the script never consumed instead of failing the run.",
           "type": "boolean"
         },
+        "allow_late_stops": {
+          "description": "Accept a well-formed stop that arrives after the script, as closing a session sends it: Claude's interrupt, or a Codex turn/interrupt of a thread and a turn that the script names.",
+          "type": "boolean"
+        },
         "exit_code": {
           "description": "Exit code after stdin closes. Defaults to 0.",
           "type": "integer"

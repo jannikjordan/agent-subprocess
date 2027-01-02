@@ -37,6 +37,9 @@ Script provider behavior through the fake CLI for offline tests.
 - After the script the fake waits `eof_timeout_ms` for EOF.
 - Input the script never consumed fails the run (exit 99) unless `allow_unexpected` is
   set, also before a scripted `exit`.
+- With `allow_late_stops`, a well-formed stop after the script is accepted and the fake
+  keeps waiting for EOF: Claude's `interrupt`, or a Codex `turn/interrupt` of a thread
+  and a turn that the script names.
 - The fake records each received frame as `received`, and each step as `step` before it runs.
 - Only a script that runs to its end records `completed` with its exit code. This proves a finished conversation; the last `step` shows where a killed fake stopped.
 
