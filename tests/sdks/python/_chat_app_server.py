@@ -8,6 +8,7 @@ Each request it gets is appended to `requests.jsonl`.
 
 import json
 import os
+import signal
 import sys
 import time
 import tomllib
@@ -28,6 +29,9 @@ def main():
     state = json.loads((home / "fake.json").read_text("utf-8"))
     chats, mode = state["chats"], state.get("mode")
     lists = 0
+    if mode == "stays_on_stop":
+        # Reads on after the core's first signal, so a request sent late still shows.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     reads = 0
     refused = False
     deleted = False

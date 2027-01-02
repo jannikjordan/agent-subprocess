@@ -156,7 +156,7 @@ class ChatSafetyTest(ChatCase):
     async def test_a_deadline_that_passes_during_the_last_check_sends_nothing(self):
         for name, change in (("delete", self.delete), ("archive", self.archive)):
             with self.subTest(name):
-                self.family()
+                self.family("stays_on_stop")
                 gate = self.root / name
                 gate.mkdir()
                 with unittest.mock.patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"chat-checked:{gate}"}):
@@ -169,9 +169,11 @@ class ChatSafetyTest(ChatCase):
                     await asyncio.sleep(5.5)
                     (gate / "resume").touch()
                     self.assert_failed(await running, "timeout")
-                self.assertNotIn(f"thread/{name}", self.requests())
+                asked = self.requests()
+                # The next case starts without the record this one leaves.
                 for marker in self.markers():
                     marker.unlink()
+                self.assertNotIn(f"thread/{name}", asked)
 
     async def test_no_absence_is_proven_in_another_account_folder(self):
         for mode, chat in (("swaps_account_early", "00000000-0000-4000-8000-000000000999"),
