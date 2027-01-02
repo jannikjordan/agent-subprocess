@@ -84,7 +84,9 @@ impl<'a> Folders<'a> {
 
     /// Whether the chat `id` lies at `path`, as Codex reports it, in the archive
     /// (`true`) or among the active chats: its own file there, and nothing else.
-    pub(super) fn archived(&self, path: &Path, id: &str) -> Result<bool, Failure> {
+    /// `None` where that file verifiably no longer exists, as Codex's database
+    /// can still name it.
+    pub(super) fn archived(&self, path: &Path, id: &str) -> Result<Option<bool>, Failure> {
         let path = platform::simplify(path.to_owned());
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         let name = name.strip_suffix(".zst").unwrap_or(name);
@@ -93,12 +95,16 @@ impl<'a> Folders<'a> {
             return Err(untrusted());
         }
         for ((name, root), archived) in NAMES.iter().zip(&self.roots).zip([false, true]) {
-            let Some(root) = root else { continue };
-            let below = path.strip_prefix(self.home.join(name)).or_else(|_| path.strip_prefix(&root.resolved));
-            if let Ok(below) = below {
-                schema_file::verify_owned(&root.resolved, below, true).map_err(|_| untrusted())?;
-                return Ok(archived);
-            }
+            let named = self.home.join(name);
+            let resolved = root.as_ref().map_or(named.as_path(), |root| &root.resolved);
+            let Ok(below) = path.strip_prefix(&named).or_else(|_| path.strip_prefix(resolved)) else {
+                continue;
+            };
+            return match schema_file::verify_owned(resolved, below, true) {
+                Ok(()) => Ok(root.is_some().then_some(archived)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(untrusted()),
+            };
         }
         Err(untrusted())
     }
@@ -188,8 +194,10 @@ mod tests {
 
         // Windows reports canonical paths with a verbatim prefix.
         for path in [file.clone(), std::fs::canonicalize(&file).unwrap()] {
-            assert_eq!(folders.archived(&path, ID), Ok(false));
+            assert_eq!(folders.archived(&path, ID), Ok(Some(false)));
         }
+        let gone = day.join(format!("rollout-2027-01-03T00-00-00-{ID}.jsonl"));
+        assert_eq!(folders.archived(&gone, ID), Ok(None));
         assert!(folders.archived(&file, "00000000-0000-4000-8000-0000000000b1").is_err());
         assert!(folders.archived(&day.join("missing-rollout.jsonl"), ID).is_err());
         assert_eq!(folders.matching(&[ID.to_owned()], false), Ok(vec![ID.to_owned()]));

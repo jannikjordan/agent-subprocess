@@ -135,8 +135,8 @@ impl Session<'_> {
 
     /// Check the bound folders and every stored chat of `chats`, as right before
     /// a change: its file, and that it still hangs under the named chat. Returns
-    /// the stored ones and whether each is archived.
-    async fn inspect(&mut self, chats: &[String]) -> Result<BTreeMap<String, bool>> {
+    /// the ones Codex shows and where the file of each lies.
+    async fn inspect(&mut self, chats: &[String]) -> Result<BTreeMap<String, Option<bool>>> {
         self.folders.recheck()?;
         self.target.store.verify_launch_path()?;
         let (mut stored, mut parents) = (BTreeMap::new(), BTreeMap::new());
@@ -239,10 +239,10 @@ impl Session<'_> {
     /// The chats of `chats`, all of them stored, that are not in the archive.
     async fn not_archived(&mut self, chats: &[String]) -> Result<Vec<String>> {
         let stored = self.inspect(chats).await?;
-        if stored.len() != chats.len() {
+        if stored.len() != chats.len() || stored.values().any(Option::is_none) {
             return Err(open_outcome().into());
         }
-        Ok(stored.into_iter().filter(|(_, archived)| !archived).map(|(id, _)| id).collect())
+        Ok(stored.into_iter().filter(|(_, archived)| *archived != Some(true)).map(|(id, _)| id).collect())
     }
 
     async fn archive(mut self) -> Result<Outcome> {
