@@ -1,1 +1,1 @@
-Claude sessions report the first error when a later step of ending them fails too.
+**Sessions:** a failed Claude session reports its first error, even when a later clean-up step fails too.
