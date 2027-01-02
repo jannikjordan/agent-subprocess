@@ -85,6 +85,7 @@ pub const FEATURES: &[&str] = &[
     crate::rules::api_key::FEATURE,
     crate::rules::compact::FEATURE,
     crate::run::self_test::FEATURE_NAME,
+    crate::chats::FEATURE,
 ];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;

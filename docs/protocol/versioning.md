@@ -24,6 +24,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `install_cli` | `install_cli` | Installer result | [Installation](inventory.md#install-cli) |
 | `cli_update` | `cli_update` | Check or update result | [Updates](inventory.md#check-and-update) |
 | `self_test` | `self_test` | Self test report | [Self test](inventory.md#self-test) |
+| `chat_change` | `chat_change` | Delete and archive of a chat | [Delete and archive](../reference/delete-chats.md) |
 | `windows_install` | `windows_install: true` | Windows installer sources | [Installation](inventory.md#install-cli) |
 | `run_user_cli` | `permissions: "user_cli"` | Configured run support, `session_busy` without images or `max_used_percent` | [Configured runs](../reference/configured-run-behavior.md) |
 | `usage_headroom` | `max_used_percent` | `usage_readings`, guard errors | [Limits](run-limits.md) |

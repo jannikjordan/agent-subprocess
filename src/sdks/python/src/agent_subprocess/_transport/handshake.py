@@ -5,6 +5,7 @@ import logging
 import math
 
 from .._auth import AuthOperation
+from .._chats import ChatOperation
 from .._codec.errors import WireError
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
@@ -27,6 +28,8 @@ API_KEY_FEATURE = "api_key_auth"
 COMPACT_FEATURE = "run_compact"
 # The `hello` feature of a self test.
 SELF_TEST_FEATURE = "self_test"
+# The `hello` feature of deleting and archiving a chat.
+CHAT_CHANGE_FEATURE = "chat_change"
 
 
 def missing_for(operation: object, hello: Hello) -> RunError | None:
@@ -40,6 +43,8 @@ def missing_for(operation: object, hello: Hello) -> RunError | None:
         return RunError("unsupported_setting", INPUT_MESSAGES["old_core_compact"])
     if isinstance(operation, SelfTestOperation) and SELF_TEST_FEATURE not in hello.features:
         return RunError("unsupported_setting", INPUT_MESSAGES["old_core_self_test"])
+    if isinstance(operation, ChatOperation) and CHAT_CHANGE_FEATURE not in hello.features:
+        return RunError("unsupported_setting", INPUT_MESSAGES["old_core_chat_change"])
     return None
 
 

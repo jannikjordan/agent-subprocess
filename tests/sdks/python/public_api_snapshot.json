@@ -1,6 +1,9 @@
 {
   "all": [
     "CompactResult",
+    "ArchiveChatResult",
+    "ChatError",
+    "DeleteChatResult",
     "SelfTestFeature",
     "SelfTestReport",
     "SelfTestResult",
@@ -128,6 +131,133 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          }
+        ]
+      }
+    },
+    "ArchiveChatResult": {
+      "kind": "class",
+      "doc": "`outcome` is `archived`, `already_archived` or `error`, and `error` says why.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, error: agent_subprocess.ChatError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.ChatError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ChatError": {
+      "kind": "class",
+      "doc": "Why a chat was not changed. `remaining` names the chats of the call, the\nchat and its sub-agents, not proven deleted or not archived, where known.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None, resets_at: datetime.datetime | None = None, remaining: tuple[str, ...] = ()) -> None",
+        "fields": [
+          {
+            "name": "code",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tool",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resets_at",
+            "type": "datetime.datetime | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remaining",
+            "type": "tuple[str, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "DeleteChatResult": {
+      "kind": "class",
+      "doc": "`outcome` is `deleted`, `not_found` or `error`, and `error` says why.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, error: agent_subprocess.ChatError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.ChatError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -1127,6 +1257,11 @@
       "kind": "class",
       "doc": "Launch local official provider CLIs with a shared session API.",
       "methods": {
+        "archive_chat": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], session_id: str, *, cwd: str | pathlib.Path, deadline_seconds: float = 60) -> agent_subprocess.ArchiveChatResult",
+          "doc": "Move one saved chat and its sub-agents to the archive of the CLI."
+        },
         "auth_status": {
           "kind": "coroutine",
           "signature": "(self, provider: Literal['codex', 'claude'], *, include_identity: bool = False, deadline_seconds: float = 15) -> agent_subprocess.AuthResult",
@@ -1141,6 +1276,11 @@
           "kind": "coroutine",
           "signature": "(self, provider: Literal['codex', 'claude'], session_id: str, *, cwd: str | pathlib.Path, model: str | None = None, deadline_seconds: float = 300) -> agent_subprocess.CompactResult",
           "doc": "Shorten a persistent `prompt_only` chat, with every protection of such a run.\n\nClaude or Codex. It costs at least one model request of the plan. After a\nstop or a failure it is open whether the chat was shortened; it can be\ncontinued."
+        },
+        "delete_chat": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], session_id: str, *, cwd: str | pathlib.Path, deadline_seconds: float = 60) -> agent_subprocess.DeleteChatResult",
+          "doc": "Delete one saved chat and its sub-agents. This cannot be undone."
         },
         "grant_workspace_trust": {
           "kind": "coroutine",

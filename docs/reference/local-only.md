@@ -57,6 +57,7 @@ It has one row per function: closed by a switch, closed because no call starts i
 | Sign-in: `code`, `gui` and `terminal` for Claude, `device` for Codex | Offered, see [Sign-in](#sign-in) |
 | Claude and Codex update check and update | Offered, see [Updates](#updates) |
 | [Self test](self-test.md) | Offered, for the features that the runs above offer |
+| Codex [`delete_chat()` and `archive_chat()`](delete-chats.md) of chats the mode started | Offered, without a prompt |
 | Interactive chats and `user_cli` runs | Refused |
 | Images, image generation, web search and other provider tools | Refused |
 | Workspace trust changes, CLI install, other sign-in methods | Refused |

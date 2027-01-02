@@ -238,6 +238,19 @@ impl Namespace {
         Ok(file)
     }
 
+    /// A claim file that may hold a record, private as a claim is.
+    pub(crate) fn open_record(&self, path: &Path) -> io::Result<File> {
+        let descriptor = self.descriptor("")?;
+        let file = Self::open_handle(
+            path,
+            &descriptor.attributes(),
+            GENERIC_READ | GENERIC_WRITE,
+            OPEN_ALWAYS,
+        )?;
+        self.verify_acl(&file, true, Container::Regular, |_| true)?;
+        Ok(file)
+    }
+
     /// Open a trust lock without imposing the session-claim ownership policy.
     pub(crate) fn open_workspace_lock(path: &Path) -> io::Result<File> {
         let open_existing = |access| Self::open_lock(path, null_mut(), access, OPEN_EXISTING);
@@ -249,7 +262,22 @@ impl Namespace {
         }
     }
 
+    /// A lock file, which holds nothing.
     fn open_lock(
+        path: &Path,
+        security: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        access: u32,
+        disposition: u32,
+    ) -> io::Result<File> {
+        let file = Self::open_handle(path, security, access, disposition)?;
+        if file.metadata()?.len() != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    }
+
+    /// A plain file that is no link.
+    fn open_handle(
         path: &Path,
         security: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
         access: u32,
@@ -273,9 +301,7 @@ impl Namespace {
         }
         let file = unsafe { File::from_raw_handle(handle) };
         let info = file.metadata()?;
-        if !info.is_file()
-            || info.len() != 0
-            || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        if !info.is_file() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

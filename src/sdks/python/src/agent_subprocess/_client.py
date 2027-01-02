@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from . import _protocol_tables
+from . import _chats, _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
 from ._settings import snapshot
@@ -31,8 +31,7 @@ from ._api_key import ApiKeyAuth
 from ._compact import CompactOperation, CompactResult, compact_request, settle_compact
 from ._self_test import SelfTestFeature, SelfTestOperation, SelfTestReport
 from ._models import (
-    AppToolEvent,
-    ToolInventory,
+    AppToolEvent, ToolInventory,
     EventKind, Prompt, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunSettingError, RunUsage,
     SessionRequest, TaskReport,
 )
@@ -403,6 +402,8 @@ class Client:
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
 
+    delete_chat, archive_chat = _chats.delete_chat, _chats.archive_chat
+
     async def compact(
         self, provider: Provider, session_id: str, *, cwd: str | Path, model: str | None = None,
         deadline_seconds: float = 300,
@@ -495,7 +496,7 @@ class Client:
             self._executables.get(provider),
         ))
 
-    async def _maintain(self, operation: InstallOperation | UpdateOperation | SelfTestOperation):
+    async def _maintain(self, operation: InstallOperation | UpdateOperation | SelfTestOperation | _chats.ChatOperation):
         """Run one operation without events and settle its core when cancelled."""
         transport = self._carry(operation)
         try:

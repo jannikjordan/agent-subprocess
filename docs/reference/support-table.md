@@ -52,6 +52,7 @@ Check which features have live evidence for each provider and OS.
 | [Image input](images.md#provider-image-support) [12] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Codex image generation](native-tools.md#codex-image-generation) [14] | ❌ | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ |
 | [CLI update check and update](installers.md#check-and-update-a-cli), official installs ([library runs](../evidence/accounts.md#library-runs)) | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Delete and archive a chat](delete-chats.md), Windows with no fake-CLI run | ❌ | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ |
 | [Self test](self-test.md), fake-CLI and one live run per provider | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Native run turn limit](usage.md#provider-turn-limit-support) | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |

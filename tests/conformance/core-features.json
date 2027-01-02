@@ -104,6 +104,7 @@
     "local_only",
     "api_key_auth",
     "run_compact",
-    "self_test"
+    "self_test",
+    "chat_change"
   ]
 }
