@@ -42,7 +42,7 @@ pub(super) struct Children {
     /// What is shown of each execution, when the app sees sub-agents.
     pub(super) output: VecDeque<((String, String), TurnEvents)>,
     /// Requests by their ticket in the ledger.
-    pub(super) asked: BTreeMap<u64, Asked>,
+    asked: BTreeMap<u64, Asked>,
     pub interrupts: HashSet<RequestId>,
     /// The `thread/read` requests that are out, and the children they read.
     pub(super) reads: HashMap<RequestId, String>,
