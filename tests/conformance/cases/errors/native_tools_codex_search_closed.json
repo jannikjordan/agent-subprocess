@@ -34,7 +34,7 @@
         "code": "unsupported_setting",
         "tool": "web_search",
         "reason": "unverified",
-        "message_contains": "verify that the local exec tool is absent"
+        "message_contains": "Restricted Codex runs offer no web search"
       }
     },
     "observed": {

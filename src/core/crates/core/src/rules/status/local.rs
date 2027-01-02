@@ -113,7 +113,6 @@ fn route(
         api_key: has(api_key::FEATURE),
         output_schema: has("output_schema"),
         reports: has("reports"),
-        answer_deltas: has("answer_deltas"),
         turn_limit: has("max_turns"),
     }
 }

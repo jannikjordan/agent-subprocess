@@ -102,7 +102,6 @@ impl CheckFrame {
             api_key: set("auth").text() == Some("api_key"),
             output_schema: !set("output_schema").is_null(),
             reports: !set("reports").is_null(),
-            answer_deltas: set("answer_deltas").truthy(),
             turn_limit: !set("max_turns").is_null(),
         })
     }

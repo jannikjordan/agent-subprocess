@@ -67,6 +67,10 @@ impl<'a> Probe<'a> {
         self.executable.is_some_and(|words| words.len() > 1)
     }
 
+    fn run_target(&self) -> (Provider, LocalOnly, &Path) {
+        (self.provider, self.local_only, self.cwd)
+    }
+
     fn base_run(&self, permission: Permission, session: Session<'_>) -> Result<Launch> {
         base_run(self.provider, self.local_only, self.cwd, permission, session)
     }
@@ -89,6 +93,25 @@ fn base_run(
         }
         Provider::Claude => claude_launch(permission, None, None, "text", session),
     })
+}
+
+/// The launch a run that asks for `opt_in` takes, so that the probe asks for
+/// what that launch needs.
+fn opt_in_launch(
+    (provider, local_only, cwd): (Provider, LocalOnly, &Path),
+    permission: Permission,
+    session: Session<'_>,
+    opt_in: RunOptIn,
+) -> Result<Launch> {
+    // Live text of a restricted Codex run streams on the isolated thread.
+    if provider == Provider::Codex && opt_in == RunOptIn::AnswerDeltas && permission == Permission::PromptOnly {
+        return Ok(codex_app_server::local_only::launch(config_path(cwd)?));
+    }
+    let mut launch = base_run(provider, local_only, cwd, permission, session)?;
+    if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
+        launch.add_opt_in_option(provider, opt_in);
+    }
+    Ok(launch)
 }
 
 /// The launches every usable installation declares: the account status and a
@@ -340,10 +363,7 @@ impl RouteChecks<'_, '_> {
             self.check(probe, (key, tools), &[account, &launch]).await?;
         }
         for opt_in in RunOptIn::ALL {
-            let mut launch = probe.base_run(permission, session)?;
-            if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
-                launch.add_opt_in_option(provider, opt_in);
-            }
+            let launch = opt_in_launch(probe.run_target(), permission, session, opt_in)?;
             let key = format!("{prefix}/{}", opt_in.name());
             self.check(probe, (key, listed), &[account, &launch]).await?;
         }
@@ -500,4 +520,22 @@ async fn account_info(
     }
     info.limits = account.limits;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run with live text takes another launch than a plain one.
+    #[test]
+    fn the_probe_asks_for_the_launch_of_a_restricted_codex_stream() {
+        let cwd = crate::system::platform::TemporaryDirectory::for_test();
+        let target = (Provider::Codex, LocalOnly::Off, cwd.path());
+        let scope = |permission, opt_in| {
+            opt_in_launch(target, permission, Session::Ephemeral, opt_in).unwrap().scope
+        };
+        assert_eq!(scope(Permission::PromptOnly, RunOptIn::AnswerDeltas), ["app-server"]);
+        assert_eq!(scope(Permission::PromptOnly, RunOptIn::OutputSchema), ["exec"]);
+        assert_eq!(scope(Permission::WorkspaceRead, RunOptIn::AnswerDeltas), ["exec"]);
+    }
 }

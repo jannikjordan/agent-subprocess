@@ -63,9 +63,10 @@ def cases(os_name, eligible=verified):
         if extra:
             reasons.append(f'{title} cannot combine {labels} in one run.')
         if provider == 'codex':
-            reasons.append('Codex live answer deltas (answer_deltas=True) are unavailable with '
-                           f'permissions="{profile}". Isolated exec sends snapshots. '
-                           'Codex CLI 0.177.4 App Server lacks the isolation switches.')
+            if profile == 'workspace_read':
+                reasons.append('Codex live answer deltas (answer_deltas=True) are unavailable with '
+                               f'permissions="{profile}". A restricted Codex run streams on a thread without '
+                               'a shell tool, which Codex needs to read the workspace.')
             if 'reports' in extra and retention != 'ephemeral':
                 reasons.append('Codex task reports (reports) require fresh ephemeral exec instructions.')
         if profile == 'workspace_read' and os_name != 'darwin':
@@ -76,10 +77,11 @@ def cases(os_name, eligible=verified):
                 yield fields, None
                 continue
             retained = {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}[retention]
-            reasons.append(f'Claude live answer streaming (answer_deltas=True) is unverified for permissions="{profile}" '
+            reasons.append(f'{title} live answer streaming (answer_deltas=True) is unverified for permissions="{profile}" '
                            f'with {retained} on {os_label} in this build.')
         for name in names:
-            if provider == 'codex' and name == 'answer_deltas':
+            if (provider == 'codex' and name == 'answer_deltas'
+                    and not eligible(name, provider, os_name, 'prompt_only')):
                 qualified = all(eligible(feature, provider, os_name, 'user_cli')
                                 for feature in ('run_user_cli', name))
                 reasons.append(CODEX_D.split('. ', 1)[1] if qualified else CODEX_D)
@@ -100,13 +102,14 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('tags', case)
         wire = case['request']
         request = RunRequest(wire['provider'], '.', Prompt.text(wire['prompt']['text']),
-                             answer_deltas=wire['answer_deltas'])
+                             permissions=wire['permissions'], answer_deltas=wire['answer_deltas'])
         for host in own_rows('darwin', 'linux', 'win32'):
             with self.subTest(host=host):
                 with self.assertRaises(RunSettingError) as caught:
                     preflight(request)
-                self.assertEqual({'code': caught.exception.code, 'message': caught.exception.message},
-                                 case['expect']['result']['error'])
+                expected = case['expect']['result']['error']
+                self.assertEqual(caught.exception.code, expected['code'])
+                self.assertIn(expected['message_contains'], caught.exception.message)
 
     async def test_every_clean_d_selection_and_overlap_on_three_entry_paths(self):
         for os_name in ('darwin', 'linux', 'win32'):

@@ -88,7 +88,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
                 error = refused.exception
                 self.assertEqual((error.code, error.tool, error.reason),
                                  ("unsupported_setting", "web_search", "unverified"))
-                self.assertIn("verify that the local exec tool is absent", error.message)
+                self.assertIn("Restricted Codex runs offer no web search", error.message)
 
     def test_artifact_metadata_is_decoded_only_for_an_image_destination(self):
         hello = json.dumps({

@@ -169,7 +169,7 @@ Persistent Claude terminal handoff passed in both directions with a pre-trusted 
 [Handoff evidence](docs/evidence/interactive.md#claude-code-terminal-handoff)
 
 - Claude task reports were still unqualified in 0.6.0 (#142).
-- Clean Codex deltas remain deferred.
+- Codex deltas without user CLI setup come only from restricted runs, on the isolated thread.
 - Claude reports are supported on macOS for fresh ephemeral, fresh persistent and resumed `prompt_only` runs.
 - Both providers support schemas on those routes on macOS, Linux x64 and Windows 11.
   [Schema support](docs/reference/structured-output.md#provider-schema-support)
