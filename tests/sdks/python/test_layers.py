@@ -19,10 +19,10 @@ LAYERS = (
     "_codec.errors _codec.outbound _codec.line_reader _codec.exact_payload _codec.frame_reader _codec.results "
     "_codec.run_request _codec.providers _codec.check _codec.inbound _codec.session",
     "_settings",
-    "_install _update _self_test _trust _auth _transport.decision _transport.locate _transport.spawn _transport.exit_watch",
+    "_install _update _self_test _chats _trust _auth _transport.decision _transport.locate _transport.spawn _transport.exit_watch",
     "_operations.requests", "_transport.startup _transport.check_stage", "_transport.core_process",
     "_transport.flow _transport.lifecycle _transport.launch _transport.handshake _transport.reader _transport.deciding",
-    "_transport.core_transport", "_run_check _compact", "_status _local_only _chats", "_session_queue", "_session_api", "_client",
+    "_transport.core_transport", "_run_check _compact", "_status _local_only", "_session_queue", "_session_api", "_client",
 )
 UPWARD = """
 _auth:AuthSession -> _transport.core_transport

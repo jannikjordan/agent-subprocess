@@ -49,8 +49,9 @@ After a failure whose outcome is open, such as a deadline or a CLI that stopped,
 again with the same ID and folder. It finishes the delete.
 
 Until then the library refuses every other write to the chat and to its sub-agents: resume, `compact()`,
-chats and `archive_chat()`. The record of the unfinished delete lies beside the writer claims, per
-account folder. Two accounts that share their chats through a linked `sessions` folder do not see each
+chats and `archive_chat()`.
+
+The record of the unfinished delete lies beside the writer claims, per account folder. Two accounts that share their chats through a linked `sessions` folder do not see each
 other's records: the other account can still open such a chat until the delete is finished.
 
 If the record cannot be read, the error names its file. Remove that file from the library's claims
@@ -64,5 +65,5 @@ folder and call `delete_chat` again.
   user can write, are refused.
 - Codex keeps log rows that name the ID (`logs_2.sqlite`).
 - With [local calls only](local-only.md), only chats that the mode started can be deleted or archived.
-  Without the mode, such a chat is deleted like any other and its record of the mode goes with it,
-  as a resume without the mode takes the record away too.
+- Without the mode, such a chat is deleted like any other. Its record of the mode goes with it, as a
+  resume without the mode takes the record away too.
