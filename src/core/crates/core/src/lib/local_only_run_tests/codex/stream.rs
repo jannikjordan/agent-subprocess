@@ -267,21 +267,42 @@ async fn live_text_takes_no_output_schema() {
     assert!(fake.observations().is_empty(), "nothing may start");
 }
 
-#[tokio::test]
-async fn live_text_over_the_output_budget_ends_the_run() {
-    let fake = host();
+/// An answer of five quarters of the output budget.
+fn over_the_budget() -> Vec<Value> {
     // The fake writes out `$repeat`: a scenario is too small to hold the text.
     let part = json!({"$repeat":"x", "count":MAX_ANSWER_BYTES / 4});
     // Only `emit` writes `$repeat` out.
     let large = json!({"emit":in_turn("item/agentMessage/delta", json!({"itemId":"a", "delta":part}))["send"]});
     let mut messages = vec![item("item/started", "a", Some("final_answer"), "")];
     messages.extend((0..5).map(|_| large.clone()));
-    let server = writes(Server::new(), messages);
+    messages
+}
+
+#[tokio::test]
+async fn live_text_over_the_output_budget_ends_the_run() {
+    let fake = host();
+    let server = writes(Server::new(), over_the_budget());
     let (result, events) = heard(&fake, &server, json!({}), true).await;
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["error"]["code"], "protocol_error", "{result}");
     assert_eq!(result["error"]["message"], "The CLI exceeded the 4 MiB answer limit.", "{result}");
     assert_eq!(events.len(), 4, "{}", events.len());
+}
+
+/// Codex never answers `turn/start`, so the text stays held.
+#[tokio::test]
+async fn held_text_over_the_output_budget_ends_the_run() {
+    let fake = host();
+    let mut server = Server::new();
+    server.early = over_the_budget();
+    let mut script = server.script();
+    let reply = script.iter().position(|step| step["send"]["result"]["turn"].is_object()).unwrap();
+    script[reply] = json!({"sleep_ms":60000});
+    install_script(&fake, script);
+    let frame = run_frame(&fake, &json!({"provider":"codex", "answer_deltas":true, "deadline_seconds":8.0}));
+    let (result, events) = dispatch_heard(&fake, frame, true).await;
+    assert_eq!(result["error"]["message"], "The CLI exceeded the 4 MiB answer limit.", "{result}");
+    assert!(events.iter().all(|event| event["kind"] != "answer_delta"), "{}", events.len());
 }
 
 #[tokio::test]
