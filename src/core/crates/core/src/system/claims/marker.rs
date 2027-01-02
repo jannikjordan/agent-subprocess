@@ -70,11 +70,8 @@ impl Store {
         })
     }
 
-    /// The record on the chat whose claim is held, for a delete of `root`. A
-    /// record that cannot be read or is of something else stops the call and is
-    /// never passed over. The one of a former root that lists `root` does not
-    /// stand in the way of its own delete and counts as none.
-    pub(crate) fn marker(&self, claim: &Claim, root: &str, workspace: &Path) -> Result<Option<Marker>, Failure> {
+    /// The record on the chat whose claim is held, whoever's it is.
+    pub(crate) fn record_on(&self, claim: &Claim) -> Result<Option<Marker>, Failure> {
         let path = self.marker_path(claim)?;
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -88,7 +85,18 @@ impl Store {
             }
             Ok(serde_json::from_slice(&bytes)?)
         };
-        let found = read().map_err(|_| unusable(&path))?;
+        read().map(Some).map_err(|_| unusable(&path))
+    }
+
+    /// The record on the chat whose claim is held, for a delete of `root`. A
+    /// record that cannot be read or is of something else stops the call and is
+    /// never passed over. The one of a former root that lists `root` does not
+    /// stand in the way of its own delete and counts as none.
+    pub(crate) fn marker(&self, claim: &Claim, root: &str, workspace: &Path) -> Result<Option<Marker>, Failure> {
+        let path = self.marker_path(claim)?;
+        let Some(found) = self.record_on(claim)? else {
+            return Ok(None);
+        };
         if found.root != root {
             let former = found.chats.iter().any(|chat| chat == root);
             return if former { Ok(None) } else { Err(Failure::new("session_busy", PART_OF)) };

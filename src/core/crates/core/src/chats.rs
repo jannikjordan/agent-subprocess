@@ -88,6 +88,8 @@ pub(crate) struct Target {
     held: Vec<Claim>,
     /// The record of an unfinished delete of this chat.
     marker: Option<Marker>,
+    /// What each held chat had recorded before this call wrote to it.
+    before: Vec<Option<Marker>>,
     /// Whether "local calls only" started this chat in this workspace; `None`
     /// where the mode records nothing about it.
     pub(crate) recorded: Option<bool>,
@@ -129,11 +131,11 @@ impl Target {
             .iter()
             .try_for_each(|claim| {
                 due()?;
+                let before = self.store.record_on(claim)?;
+                let agrees = before.as_ref() == Some(&marker);
+                self.before.push(before);
                 // A record that already agrees is not written again.
-                if self.store.marker(claim, &self.id, &self.workspace)?.as_ref() == Some(&marker) {
-                    return Ok(());
-                }
-                self.store.write_marker(claim, &marker)
+                if agrees { Ok(()) } else { self.store.write_marker(claim, &marker) }
             })
             .and_then(|()| self.held.first().map_or(Ok(()), |root| self.store.forget(root)));
         if written.is_err() && fresh {
@@ -142,13 +144,18 @@ impl Target {
         written
     }
 
-    /// Nothing was changed: put the entry back and take the record away.
+    /// Nothing was changed: put the entry back, and on each chat written to
+    /// the record it had, such as that of a former root, or none.
     pub(crate) fn withdraw(&self) -> std::result::Result<(), Failure> {
         let mode = self.marker.as_ref().and_then(|marker| marker.mode.as_deref());
         if let (Some(root), Some(mode)) = (self.held.first(), mode) {
             self.store.keep_entry(root, &self.workspace, mode)?;
         }
-        self.held.iter().rev().try_for_each(|claim| self.store.remove_marker(claim))
+        let written = self.held.iter().zip(&self.before);
+        written.rev().try_for_each(|(claim, before)| match before {
+            Some(record) => self.store.write_marker(claim, record),
+            None => self.store.remove_marker(claim),
+        })
     }
 }
 
@@ -269,6 +276,7 @@ async fn claim(
         environment,
         held: vec![claim],
         marker,
+        before: Vec::new(),
         recorded,
         mode: entry.flatten(),
         remaining: Vec::new(),

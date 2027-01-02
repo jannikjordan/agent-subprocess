@@ -135,6 +135,14 @@ class ChatSafetyTest(ChatCase):
                 self.family(mode)
                 await self.assert_untouched("session_busy", "changed during the call")
 
+    async def test_a_refused_delete_of_a_sub_agent_keeps_the_record_of_its_former_root(self):
+        self.family("leaves_members")
+        await self.delete()
+        kept = {path: path.read_bytes() for path in self.markers()}
+        self.mode("active_writer")
+        self.assert_failed(await self.delete(CHILD), "session_busy")
+        self.assertEqual({path: path.read_bytes() for path in self.markers()}, kept)
+
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
         await self.delete()
