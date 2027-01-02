@@ -45,6 +45,8 @@ struct Change {
     id: String,
     chats: Vec<String>,
     confirmed: bool,
+    /// Any notification that fits the request, of whichever of its chats.
+    noticed: bool,
     /// A notification that does not fit the request, or one beside a refusal.
     contradicted: bool,
     refused: bool,
@@ -54,6 +56,7 @@ impl Change {
     fn notice(&mut self, method: &str, thread: Option<&str>) {
         let fits = method == self.done && thread.is_some_and(|id| self.chats.iter().any(|chat| chat == id));
         self.contradicted |= !fits || self.refused;
+        self.noticed |= fits;
         self.confirmed |= fits && thread == Some(&self.id);
     }
 }
@@ -78,7 +81,7 @@ impl Server {
     /// Whether the chats are certainly as they were: nothing was asked, or the
     /// request was refused and nothing said otherwise.
     pub(super) fn unchanged(&self) -> bool {
-        self.change.as_ref().is_none_or(|change| change.refused && !change.confirmed && !change.contradicted)
+        self.change.as_ref().is_none_or(|change| change.refused && !change.noticed && !change.contradicted)
     }
 
     /// Something Codex said does not fit the request, so no outcome is proven.
@@ -129,7 +132,7 @@ impl Server {
         let (id, chats) = (id.to_owned(), chats.to_vec());
         let params = json!({"threadId": id});
         self.change =
-            Some(Change { done, id: id.clone(), chats: chats.clone(), confirmed: false, contradicted: false, refused: false });
+            Some(Change { done, id: id.clone(), chats: chats.clone(), confirmed: false, noticed: false, contradicted: false, refused: false });
         match self.call(method, params).await? {
             Ok(answer) if answer == json!({}) => {}
             Ok(_) => return Err(open_outcome().into()),
@@ -137,7 +140,7 @@ impl Server {
                 let failure = rejected(&error, &id, &chats);
                 let Some(change) = self.change.as_mut() else { return Err(open_outcome().into()) };
                 change.refused = failure.message != OPEN;
-                let told = change.confirmed || change.contradicted;
+                let told = change.noticed || change.contradicted;
                 return Err(if told { open_outcome() } else { failure }.into());
             }
         }

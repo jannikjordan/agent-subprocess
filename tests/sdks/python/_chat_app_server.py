@@ -145,8 +145,8 @@ def main():
                 send({"id": request, "result": "deleted"})
             elif mode == "other_held":
                 refuse("thread 00000000-0000-4000-8000-00000000ffff already has an active writer")
-            elif mode == "refused_with_notice":
-                notice("thread/deleted", chat)
+            elif mode in ("refused_with_notice", "refused_after_a_child_notice"):
+                notice("thread/deleted", chat if mode == "refused_with_notice" else tree(chat)[1])
                 refuse(f"thread {chat} already has an active writer")
             elif mode == "stale":
                 # The notice went out before the request; only the answer follows.

@@ -160,7 +160,8 @@ class ChatSafetyTest(ChatCase):
 
     async def test_only_a_confirmation_of_this_request_counts(self):
         for mode in ("no_notice", "bad_notice", "stray_response", "extra_answer",
-                     "renames_upper", "other_held", "late_foreign", "wrong_kind", "refused_with_notice"):
+                     "renames_upper", "other_held", "late_foreign", "wrong_kind", "refused_with_notice",
+                     "refused_after_a_child_notice"):
             with self.subTest(mode):
                 self.family(mode)
                 self.assert_failed(await self.delete(), "provider_error", "outcome is open")
