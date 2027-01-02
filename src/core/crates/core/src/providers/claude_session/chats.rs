@@ -53,8 +53,12 @@ fn look(target: &Target, due: &Due) -> std::result::Result<(Account, Option<(Fou
     let account = Account::open(home)?;
     let folder = target.recorded_files().map(|files| files.folder.as_str());
     let found = account.find(&target.id, folder, due)?;
+    // A test holds the core here, between the search and its proof.
+    #[cfg(debug_assertions)]
+    crate::base::hooks::exit_gate("chat-looked");
     // Also before the chat counts as absent.
     target.store.verify_launch_path()?;
+    account.unchanged()?;
     let Some(found) = found else {
         return Ok((account, None));
     };
@@ -193,6 +197,11 @@ fn archive(target: &mut Target, due: &Due) -> Result<Outcome> {
     if records::prompted_after(open(&transcript)?, time, due)? {
         return Err(Failure::new("provider_error", CLOCK).into());
     }
+    // A test holds the core here, between the second reading and the mark.
+    #[cfg(debug_assertions)]
+    crate::base::hooks::exit_gate("chat-marking");
+    due()?;
+    unchanged(target, (&account, &found), &stamp)?;
     target.remaining = vec![target.id.clone()];
     found.mark_archived(&target.id, &at, due)?;
     Ok(Outcome::Archived)

@@ -165,6 +165,10 @@ impl Found {
                 file.sync_all()
             });
             file.map_err(|_| unmarked())?;
+            // Nor is it published in a folder of another spelling.
+            if !self.holds_exactly(id)? {
+                return Err(untrusted());
+            }
             due()?;
             std::fs::rename(&beside, &mark).map_err(|_| unmarked())?;
             let read = std::fs::read_to_string(&mark).ok().filter(|read| *read == text);

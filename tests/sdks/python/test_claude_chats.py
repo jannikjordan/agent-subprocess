@@ -91,6 +91,9 @@ class ClaudeChatCase(unittest.IsolatedAsyncioTestCase):
         home = home or self.home
         return sorted(path.relative_to(home).as_posix() for path in home.rglob(f"*{chat}*"))
 
+    def ignores_case(self):
+        return (self.root / "WORK").exists()
+
     def tree(self, home=None):
         """Every file and folder of the account folder, each file with its content."""
         home = home or self.home
@@ -182,7 +185,7 @@ class ClaudeDeleteTest(ClaudeChatCase):
         link = self.root / "linked-work"
         link_folder(link, self.work)
         spellings = [("link in the records", {"cwd": link}, {}), ("link in the call", {}, {"cwd": link})]
-        if sys.platform in ("darwin", "win32"):
+        if self.ignores_case():
             spellings.append(("case", {"cwd": self.root / "WORK"}, {}))
         for name, records, call in spellings:
             with self.subTest(name):
@@ -438,6 +441,30 @@ class ClaudeInterruptedDeleteTest(ClaudeChatCase):
                 stream.write("{}\n")
         self.assert_failed(await running, "session_busy", "changed")
 
+    async def test_a_folder_of_chats_swapped_during_a_search_is_not_absence(self):
+        self.transcript()
+        for name in ("first", "second"):
+            (self.root / name).mkdir(mode=0o700)
+        (self.home / "projects").rename(self.root / "first" / "projects")
+        (self.root / "second" / "projects").mkdir(mode=0o700)
+        link = self.home / "projects"
+        link_folder(link, self.root / "first" / "projects")
+        async with self.held("chat-looked", call=lambda: self.delete(MISSING)) as running:
+            if sys.platform == "win32":
+                os.rmdir(link)
+            else:
+                link.unlink()
+            link_folder(link, self.root / "second" / "projects")
+        self.assert_failed(await running, "unsupported_setting", "vouch")
+
+    async def test_a_change_during_the_clock_check_stops_the_mark(self):
+        transcript = self.transcript()
+        async with self.held("chat-marking", call=self.archive) as running:
+            with transcript.open("a", encoding="utf-8") as stream:
+                stream.write("{}\n")
+        self.assert_failed(await running, "session_busy", "changed")
+        self.assertFalse((transcript.with_suffix("") / "archived.json").exists())
+
     async def test_a_record_that_names_no_single_project_folder_is_not_used(self):
         await self.half_deleted()
         marker = self.markers()[0]
@@ -490,8 +517,9 @@ class ClaudeArchiveTest(ClaudeChatCase):
         self.assert_failed(await self.archive(), "provider_error", "clock")
         self.assertEqual(self.tree(), before)
 
-    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "the file system has to ignore case")
     async def test_a_folder_of_another_spelling_gets_no_mark(self):
+        if not self.ignores_case():
+            self.skipTest("the file system tells the spellings apart")
         self.transcript()
         other = self.file(f"projects/{self.folder}/{CHAT.upper()}/a").parent
         self.assert_failed(await self.archive(), "unsupported_setting", "vouch")
