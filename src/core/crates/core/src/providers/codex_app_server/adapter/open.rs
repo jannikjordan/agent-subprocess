@@ -505,3 +505,59 @@ fn effective_selection(
     }
     Ok(effective)
 }
+
+#[cfg(all(test, unix))]
+mod retention_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
+        let (events, _received) = ProviderEvents::for_test();
+        let (input, _peer) = tokio::io::duplex(64 * 1024);
+        let (mut stdout, output) = tokio::io::duplex(8192);
+        let answer = json!({"id":1, "result":{"userAgent":"synthetic", "codexHome":"/synthetic",
+            "platformFamily":"unix", "platformOs":"linux"}});
+        stdout.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+        let request = NativeSession {
+            cwd: "/synthetic".into(),
+            selection: ModelSelection { model: None, effort: None },
+            family: None,
+            generation: 1,
+            trust_workspace: false,
+            mode: "ask".into(),
+            resume: None,
+            title: None,
+            ephemeral: true,
+            screen: None,
+            close_diagnostic: None,
+            context_events: false,
+            context_window: None,
+        };
+        let server = AppServer {
+            argv: vec![],
+            environment: vec![],
+            store: Store::new(Provider::Codex, None),
+            configured: false,
+            settings: CodexSettings::default(),
+            local_only: LocalOnly::Off,
+        };
+        let startup = Instant::now() + Duration::from_secs(10);
+        let mut connection = Connection::initialized(
+            Box::new(input), Box::new(output), &request, &server, &events, startup,
+        )
+        .await
+        .unwrap();
+        events.ledger(|ledger| ledger.verifying());
+        let params = json!({"threadId":"child", "turnId":"turn", "itemId":"item"});
+        connection
+            .child_request(RequestId::Number(7), "item/commandExecution/requestApproval", params, None)
+            .await
+            .unwrap();
+        // The writer task has not run, so the queue fills.
+        while connection.writer.respond(&RequestId::Number(0), json!({})).is_ok() {}
+        events.ledger(|ledger| ledger.refuse_unshown());
+        connection.sweep(None).await.unwrap_err();
+        assert_eq!(connection.agents.asked.len(), 1);
+    }
+}
