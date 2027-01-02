@@ -5,9 +5,10 @@
 use super::entry::path_hash;
 use super::{Claim, Namespace, Store};
 use crate::base::failure::Failure;
+use crate::providers::is_session_id;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// A record names one chat tree; a larger file is none.
@@ -29,6 +30,8 @@ pub(crate) struct Marker {
     workspace: String,
     /// The root and its sub-agents.
     pub(crate) chats: Vec<String>,
+    /// The mode of the entry of "local calls only" that the delete took away.
+    pub(crate) mode: Option<String>,
 }
 
 impl Store {
@@ -49,7 +52,13 @@ impl Store {
     }
 
     /// A record of the delete of `root` and its sub-agents.
-    pub(crate) fn marker_of(&self, root: &str, workspace: &Path, chats: &[String]) -> Result<Marker, Failure> {
+    pub(crate) fn marker_of(
+        &self,
+        root: &str,
+        workspace: &Path,
+        chats: &[String],
+        mode: Option<String>,
+    ) -> Result<Marker, Failure> {
         let binding = self.binding.get().ok_or_else(unwritten)?;
         Ok(Marker {
             provider: self.provider.name().to_owned(),
@@ -57,6 +66,7 @@ impl Store {
             root: root.to_owned(),
             workspace: path_hash(workspace),
             chats: chats.to_vec(),
+            mode,
         })
     }
 
@@ -71,25 +81,52 @@ impl Store {
         }
         let read = || -> io::Result<Marker> {
             let mut bytes = Vec::new();
-            self.marker_file(claim)?.take(MAX_MARKER_BYTES).read_to_end(&mut bytes)?;
+            Namespace::new()?.open_record(&path)?.take(MAX_MARKER_BYTES).read_to_end(&mut bytes)?;
             Ok(serde_json::from_slice(&bytes)?)
         };
         let found = read().map_err(|_| unusable(&path))?;
         if found.root != root {
             return Err(Failure::new("session_busy", PART_OF));
         }
-        let expected = self.marker_of(root, workspace, &found.chats)?;
-        if found == expected { Ok(Some(found)) } else { Err(unusable(&path)) }
+        let expected = self.marker_of(root, workspace, &found.chats, found.mode.clone())?;
+        let chats: BTreeSet<&str> = found.chats.iter().map(String::as_str).filter(|id| is_session_id(id)).collect();
+        let whole = chats.len() == found.chats.len() && chats.contains(root) && chats.contains(claim.id.as_str());
+        if whole && found == expected { Ok(Some(found)) } else { Err(unusable(&path)) }
     }
 
+    /// A sub-agent's record has to be the named chat's, or none.
+    pub(crate) fn agreeing(
+        &self,
+        claim: &Claim,
+        root: &str,
+        workspace: &Path,
+        known: Option<&Marker>,
+    ) -> Result<(), Failure> {
+        match self.marker(claim, root, workspace)? {
+            Some(found) if Some(&found) != known => Err(unusable(&self.marker_path(claim)?)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Publish the record whole or not at all: written beside it and renamed.
+    /// The claim keeps one writer per record.
     pub(crate) fn write_marker(&self, claim: &Claim, marker: &Marker) -> Result<(), Failure> {
+        let path = self.marker_path(claim)?;
+        let beside = path.with_extension("deleting-new");
         let write = || -> io::Result<()> {
             let bytes = serde_json::to_vec(marker)?;
-            let mut file = self.marker_file(claim)?;
-            file.set_len(0)?;
-            file.rewind()?;
+            if bytes.len() as u64 > MAX_MARKER_BYTES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            match std::fs::remove_file(&beside) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            let mut file = Namespace::new()?.open_record(&beside)?;
             file.write_all(&bytes)?;
-            file.sync_all()
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&beside, &path)
         };
         write().map_err(|_| unwritten())
     }
@@ -105,12 +142,6 @@ impl Store {
     fn marker_path(&self, claim: &Claim) -> Result<PathBuf, Failure> {
         let directory = self.claim_directory().map_err(|_| unwritten())?;
         Ok(directory.join(marker_name(claim)))
-    }
-
-    /// Opened and checked as a claim file is.
-    fn marker_file(&self, claim: &Claim) -> io::Result<File> {
-        let path = self.claim_directory()?.join(marker_name(claim));
-        Namespace::new()?.open_record(&path)
     }
 }
 
@@ -154,7 +185,7 @@ mod tests {
         let due = Instant::now() + Duration::from_secs(30);
 
         let claim = store.claim(ID, true, &stop, due).await.unwrap();
-        let marker = store.marker_of(ID, &home, &[ID.to_owned()]).unwrap();
+        let marker = store.marker_of(ID, &home, &[ID.to_owned()], None).unwrap();
         store.write_marker(&claim, &marker).unwrap();
         assert!(store.marker(&claim, ID, &home).unwrap() == Some(marker.clone()));
         drop(claim);
@@ -184,7 +215,7 @@ mod tests {
         let due = Instant::now() + Duration::from_secs(30);
         let claim = store.claim(ID, true, &stop, due).await.unwrap();
 
-        let foreign = store.marker_of(ID, root.path(), &[ID.to_owned()]).unwrap();
+        let foreign = store.marker_of(ID, root.path(), &[ID.to_owned()], None).unwrap();
         store.write_marker(&claim, &foreign).unwrap();
         assert!(store.marker(&claim, ID, &home).is_err(), "another workspace");
         store.remove_marker(&claim).unwrap();

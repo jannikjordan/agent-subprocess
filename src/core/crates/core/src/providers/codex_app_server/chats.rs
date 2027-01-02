@@ -9,22 +9,21 @@ use super::AttestationRefusal;
 use crate::account::local_only::codex_start;
 use crate::base::failure::{Failure, Result};
 use crate::chats::{Action, Outcome, Target};
+use crate::providers::is_session_id;
 use crate::system::platform;
 use crate::system::process::{self, Spec, Stop};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use server::{Server, open_outcome, rejected};
+use server::{ARCHIVED, DELETED, Server, open_outcome};
 use std::path::{Path, PathBuf};
 use storage::Folders;
 use tokio::time::Instant;
 
 /// Far more sub-agents than one chat has.
 const MOST_PAGES: usize = 100;
-const DELETED: &str = "thread/deleted";
-const ARCHIVED: &str = "thread/archived";
 const UNLISTED: &str = "The sub-agents of this chat cannot be listed completely, so it is not changed.";
-const CHANGED: &str = "The sub-agents of this chat changed during the call. Nothing was changed.";
+const CHANGED: &str = "The sub-agents of this chat changed during the call. Call it again.";
 const HALF_ARCHIVED: &str = "This chat is archived and not every sub-agent of it is: Codex archives them only together with their chat.";
 
 /// Start the App Server `argv` in the private folder and make the change.
@@ -37,10 +36,11 @@ pub(crate) async fn change(
     let spec = Spec { argv, cwd: private.to_owned(), env: target.environment.clone(), label: "chat-change" };
     let gate = codex_start(target.local_only);
     let private = private.to_owned();
+    target.store.verify_launch_path()?;
     process::with_auth_child((spec, gate), stop, deadline, |input, output| async move {
         let exchange = async {
             let mut server = Server::open(input, output, target, deadline).await?;
-            let folders = server.folders(target, &private).await?;
+            let folders = server.folders(target, &private, (stop, deadline)).await?;
             let session = Session { server, folders, target, stop, deadline };
             match action {
                 Action::Delete => session.delete().await,
@@ -55,11 +55,12 @@ pub(crate) async fn change(
 struct Thread {
     path: PathBuf,
     cwd: PathBuf,
+    parent: Option<String>,
 }
 
 struct Session<'a> {
     server: Server,
-    folders: Folders,
+    folders: Folders<'a>,
     target: &'a mut Target,
     stop: &'a Stop,
     deadline: Instant,
@@ -72,10 +73,13 @@ impl Session<'_> {
             Ok(reply) => {
                 let thread = &reply["thread"];
                 let (path, cwd) = (thread["path"].as_str(), thread["cwd"].as_str());
-                let (true, Some(path), Some(cwd)) = (thread["id"] == id, path, cwd) else {
+                let parent = &thread["parentThreadId"];
+                let shaped = parent.is_null() || parent.is_string();
+                let (true, true, Some(path), Some(cwd)) = (thread["id"] == id, shaped, path, cwd) else {
                     return Err(open_outcome().into());
                 };
-                Ok(Some(Thread { path: path.into(), cwd: cwd.into() }))
+                let parent = parent.as_str().map(str::to_owned);
+                Ok(Some(Thread { path: path.into(), cwd: cwd.into(), parent }))
             }
             Err(error) if error.code == -32600 && error.message == format!("thread not loaded: {id}") => Ok(None),
             Err(_) => Err(open_outcome().into()),
@@ -101,13 +105,13 @@ impl Session<'_> {
             for page in 0.. {
                 let reply = self.server.call("thread/list", params.clone()).await?.map_err(|_| unlisted())?;
                 for row in reply["data"].as_array().ok_or_else(unlisted)? {
-                    let id = row["id"].as_str().filter(|id| crate::providers::is_session_id(id));
+                    let id = row["id"].as_str().filter(|id| is_session_id(id));
                     found.insert(id.ok_or_else(unlisted)?.to_owned());
                 }
-                match reply["nextCursor"].as_str() {
-                    None => break,
-                    Some(cursor) if page < MOST_PAGES => params["cursor"] = json!(cursor),
-                    Some(_) => return Err(unlisted().into()),
+                match reply.get("nextCursor") {
+                    Some(Value::Null) => break,
+                    Some(Value::String(cursor)) if page < MOST_PAGES => params["cursor"] = json!(cursor),
+                    _ => return Err(unlisted().into()),
                 }
             }
         }
@@ -115,15 +119,13 @@ impl Session<'_> {
         Ok(found)
     }
 
-    /// Claim the sub-agents of `chats`, in ID order and without waiting, and
+    /// Claim the sub-agents among `chats`, in ID order and without waiting, and
     /// see that the list is still the same under the claims.
     async fn claim(&mut self, chats: &BTreeSet<String>, listed: &BTreeSet<String>) -> Result<()> {
         let store = self.target.store.clone();
         for id in chats.iter().filter(|id| **id != self.target.id) {
             let claim = store.claim(id, false, self.stop, self.deadline).await?;
-            // Refuses a chat that another unfinished delete holds.
-            store.marker(&claim, &self.target.id, &self.target.workspace)?;
-            self.target.held.push(claim);
+            self.target.hold(claim)?;
         }
         if self.sub_agents().await? != *listed {
             return Err(Failure::new("session_busy", CHANGED).into());
@@ -131,56 +133,76 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// The chats of the delete, claimed and each found in the bound folders.
+    /// Check the bound folders and every stored chat of `chats`, as right before
+    /// a change: its file, and that it still hangs under the named chat. Returns
+    /// the stored ones and whether each is archived.
+    async fn inspect(&mut self, chats: &[String]) -> Result<BTreeMap<String, bool>> {
+        self.folders.recheck()?;
+        self.target.store.verify_launch_path()?;
+        let (mut stored, mut parents) = (BTreeMap::new(), BTreeMap::new());
+        for id in chats {
+            self.folders.due()?;
+            let Some(thread) = self.read(id).await? else { continue };
+            stored.insert(id.clone(), self.folders.archived(&thread.path, id)?);
+            if *id != self.target.id {
+                let parent = thread.parent.filter(|parent| chats.contains(parent));
+                parents.insert(id.clone(), parent.ok_or_else(|| detached(id))?);
+            }
+        }
+        // A parent that is gone was a member; a circle never reaches the chat.
+        for id in parents.keys() {
+            let mut above = id;
+            for _ in 0..=parents.len() {
+                let Some(parent) = parents.get(above) else { break };
+                above = parent;
+            }
+            if parents.contains_key(above) {
+                return Err(detached(id).into());
+            }
+        }
+        self.folders.due()?;
+        Ok(stored)
+    }
+
+    /// The chats of the delete: the listed ones, and for a repeat the recorded.
     async fn delete_set(&mut self) -> Result<Vec<String>> {
         let listed = self.sub_agents().await?;
-        let chats: BTreeSet<String> = match &self.target.marker {
+        let chats: BTreeSet<String> = match self.target.recorded_chats() {
             // A repeat works on what was recorded and on nothing new.
-            Some(marker) if listed.iter().all(|id| marker.chats.contains(id)) => {
-                marker.chats.iter().cloned().collect()
-            }
+            Some(recorded) if listed.iter().all(|id| recorded.contains(id)) => recorded.iter().cloned().collect(),
             Some(_) => return Err(Failure::new("session_busy", CHANGED).into()),
             None => listed.iter().cloned().chain([self.target.id.clone()]).collect(),
         };
         self.claim(&chats, &listed).await?;
-        for id in &chats {
-            if let Some(thread) = self.read(id).await? {
-                self.folders.archived(&thread.path)?;
-            }
-        }
-        Ok(chats.into_iter().collect())
+        let chats: Vec<String> = chats.into_iter().collect();
+        self.inspect(&chats).await?;
+        Ok(chats)
     }
 
     async fn delete(mut self) -> Result<Outcome> {
         let id = self.target.id.clone();
         match self.read(&id).await? {
             Some(thread) => self.own_workspace(&thread)?,
-            None if self.target.marker.is_none() => {
+            None if self.target.recorded_chats().is_none() => {
                 // Absent before anything was asked: the same proof as after it.
-                let left = self.folders.matching(std::slice::from_ref(&id))?;
-                return if left.is_empty() { Ok(Outcome::NotFound) } else { Err(open_outcome().into()) };
+                let listed = self.sub_agents().await?;
+                let left = self.folders.matching(std::slice::from_ref(&id), false)?;
+                let gone = listed.is_empty() && left.is_empty();
+                return if gone { Ok(Outcome::NotFound) } else { Err(open_outcome().into()) };
             }
             None => {}
         }
         let chats = self.delete_set().await?;
-        let fresh = self.target.marker.is_none();
-        let marker = self.target.store.marker_of(&id, &self.target.workspace, &chats)?;
         self.target.remaining = chats.clone();
-        for claim in &self.target.held {
-            self.target.store.write_marker(claim, &marker)?;
-        }
-        self.target.marker = Some(marker);
-        let deleted = self.delete_and_prove(&chats).await;
-        match deleted {
+        let fresh = self.target.recorded_chats().is_none();
+        self.target.record(&chats)?;
+        match self.delete_and_prove(&chats).await {
             Ok(()) => Ok(Outcome::Deleted),
             Err(error) => {
-                // A refusal of the first request changed nothing.
-                if fresh && matches!(error.code(), Some("session_busy" | "unsupported_setting")) {
-                    for claim in self.target.held.iter().rev() {
-                        self.target.store.remove_marker(claim)?;
-                    }
+                if fresh && self.server.unchanged() {
+                    self.target.withdraw()?;
                 }
-                self.target.remaining = self.folders.matching(&chats).unwrap_or(chats);
+                self.target.remaining = self.not_gone(&chats).await;
                 Err(error)
             }
         }
@@ -191,38 +213,36 @@ impl Session<'_> {
     async fn delete_and_prove(&mut self, chats: &[String]) -> Result<()> {
         let root = self.target.id.clone();
         for id in std::iter::once(&root).chain(chats.iter().filter(|id| **id != root)) {
-            if self.read(id).await?.is_none() {
+            if !self.inspect(chats).await?.contains_key(id) {
                 continue;
             }
-            let params = json!({"threadId": id});
-            let answer = self.server.call("thread/delete", params).await?.map_err(|error| rejected(&error))?;
-            if !answer.is_object() {
-                return Err(open_outcome().into());
-            }
-            self.server.wait_for(DELETED, id).await?;
+            self.server.change("thread/delete", DELETED, id, chats).await?;
         }
-        for id in chats {
-            if self.read(id).await?.is_some() {
-                return Err(open_outcome().into());
-            }
-        }
-        let foreign = self.server.told.iter().any(|(method, id)| method == DELETED && !chats.contains(id));
-        if foreign || !self.folders.matching(chats)?.is_empty() {
-            return Err(open_outcome().into());
-        }
-        Ok(())
+        if self.not_gone(chats).await.is_empty() { Ok(()) } else { Err(open_outcome().into()) }
     }
 
-    /// The chats of `chats` that are not in the archive.
-    async fn not_archived(&mut self, chats: &[String]) -> Result<Vec<String>> {
-        let mut active = Vec::new();
+    /// The chats of `chats` that Codex or a file name still shows, and every one
+    /// about which neither answers.
+    async fn not_gone(&mut self, chats: &[String]) -> Vec<String> {
+        let Ok(files) = self.folders.matching(chats, false) else {
+            return chats.to_vec();
+        };
+        let mut left = Vec::new();
         for id in chats {
-            let thread = self.read(id).await?.ok_or_else(open_outcome)?;
-            if !self.folders.archived(&thread.path)? {
-                active.push(id.clone());
+            if files.contains(id) || !matches!(self.read(id).await, Ok(None)) {
+                left.push(id.clone());
             }
         }
-        Ok(active)
+        left
+    }
+
+    /// The chats of `chats`, all of them stored, that are not in the archive.
+    async fn not_archived(&mut self, chats: &[String]) -> Result<Vec<String>> {
+        let stored = self.inspect(chats).await?;
+        if stored.len() != chats.len() {
+            return Err(open_outcome().into());
+        }
+        Ok(stored.into_iter().filter(|(_, archived)| !archived).map(|(id, _)| id).collect())
     }
 
     async fn archive(mut self) -> Result<Outcome> {
@@ -237,20 +257,38 @@ impl Session<'_> {
         let chats: Vec<String> = chats.into_iter().collect();
         let active = self.not_archived(&chats).await?;
         if active.is_empty() {
+            self.archive_proved(&chats)?;
             return Ok(Outcome::AlreadyArchived);
         }
         let half = !active.contains(&id);
-        self.target.remaining = active;
-        let answer = self.server.call("thread/archive", json!({"threadId": id})).await?;
-        if answer.is_ok() {
-            self.server.wait_for(ARCHIVED, &id).await?;
-        }
-        self.target.remaining = self.not_archived(&chats).await?;
-        match answer {
-            Ok(answer) if answer.is_object() && self.target.remaining.is_empty() => Ok(Outcome::Archived),
-            Err(_) if half => Err(Failure::new("provider_error", HALF_ARCHIVED).into()),
-            Err(error) => Err(rejected(&error).into()),
-            Ok(_) => Err(open_outcome().into()),
+        match self.server.change("thread/archive", ARCHIVED, &id, &chats).await {
+            Ok(()) => {
+                self.target.remaining = self.not_archived(&chats).await?;
+                if !self.target.remaining.is_empty() {
+                    return Err(open_outcome().into());
+                }
+                self.archive_proved(&chats)?;
+                Ok(Outcome::Archived)
+            }
+            Err(error) => {
+                // Named only where it can still be read.
+                self.target.remaining = self.not_archived(&chats).await.unwrap_or_default();
+                match error.code() {
+                    Some("provider_error") if half => Err(Failure::new("provider_error", HALF_ARCHIVED).into()),
+                    _ => Err(error),
+                }
+            }
         }
     }
+
+    /// No file of `chats` is left among the active ones.
+    fn archive_proved(&self, chats: &[String]) -> Result<()> {
+        let active = self.folders.matching(chats, true)?;
+        if active.is_empty() { Ok(()) } else { Err(open_outcome().into()) }
+    }
+}
+
+fn detached(id: &str) -> Failure {
+    let text = format!("The chat {id} is among the sub-agents of this chat and Codex shows it under another one. It was not touched.");
+    Failure::new("session_busy", text)
 }

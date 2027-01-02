@@ -5,6 +5,8 @@
 //! fixed text. The process account and host administrators are trusted.
 
 #[cfg(unix)]
+mod group;
+#[cfg(unix)]
 #[path = "schema_file/unix.rs"]
 mod os;
 #[cfg(windows)]
@@ -62,6 +64,32 @@ pub(crate) fn verify_trusted_folder(path: &Path) -> io::Result<()> {
         os::verify(&namespace, file, Kind::Directory, Access::Ancestor, profile_container)
     };
     Base::walk_checked(&location, |_, _| Ok(()), trusted).map(drop)
+}
+
+/// Check `relative` below the resolved folder `root`, each part opened without
+/// following a link: plain folders and one plain file of this account that no
+/// other account can write, all on the filesystem of `root`. An empty
+/// `relative` checks `root` itself. `private_group` lets the owner's private
+/// group write, as Codex leaves its chats under a umask of 002.
+pub(crate) fn verify_owned(root: &Path, relative: &Path, private_group: bool) -> io::Result<()> {
+    let namespace = Namespace::new()?;
+    let mut parts = relative.components().peekable();
+    let mut handle = os::open_pinned_root(root)?;
+    let filesystem = os::verify_owned(&namespace, &handle, Kind::Directory, private_group)?;
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(refused());
+        };
+        let kind = if parts.peek().is_none() { Kind::File } else { Kind::Directory };
+        handle = match kind {
+            Kind::Directory => os::open_pinned_child(&handle, name)?,
+            Kind::File => os::open_read_file(&handle, name)?,
+        };
+        if os::verify_owned(&namespace, &handle, kind, private_group)? != filesystem {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 
 /// What a private file holds. The messages name neither its content nor its path.

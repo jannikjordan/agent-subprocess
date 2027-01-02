@@ -10,7 +10,7 @@ pub(super) fn verify_sqlite_home(
     environment: &[(OsString, OsString)],
     cwd: &Path,
     codex_home: &Path,
-) -> Result<(), Failure> {
+) -> Result<Option<PathBuf>, Failure> {
     let refused = || {
         Failure::unsupported("Codex SQLite home must resolve inside its claimed session store.")
     };
@@ -34,14 +34,11 @@ pub(super) fn verify_sqlite_home(
     {
         environment_path(Path::new(path), environment, cwd).ok_or_else(refused)?
     } else {
-        return Ok(());
+        return Ok(None);
     };
-    if !path.is_absolute()
-        || !platform::resolve(&path).is_ok_and(|path| path.starts_with(codex_home) && path.is_dir())
-    {
-        return Err(refused());
-    }
-    Ok(())
+    let resolved = platform::resolve(&path).ok().filter(|_| path.is_absolute());
+    let inside = resolved.filter(|path| path.starts_with(codex_home) && path.is_dir());
+    inside.map(Some).ok_or_else(refused)
 }
 
 fn environment_path(

@@ -24,6 +24,7 @@ use tokio::time::Instant;
 /// The `hello` feature of the operation.
 pub(crate) const FEATURE: &str = "chat_change";
 const NOT_CLAUDE: &str = "delete_chat and archive_chat are not offered for Claude Code chats yet.";
+const PLAIN_EXECUTABLE: &str = "delete_chat and archive_chat need an executable without argument prefixes.";
 const ONE_ID: &str = "Give the full ID of one chat, as the library reported it.";
 const FUNCTION: &str = "Changing a saved chat";
 
@@ -84,13 +85,60 @@ pub(crate) struct Target {
     pub(crate) local_only: LocalOnly,
     pub(crate) environment: Vec<(OsString, OsString)>,
     /// The claim of the chat, then those of its sub-agents.
-    pub(crate) held: Vec<Claim>,
+    held: Vec<Claim>,
     /// The record of an unfinished delete of this chat.
-    pub(crate) marker: Option<Marker>,
-    /// Whether the entry of "local calls only" names this workspace.
+    marker: Option<Marker>,
+    /// Whether "local calls only" started this chat in this workspace; `None`
+    /// where the mode records nothing about it.
     pub(crate) recorded: Option<bool>,
+    /// The mode of a valid entry of that.
+    mode: Option<String>,
     /// The chats of this call that a failure leaves unchanged or stored.
     pub(crate) remaining: Vec<String>,
+}
+
+impl Target {
+    /// Keep the claim of a sub-agent; one that another unfinished delete holds is refused.
+    pub(crate) fn hold(&mut self, claim: Claim) -> std::result::Result<(), Failure> {
+        self.store.agreeing(&claim, &self.id, &self.workspace, self.marker.as_ref())?;
+        self.held.push(claim);
+        Ok(())
+    }
+
+    /// The chats of an unfinished delete of this chat.
+    pub(crate) fn recorded_chats(&self) -> Option<&[String]> {
+        self.marker.as_ref().map(|marker| marker.chats.as_slice())
+    }
+
+    /// Record the delete of `chats` before anything is asked, and take the
+    /// entry of "local calls only" away so that nothing resumes the chat.
+    pub(crate) fn record(&mut self, chats: &[String]) -> std::result::Result<(), Failure> {
+        let fresh = self.marker.is_none();
+        let mode = match &self.marker {
+            Some(marker) => marker.mode.clone(),
+            None => self.mode.clone(),
+        };
+        let marker = self.store.marker_of(&self.id, &self.workspace, chats, mode)?;
+        self.marker = Some(marker.clone());
+        let written = self
+            .held
+            .iter()
+            .try_for_each(|claim| self.store.write_marker(claim, &marker))
+            .and_then(|()| self.held.first().map_or(Ok(()), |root| self.store.forget(root)));
+        if written.is_err() && fresh {
+            self.withdraw()?;
+        }
+        written
+    }
+
+    /// Nothing was changed: put the entry back and take the record away.
+    pub(crate) fn withdraw(&self) -> std::result::Result<(), Failure> {
+        let mode = self.marker.as_ref().and_then(|marker| marker.mode.as_deref());
+        if let (Some(root), Some(mode)) = (self.held.first(), mode) {
+            self.store.keep_entry(root, &self.workspace, mode)?;
+        }
+        self.held.iter().rev().try_for_each(|claim| self.store.remove_marker(claim))
+    }
 }
 
 /// The result frame's body.
@@ -146,16 +194,22 @@ async fn carry_out(
     let workspace = cwd.is_absolute().then(|| platform::resolve(cwd).ok()).flatten();
     let workspace = workspace.filter(|path| path.is_dir()).ok_or_else(Failure::missing_directory)?;
     check_executable(request.executable.as_deref())?;
+    if request.executable.as_ref().is_some_and(|words| words.len() != 1) {
+        return Err(Failure::unsupported(PLAIN_EXECUTABLE).into());
+    }
     let binding = crate::account::folder::environment(provider, stop, deadline).await?;
     let environment = binding.environment.clone();
     let operation = binding.keep(async {
         let mut target = claim(request, workspace, environment, (local_only, stop, deadline)).await?;
-        let done = on_codex(request, &mut target, stop, deadline).await;
+        let mut done = on_codex(request, &mut target, stop, deadline).await;
         remaining.clone_from(&target.remaining);
-        let outcome = done?;
-        if matches!(outcome, Outcome::Deleted | Outcome::NotFound) {
-            forget(&target)?;
+        if matches!(done, Ok(Outcome::Deleted | Outcome::NotFound)) {
+            done = forget(&target).map(|()| done).unwrap_or_else(|failure| Err(failure.into()));
         }
+        // The CLI has ended; a claim that stays held is reported.
+        let released = target.held.drain(..).rev().try_for_each(|claim| Claim::release(Some(claim)));
+        let outcome = done?;
+        released?;
         remaining.clear();
         Ok(outcome)
     });
@@ -183,7 +237,10 @@ async fn claim(
     };
     let claim = store.claim(&request.session_id, true, stop, deadline).await?;
     let marker = store.marker(&claim, &request.session_id, &workspace)?;
-    let recorded = store.recorded_workspace(&claim, &workspace);
+    let entry = store.recorded_mode(&claim, &workspace);
+    let taken = marker.as_ref().and_then(|marker| marker.mode.as_ref());
+    // A delete that took the entry away keeps what it authorized.
+    let recorded = entry.as_ref().map(Option::is_some).or(taken.map(|_| true));
     if local_only.is_on() && recorded != Some(true) {
         let rule = "the mode did not start this chat with this account folder and workspace";
         return Err(local_refusal(FUNCTION, rule).into());
@@ -202,6 +259,7 @@ async fn claim(
         held: vec![claim],
         marker,
         recorded,
+        mode: entry.flatten(),
         remaining: Vec::new(),
     })
 }

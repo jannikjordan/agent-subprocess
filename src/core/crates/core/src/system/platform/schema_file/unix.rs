@@ -104,6 +104,25 @@ pub(super) fn identity(file: &File, kind: Kind) -> io::Result<Id> {
     }
 }
 
+/// The filesystem of an entry of this account that no other account can write.
+pub(super) fn verify_owned(
+    namespace: &Namespace,
+    file: &File,
+    kind: Kind,
+    private_group: bool,
+) -> io::Result<u64> {
+    let (filesystem, _) = identity(file, kind)?;
+    let info = file.metadata()?;
+    let group_writes = info.mode() & 0o020 != 0;
+    let shared = group_writes && !(private_group && super::group::is_private(info.gid()));
+    if info.uid() != namespace.0 || info.mode() & 0o002 != 0 || shared {
+        return Err(refused());
+    }
+    #[cfg(target_os = "macos")]
+    crate::system::claims::check_schema_acl(file)?;
+    Ok(filesystem)
+}
+
 pub(super) fn verify(
     namespace: &Namespace,
     file: &File,

@@ -181,13 +181,23 @@ fn known_layers(reply: &Value) -> Result<(), Failure> {
     }
 }
 
-/// What the mode needs of the configuration before a request that opens no
-/// thread: nothing managed and every switch of the launch in effect.
-pub(super) fn closed_setup(requirements: &Value, config: &Value, private: &str) -> Result<(), Failure> {
+/// What the mode needs before a request that opens no thread: the proof of a
+/// turn's requirements, configuration and features, with the launch's switches.
+pub(super) fn closed_setup([requirements, config, features]: [&Value; 3], private: &str) -> Result<(), Failure> {
     no_requirements(requirements, FUNCTION)?;
-    known_layers(config)?;
-    let pinned = expected_config(&codex_local_only_settings(private));
-    if echoes(&config["config"], &pinned) { Ok(()) } else { Err(unproven()) }
+    let run = Run {
+        chat: Chat::Ephemeral,
+        private,
+        account_folder: PathBuf::new(),
+        environment: Vec::new(),
+        output_schema: None,
+        live_text: false,
+        compact: false,
+    };
+    let mut proof = LocalText::new(run, false);
+    proof.pinned = pinned_features(&codex_local_only_settings(private));
+    proof.config(config)?;
+    proof.closed_features(features)
 }
 
 /// Whether `source` names one of the person's own instruction files: the file
@@ -342,7 +352,8 @@ impl Route for LocalText {
     fn screened(&mut self, reply: &Value) -> Result<(), Failure> {
         no_requirements(reply, FUNCTION).map_err(|failure| self.of_the_computer(failure))?;
         let home = canonicalize(&self.account_folder).map_err(|_| unproven())?;
-        verify_sqlite_home(reply, &self.sqlite_home, &self.environment, Path::new(&self.private), &home)
+        verify_sqlite_home(reply, &self.sqlite_home, &self.environment, Path::new(&self.private), &home)?;
+        Ok(())
     }
 
     fn premature(&self) -> Failure {
