@@ -1,6 +1,9 @@
 {
   "all": [
     "CompactResult",
+    "ArchiveChatResult",
+    "ChatError",
+    "DeleteChatResult",
     "SelfTestFeature",
     "SelfTestReport",
     "SelfTestResult",
@@ -128,6 +131,133 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          }
+        ]
+      }
+    },
+    "ArchiveChatResult": {
+      "kind": "class",
+      "doc": "`outcome` is `archived`, `already_archived` or `error`, and `error` says why.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, error: agent_subprocess.ChatError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.ChatError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ChatError": {
+      "kind": "class",
+      "doc": "Why a chat was not changed. `remaining` names the chats of the call, the\nchat and its sub-agents, that are still stored or not archived, where known.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None, resets_at: datetime.datetime | None = None, remaining: tuple[str, ...] = ()) -> None",
+        "fields": [
+          {
+            "name": "code",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tool",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resets_at",
+            "type": "datetime.datetime | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remaining",
+            "type": "tuple[str, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "DeleteChatResult": {
+      "kind": "class",
+      "doc": "`outcome` is `deleted`, `not_found` or `error`, and `error` says why.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, error: agent_subprocess.ChatError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.ChatError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }

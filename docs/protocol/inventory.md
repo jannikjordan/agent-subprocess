@@ -124,6 +124,22 @@ An inventory has no events. `finished.providers` always holds two entries,
 [Self test schema](../../src/protocol/schema/self-test.schema.json) ·
 [What the rows mean](../reference/self-test.md)
 
+### Saved chats
+
+- A core that advertises `chat_change` accepts one `chat_change` request with `operation_id`,
+  `provider`, `action` (`delete` or `archive`), `session_id`, `cwd`, `deadline_seconds` and
+  optional `executable`.
+- The core returns one `finished.chat_change` result with the same identity.
+- With `outcome` `error`, `error` has `code`, `message` and, where known, `remaining`: the
+  IDs of the call's own chats that are still stored or not archived.
+
+```jsonl
+{"type":"finished","chat_change":{"operation_id":"op-1","provider":"codex","outcome":"deleted"}}
+```
+
+[Chat change schema](../../src/protocol/schema/chat-change.schema.json) ·
+[Delete and archive](../reference/delete-chats.md)
+
 Negotiated auth inventory may include `operation_facts_v1.install_cli`
 with the bootstrap source, setup URL, unavailability reason and remedy.
 The Windows sources appear only when the request also carried `windows_install`.

@@ -13,11 +13,10 @@ use crate::system::claims::{Claim, Marker, Store};
 use crate::system::platform;
 use crate::system::policy::LocalOnly;
 use crate::system::process::{self, CHILD_ENVIRONMENT, Stop};
-use crate::wire::fields::{deadline, executable};
+use crate::wire::fields::{deadline_field, executable_field};
 use crate::wire::protocol::RunIdentity;
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -61,20 +60,10 @@ pub(crate) struct Request {
     action: Action,
     session_id: String,
     cwd: String,
-    #[serde(deserialize_with = "seconds")]
+    #[serde(deserialize_with = "deadline_field")]
     deadline_seconds: f64,
-    #[serde(default, deserialize_with = "launcher")]
+    #[serde(default, deserialize_with = "executable_field")]
     executable: Option<Vec<String>>,
-}
-
-fn seconds<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<f64, D::Error> {
-    let frame = Map::from_iter([("deadline_seconds".to_owned(), Value::deserialize(input)?)]);
-    deadline(&frame).map_err(|()| D::Error::custom("deadline_seconds"))
-}
-
-fn launcher<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Option<Vec<String>>, D::Error> {
-    let value = Value::deserialize(input)?;
-    executable(Some(&value)).map_err(|()| D::Error::custom("executable"))
 }
 
 impl Request {
@@ -158,42 +147,9 @@ async fn carry_out(
     let workspace = workspace.filter(|path| path.is_dir()).ok_or_else(Failure::missing_directory)?;
     check_executable(request.executable.as_deref())?;
     let binding = crate::account::folder::environment(provider, stop, deadline).await?;
-    let mut environment = binding.environment.clone();
+    let environment = binding.environment.clone();
     let operation = binding.keep(async {
-        let store = crate::account::folder::store(provider, &environment, &workspace);
-        let bound = store.clone();
-        let bind = process::bounded_fs("chat-store", deadline, "The account folder lookup did not finish.", move || {
-            bound.bind(true, false)
-        });
-        process::before_stop(bind, stop, deadline).await??;
-        // Only a delete may take a chat whose delete was not finished.
-        let store = match request.action {
-            Action::Delete => store.taking_marked(),
-            Action::Archive => store,
-        };
-        let claim = store.claim(&request.session_id, true, stop, deadline).await?;
-        let marker = store.marker(&claim, &request.session_id, &workspace)?;
-        let recorded = store.recorded_workspace(&claim, &workspace);
-        if local_only.is_on() && recorded != Some(true) {
-            let rule = "the mode did not start this chat with this account folder and workspace";
-            return Err(local_refusal(FUNCTION, rule).into());
-        }
-        restrict_environment(&mut environment, provider, local_only);
-        environment.retain(|(name, _)| !provider.is_store_variable(name));
-        if let Some(home) = store.bound_path() {
-            environment.push((provider.store_variable().into(), home.into()));
-        }
-        let mut target = Target {
-            id: request.session_id.clone(),
-            workspace: workspace.clone(),
-            store,
-            local_only,
-            environment,
-            held: vec![claim],
-            marker,
-            recorded,
-            remaining: Vec::new(),
-        };
+        let mut target = claim(request, workspace, environment, (local_only, stop, deadline)).await?;
         let done = on_codex(request, &mut target, stop, deadline).await;
         remaining.clone_from(&target.remaining);
         let outcome = done?;
@@ -204,6 +160,50 @@ async fn carry_out(
         Ok(outcome)
     });
     operation.await
+}
+
+/// Bind the account folder, claim the chat and read what is known about it,
+/// before anything is started.
+async fn claim(
+    request: &Request,
+    workspace: PathBuf,
+    mut environment: Vec<(OsString, OsString)>,
+    (local_only, stop, deadline): (LocalOnly, &Stop, Instant),
+) -> Result<Target> {
+    let provider = Provider::Codex;
+    let store = crate::account::folder::store(provider, &environment, &workspace);
+    let bound = store.clone();
+    let lookup = "The account folder lookup did not finish.";
+    let bind = process::bounded_fs("chat-store", deadline, lookup, move || bound.bind(true, false));
+    process::before_stop(bind, stop, deadline).await??;
+    // Only a delete may take a chat whose delete was not finished.
+    let store = match request.action {
+        Action::Delete => store.taking_marked(),
+        Action::Archive => store,
+    };
+    let claim = store.claim(&request.session_id, true, stop, deadline).await?;
+    let marker = store.marker(&claim, &request.session_id, &workspace)?;
+    let recorded = store.recorded_workspace(&claim, &workspace);
+    if local_only.is_on() && recorded != Some(true) {
+        let rule = "the mode did not start this chat with this account folder and workspace";
+        return Err(local_refusal(FUNCTION, rule).into());
+    }
+    restrict_environment(&mut environment, provider, local_only);
+    environment.retain(|(name, _)| !provider.is_store_variable(name));
+    if let Some(home) = store.bound_path() {
+        environment.push((provider.store_variable().into(), home.into()));
+    }
+    Ok(Target {
+        id: request.session_id.clone(),
+        workspace,
+        store,
+        local_only,
+        environment,
+        held: vec![claim],
+        marker,
+        recorded,
+        remaining: Vec::new(),
+    })
 }
 
 /// The entry of "local calls only" goes with the chat, then the records of the

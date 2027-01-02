@@ -1,5 +1,7 @@
 //! Readers of single request members.
 
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 pub(crate) fn is_wire_id(value: &str) -> bool {
@@ -122,3 +124,15 @@ pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, (
     }
     Ok(Some(argv))
 }
+/// `deadline_seconds` of a typed request, read as `deadline` reads it.
+pub(crate) fn deadline_field<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    let frame = Map::from_iter([("deadline_seconds".to_owned(), Value::deserialize(input)?)]);
+    deadline(&frame).map_err(|()| D::Error::custom("deadline_seconds"))
+}
+
+/// `executable` of a typed request, read as `executable` reads it.
+pub(crate) fn executable_field<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    let value = Value::deserialize(input)?;
+    executable(Some(&value)).map_err(|()| D::Error::custom("executable"))
+}
+

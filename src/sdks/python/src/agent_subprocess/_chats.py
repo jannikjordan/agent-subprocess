@@ -82,7 +82,7 @@ class ChatOperation(OperationFacts):
 
 
 class ChatMethods:
-    """The methods of `AgentClient` that change a saved chat."""
+    """The methods of `Client` that change a saved chat."""
 
     __slots__ = ()
 

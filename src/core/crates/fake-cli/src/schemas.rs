@@ -27,6 +27,7 @@ pub const SCHEMAS: [(&str, &str); 32] = embed!(
     "cancel.schema.json",
     "check.schema.json",
     "checked.schema.json",
+    "chat-change.schema.json",
     "cli-update.schema.json",
     "codec-vectors.schema.json",
     "commands-done.schema.json",

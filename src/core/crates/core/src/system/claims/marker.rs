@@ -2,7 +2,8 @@
 //! claims: one file per chat of the set, each with the same content. As long as
 //! a chat has one, no route writes to it; only a repeated delete finishes it.
 
-use super::{Claim, Namespace, Store, sha256};
+use super::entry::path_hash;
+use super::{Claim, Namespace, Store};
 use crate::base::failure::Failure;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -54,7 +55,7 @@ impl Store {
             provider: self.provider.name().to_owned(),
             store: (binding.identity.0, binding.identity.1),
             root: root.to_owned(),
-            workspace: sha256::hex(workspace.as_os_str().as_encoded_bytes().to_vec()),
+            workspace: path_hash(workspace),
             chats: chats.to_vec(),
         })
     }

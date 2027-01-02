@@ -80,6 +80,7 @@ from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustRes
 
 __all__ = [
     "CompactResult",
+    "ArchiveChatResult", "ChatError", "DeleteChatResult",
     "SelfTestFeature",
     "SelfTestReport",
     "SelfTestResult",

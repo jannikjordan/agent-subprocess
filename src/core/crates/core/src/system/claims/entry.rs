@@ -186,7 +186,7 @@ impl StartedChat {
             provider: provider.name().to_owned(),
             store: (store.identity.0, store.identity.1),
             workspace: self.identity,
-            path: sha256::hex(self.workspace.as_os_str().as_encoded_bytes().to_vec()),
+            path: path_hash(&self.workspace),
             mode: self.mode.clone(),
             id: id.to_owned(),
         };
@@ -207,7 +207,7 @@ impl Store {
         let identity = Identity::of(workspace).ok()?;
         same.then(|| {
             entry.workspace == (identity.0, identity.1)
-                && entry.path == sha256::hex(workspace.as_os_str().as_encoded_bytes().to_vec())
+                && entry.path == path_hash(workspace)
         })
     }
 
@@ -253,6 +253,11 @@ impl Store {
 fn left(text: &'static str) -> Failure {
     eprintln!("{text}");
     Failure::new("core_error", text)
+}
+
+/// How a record names a workspace path.
+pub(super) fn path_hash(path: &Path) -> String {
+    sha256::hex(path.as_os_str().as_encoded_bytes().to_vec())
 }
 
 pub(super) fn name(provider: Provider, store: &Identity, id: &str) -> String {

@@ -35,7 +35,7 @@ The core's check of a run can raise `RunSettingError` before a run starts. See [
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `session_not_found` | Resume store missing or native session ID unknown | Offer a fresh session, keeping the app transcript |
-| `session_busy` | Another library writer holds the claim, or native Codex holds the thread lock | Close the other writer, then retry |
+| `session_busy` | Another library writer holds the claim, native Codex holds the thread lock, or a [delete did not finish](delete-chats.md#a-delete-that-did-not-finish) | Close the other writer, then retry, or finish the delete |
 | `turn_active` | Interactive turn running | Wait for the turn to finish before sending or switching modes |
 | `session_closing` | Session draining; commands refused | Wait for the terminal result |
 | `unsupported_operation` | No official provider path for the interactive command | Check [chat and approval rules](chat-events.md) |
