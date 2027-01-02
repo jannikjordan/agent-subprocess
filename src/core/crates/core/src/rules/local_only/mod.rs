@@ -20,7 +20,7 @@ pub(crate) fn check_plan(local_only: LocalOnly, plan: &str) -> std::result::Resu
     if local_only == LocalOnly::Off || PLANS.contains(&plan) {
         return Ok(());
     }
-    Err(refused("Claude", "only a Pro or Max subscription is offered"))
+    Err(refused_for_account("Claude", "only a Pro or Max subscription is offered"))
 }
 
 const NOT_OFFERED: &str = " is not available with local calls only: ";
@@ -39,6 +39,11 @@ pub(crate) fn without_the_mode(failure: Failure, function: &str) -> Failure {
         )),
         _ => failure,
     }
+}
+
+/// A refusal that no other CLI of this account can escape.
+pub(crate) fn refused_for_account(function: &str, rule: &str) -> Failure {
+    refused(function, rule).account_wide()
 }
 
 /// Whether `code` is a refusal that these rules worded, which a caller passes on.

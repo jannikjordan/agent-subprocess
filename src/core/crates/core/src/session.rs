@@ -780,6 +780,34 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_given_up_turn_drains_when_its_sub_agent_never_ends() {
+        with_request_turn(None, None, |mut session, _controls, provider, mut events, _| {
+            runtime().block_on(async {
+                tokio::time::pause();
+                let start = Instant::now();
+                // Kept: a dropped reporter reads as a provider that exited.
+                let provider = Arc::new(provider);
+                crate::providers::claude_session::give_up_beside_a_sub_agent(&provider).await;
+                let (_frames, mut frames) = mpsc::channel(1);
+                let (_close, mut close) = watch::channel(None);
+                let (arm, deadlines) = watch::channel(None);
+                let (elapsed, mut alarms) = mpsc::channel(1);
+                let timer = tokio::spawn(run_timer(deadlines, elapsed));
+                let stop = session.stop;
+                let drive = session.drive(&mut frames, &mut close, &mut events, &arm, &mut alarms, stop);
+                let failure = tokio::time::timeout(Duration::from_secs(60), drive)
+                    .await
+                    .expect("the limit of a stopped sub-agent")
+                    .unwrap_err();
+                assert_eq!(failure.to_json()["message"], "A provider control request timed out.");
+                assert!((CONTROL_TIMEOUT..CONTROL_TIMEOUT + Duration::from_secs(1)).contains(&(Instant::now() - start)));
+                timer.abort();
+            });
+        });
+    }
+
     #[test]
     fn policy_context_reading_without_credit_starts_no_deadline() {
         with_policy_turn(Some("auto_approve"), |mut session, _, _, _, _| {

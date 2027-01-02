@@ -581,6 +581,23 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(events[-1].result.status, "closed")
 
+    async def test_close_names_why_the_session_ended_when_it_ends_first(self):
+        error = {"code": "provider_error", "message": "Synthetic turn failure."}
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.state()
+        script.result("send")
+        script.steps.append(_READ)
+        script.finish(status="failed", error=error)
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "send", "close")
+            await session.send("begin")
+            with self.assertRaises(SessionError) as closed:
+                await session.close()
+        self.assertEqual((closed.exception.code, closed.exception.failure.message),
+                         (error["code"], error["message"]))
+
     async def test_out_of_order_command_results_settle_only_the_matching_call(self):
         script = Script()
         script.steps.extend([_READ, _READ, {"touch": "send-read"}, _READ])

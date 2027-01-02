@@ -25,19 +25,19 @@ impl Host {
 
     /// What the check refuses, None when the process may start.
     async fn refusal(&self) -> Option<String> {
-        self.admit().await.err()
+        self.admit().await.err().map(|failure| failure.message)
     }
 
-    /// The gate of an admitted start, or the message of the refusal.
-    async fn admit(&self) -> std::result::Result<InputGate, String> {
+    /// The gate of an admitted start, or the refusal.
+    async fn admit(&self) -> std::result::Result<InputGate, Failure> {
         let root = crate::system::platform::resolve(self.root.path()).unwrap();
         let (_cancel, stop) = crate::system::process::stop_channel();
         let deadline = Instant::now() + Duration::from_secs(20);
         let sources = local_sources(&root.join("profile"), Some(&root), deadline)
-            .map_err(|failure| unread("Test", failure).message)?;
+            .map_err(|failure| unread("Test", failure))?;
         judge_sources("Test", sources, Some(root), &stop, deadline)
             .await
-            .map_err(|error| error.into_failure().message)
+            .map_err(|error| error.into_failure())
     }
 }
 
@@ -121,6 +121,26 @@ async fn a_source_that_cannot_be_read_or_is_a_link_is_refused() {
         symlink(host.root.path().join("real"), host.root.path().join("profile")).unwrap();
         assert!(host.refusal().await.is_some(), "a linked account folder");
     }
+}
+
+/// Discovery stops at such a refusal instead of naming another CLI's error.
+#[tokio::test]
+async fn a_refusal_of_a_source_or_of_the_plan_holds_for_every_cli() {
+    for (path, text) in [
+        ("profile/remote-settings.json", r#"{"hooks":{}}"#),
+        ("policy/managed-settings.json", r#"{"hooks":{}}"#),
+        ("policy/managed-settings.json", ""),
+        ("policy/managed-mcp.json", "{}"),
+    ] {
+        let host = Host::new();
+        host.write(path, text);
+        let refused = host.admit().await.err().unwrap();
+        assert!(refused.is_account_wide(), "{path} {text:?}: {}", refused.message);
+    }
+    let host = Host::new();
+    fs::create_dir(host.root.path().join("profile/remote-settings.json")).unwrap();
+    assert!(host.admit().await.err().unwrap().is_account_wide());
+    assert!(check_plan(ON, "team").unwrap_err().is_account_wide());
 }
 
 #[tokio::test]

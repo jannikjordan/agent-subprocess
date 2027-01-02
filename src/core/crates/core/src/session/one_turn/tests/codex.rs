@@ -3049,7 +3049,7 @@ async fn configured_codex_policy_stalled_interruption_uses_virtual_time() {
         ]));
         let mut request = codex.request();
         request.approval_policy = Some(policy.into());
-        stalled_policy_cancel(&codex.case, request, codex.case.fixture()).await;
+        stalled_policy_cancel(&codex.case, request, codex.case.fixture(), None).await;
         assert_eq!(
             codex
                 .records()

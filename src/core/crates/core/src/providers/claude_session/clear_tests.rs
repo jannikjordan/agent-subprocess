@@ -151,10 +151,8 @@ async fn an_older_sdk_gets_no_card_for_an_agent_of_the_old_session() {
 async fn a_turn_being_stopped_as_unassigned_follows_no_reset() {
     chat_connection!(settings, events, _received, connection, _peer);
     connection.turns.failing = Some(attribution::Failing {
-        request: "unassigned-1".into(),
         by: control_deadline(hook_label!("claude-unassigned")),
         turn: 1,
-        answered: false,
         ended: false,
     });
     connection.receive(reset(), false).await.unwrap();

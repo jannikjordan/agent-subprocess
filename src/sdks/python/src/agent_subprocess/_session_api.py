@@ -341,7 +341,10 @@ class AssistantSession:
     async def _finish_close(self, command_id: str) -> _Outcome:
         outcome = await self._submit(command_id, encode_command("close", command_id), closing=True)
         await self._transport.result()
-        return outcome
+        # A session that ends while the close is on its way answers only "has ended";
+        # the reason it ended is the same however late the close is called.
+        ended = self._finished.error if self._finished else None
+        return ended if isinstance(outcome, SessionFailure) and ended else outcome
 
     async def _submit(self, command_id: str, frame: bytes, *, closing: bool = False) -> _Outcome:
         if self._close is not None and not closing:
