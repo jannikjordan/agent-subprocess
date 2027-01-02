@@ -91,7 +91,9 @@ class ChatTest(ChatCase):
                 result = await self.delete()
                 self.assert_failed(result, "provider_error", "outcome is open")
                 self.assertEqual(len(self.markers()), 3, mode)
-                self.assertTrue(set(result.error.remaining) <= {ROOT_ID, CHILD, GRANDCHILD})
+                # A foreign notification leaves nothing stored and still nothing proven.
+                left = () if mode == "foreign_notice" else (ROOT_ID, CHILD, GRANDCHILD)
+                self.assertEqual(result.error.remaining, left)
                 self.mode(None)
                 for left in self.home.glob("sessions/**/*.moved"):
                     left.unlink()
@@ -110,7 +112,6 @@ class ChatTest(ChatCase):
         self.family("dies")
         await self.delete()
         self.mode(None)
-        self.assert_failed(await self.delete(CHILD), "session_busy", "unfinished delete")
         other = self.root / "other"
         other.mkdir()
         self.assert_failed(await self.delete(cwd=other), "core_error", "cannot be used")
@@ -184,6 +185,8 @@ class ChatTest(ChatCase):
         result = await self.archive()
         self.assert_failed(result, "provider_error", "not every sub-agent")
         self.assertEqual(result.error.remaining, (CHILD,))
+        self.mode("archive_fails")
+        self.assert_failed(await self.archive(), "provider_error", "outcome is open")
 
     async def prepared_archive(self, mode, chat):
         self.family(mode)

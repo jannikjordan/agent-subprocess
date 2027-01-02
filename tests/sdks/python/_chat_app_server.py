@@ -28,6 +28,7 @@ def main():
     state = json.loads((home / "fake.json").read_text("utf-8"))
     chats, mode = state["chats"], state.get("mode")
     lists = 0
+    deleted = False
     rows = {}  # what the state database still answers for a deleted chat
 
     def send(frame):
@@ -78,6 +79,10 @@ def main():
                 rows.append({"name": "surprise", "enabled": True, "defaultEnabled": False})
             send({"id": request, "result": {"data": rows, "nextCursor": None}})
         elif method == "thread/read":
+            if mode == "reappears" and deleted and chat == max(chats.keys() - {"00000000-0000-4000-8000-0000000000b1"}):
+                # A file of an already answered chat comes back during the proof.
+                day = home / "sessions" / "2027" / "01" / "02"
+                (day / f"rollout-2027-01-03T00-00-00-{min(chats)}.jsonl").write_text("{}\n", "utf-8")
             found = files(chat)
             if not found and chat not in rows:
                 refuse(f"thread not loaded: {chat}")
@@ -103,6 +108,9 @@ def main():
             if mode == "swaps_root" and lists > 2 and not (home / "moved").exists():
                 (home / "sessions").rename(home / "moved")
                 (home / "sessions").symlink_to(home / "moved", target_is_directory=True)
+            if mode == "swaps_database" and lists > 2 and (home / "alias").readlink().name == "first":
+                (home / "alias").unlink()
+                (home / "alias").symlink_to(home / "second", target_is_directory=True)
             if mode == "stale":
                 notice("thread/deleted", params["ancestorThreadId"])
             result = {"data": [{"id": row} for row in listed], "nextCursor": 5 if mode == "bad_cursor" else None}
@@ -129,7 +137,8 @@ def main():
                 send({"id": request, "result": "deleted"})
             elif mode == "other_held":
                 refuse("thread 00000000-0000-4000-8000-00000000ffff already has an active writer")
-            elif mode == "child_held" and chats[chat].get("parent"):
+            elif mode == "refused_with_notice":
+                notice("thread/deleted", chat)
                 refuse(f"thread {chat} already has an active writer")
             elif mode == "stale":
                 # The notice went out before the request; only the answer follows.
@@ -151,7 +160,8 @@ def main():
                     return
             else:
                 send({"id": request, "result": {}})
-                for member in [chat] if mode == "child_held" else reversed(tree(chat)):
+                deleted = True
+                for member in [chat] if mode == "leaves_members" else reversed(tree(chat)):
                     for path in files(member) if mode != "no_effect" else ():
                         if mode == "row_stays":
                             rows[member] = str(path)
@@ -161,11 +171,18 @@ def main():
                             path.rename(path.with_name(f"{path.name}.moved"))
                         else:
                             path.unlink()
+                    if mode == "wrong_kind" and member != chat:
+                        notice("thread/archived", member)
                     send({"method": "thread/deleted", "params": {"threadId": member}})
+                    if mode == "late_foreign" and member == chat:
+                        notice("thread/deleted", "00000000-0000-4000-8000-00000000ffff")
                     if mode == "foreign_notice":
                         send({"method": "thread/deleted",
                               "params": {"threadId": "00000000-0000-4000-8000-00000000ffff"}})
         elif method == "thread/archive":
+            if mode == "archive_fails":
+                refuse("failed to move the rollout", -32603)
+                continue
             active = [path for path in files(chat) if path.relative_to(home).parts[0] == "sessions"]
             if not active:
                 refuse(f"no rollout found for thread id {chat}")

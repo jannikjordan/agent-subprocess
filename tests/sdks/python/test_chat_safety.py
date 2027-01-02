@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import struct
 import sys
 import unittest
 import unittest.mock
@@ -55,6 +56,32 @@ class ChatSafetyTest(ChatCase):
                 await self.assert_untouched(words="vouch")
                 database.unlink()
 
+    async def test_a_database_folder_that_others_write_or_that_moves_is_refused(self):
+        self.family()
+        for name in ("first", "second"):
+            (self.home / name).mkdir(mode=0o700)
+        self.mode(None, config={"sqlite_home": str(self.home / "first")})
+        (self.home / "first").chmod(0o777)
+        await self.assert_untouched(words="vouch")
+        (self.home / "first").chmod(0o700)
+        (self.home / "alias").symlink_to(self.home / "first", target_is_directory=True)
+        self.mode("swaps_database", config={"sqlite_home": str(self.home / "alias")})
+        await self.assert_untouched(words="vouch")
+
+    @unittest.skipUnless(sys.platform == "linux", "group write is refused elsewhere")
+    async def test_group_write_is_taken_only_without_an_access_list(self):
+        self.family()
+        path = self.rollout(CHILD)
+        path.chmod(0o660)
+        # An access list that lets one more account write; its mask shows as group write.
+        rules = [(1, 6, -1), (2, 6, os.getuid() + 1), (4, 0, -1), (16, 6, -1), (32, 0, -1)]
+        value = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, who % 2**32) for tag, perm, who in rules)
+        os.setxattr(path, "system.posix_acl_access", value)
+        await self.assert_untouched(words="vouch")
+        os.removexattr(path, "system.posix_acl_access")
+        path.chmod(0o660)
+        self.assertEqual((await self.delete()).outcome, "deleted")
+
     async def test_a_root_that_moves_during_the_call_stops_it(self):
         self.family("swaps_root")
         await self.assert_untouched(words="vouch")
@@ -71,7 +98,7 @@ class ChatSafetyTest(ChatCase):
                 self.family()
                 self.chats[CHILD]["reports"] = parent
                 self.mode(None)
-                await self.assert_untouched("session_busy", "under another one")
+                await self.assert_untouched("session_busy", "does not show it below")
 
     async def test_a_repeat_sends_nothing_for_a_chat_that_moved_away(self):
         self.family("dies")
@@ -83,6 +110,15 @@ class ChatSafetyTest(ChatCase):
         self.assertEqual(self.requests().count("thread/delete"), before)
         self.assertEqual(len(self.stored()), 4)
 
+    async def test_a_chain_with_a_missing_middle_is_refused(self):
+        self.family("dies")
+        await self.delete()
+        self.rollout(CHILD).unlink()
+        self.mode(None)
+        before = self.requests().count("thread/delete")
+        self.assert_failed(await self.delete(), "session_busy", GRANDCHILD)
+        self.assertEqual(self.requests().count("thread/delete"), before)
+
     async def test_a_list_without_a_clear_end_is_not_complete(self):
         for mode in ("bad_cursor", "no_cursor"):
             with self.subTest(mode):
@@ -91,7 +127,7 @@ class ChatSafetyTest(ChatCase):
 
     async def test_only_a_confirmation_of_this_request_counts(self):
         for mode in ("no_notice", "bad_notice", "stray_response", "extra_answer",
-                     "renames_upper", "other_held"):
+                     "renames_upper", "other_held", "late_foreign", "wrong_kind", "refused_with_notice"):
             with self.subTest(mode):
                 self.family(mode)
                 self.assert_failed(await self.delete(), "provider_error", "outcome is open")
@@ -111,12 +147,25 @@ class ChatSafetyTest(ChatCase):
         self.assert_failed(await self.delete(deadline_seconds=5), "timeout")
         self.assertEqual(len(self.markers()), 3)
 
-    async def test_a_refusal_after_a_change_keeps_the_record_and_names_the_rest(self):
-        self.family("child_held")
+    async def test_a_sub_agent_that_stays_is_named_and_can_be_deleted_by_its_id(self):
+        self.family("leaves_members")
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat):
+                result = await self.delete()
+                self.assert_failed(result, "provider_error", "still stored")
+                self.assertEqual(result.error.remaining, (CHILD, GRANDCHILD))
+                self.assertIn("each ID", result.error.remedy)
+        self.assertEqual(self.requests().count("thread/delete"), 1, "one request for the named chat only")
+        self.mode(None)
+        self.assertEqual((await self.delete(CHILD)).outcome, "deleted")
+        self.assertEqual((await self.delete()).outcome, "deleted")
+        self.assertEqual((self.stored(), self.markers()), ([OTHER], []))
+
+    async def test_a_file_that_comes_back_during_the_proof_is_found(self):
+        self.family("reappears")
         result = await self.delete()
-        self.assert_failed(result, "session_busy")
-        self.assertEqual(sorted(result.error.remaining), sorted([CHILD, GRANDCHILD]))
-        self.assertEqual(len(self.markers()), 3)
+        self.assert_failed(result, "provider_error", "outcome is open")
+        self.assertEqual(result.error.remaining, (ROOT_ID,))
 
     async def test_a_record_that_disagrees_is_not_used(self):
         self.family("dies")
@@ -129,6 +178,13 @@ class ChatSafetyTest(ChatCase):
             with self.subTest(name):
                 for marker in markers:
                     marker.write_text(json.dumps(altered if marker in changed else record), "utf-8")
+                self.assert_failed(await self.delete(), "core_error", "cannot be used")
+        long = json.dumps(record) + " " * (256 * 1024)
+        for name, text in (("a mode the mode cannot keep", json.dumps({**record, "mode": "user_cli"})),
+                           ("a longer file", long)):
+            with self.subTest(name):
+                for marker in markers:
+                    marker.write_text(text, "utf-8")
                 self.assert_failed(await self.delete(), "core_error", "cannot be used")
         self.assertEqual(len(self.stored()), 4)
 
@@ -184,6 +240,9 @@ class ChatSafetyTest(ChatCase):
         self.mode("dies")
         self.assert_failed(await self.delete(client=local), "provider_error")
         self.assertFalse(entry.exists(), "nothing resumes a chat that is half deleted")
+        # A removal that failed halfway leaves the entry emptied.
+        entry.write_bytes(b"retracted")
+        entry.chmod(0o600)
         self.mode(None)
         self.assertEqual((await self.delete(client=local)).outcome, "deleted")
         self.assertEqual(self.markers(), [])

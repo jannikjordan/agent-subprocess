@@ -216,6 +216,7 @@ mod tests {
         assert!(folders.archived(&file, ID).is_err(), "a shared file");
         folders.until.1 = Instant::now();
         assert!(folders.matching(&[], false).is_err(), "the time is checked between two files");
+        assert!(folders.check_databases().is_err(), "also between two databases");
 
         folders.recheck().unwrap();
         std::fs::rename(home.join("sessions"), home.join("moved")).unwrap();
