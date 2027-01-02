@@ -82,8 +82,9 @@ run is launched and checked as before.
   only once Codex has confirmed the turn. Other text arrives with its snapshot.
 - Without `local_only`, the account folder's `.env` and a managed configuration act
   while Codex starts, as in a plain run. A managed layer that Codex reports ends the run
-  before the prompt. A `.env` that only changes proxies, certificates or `PATH` is not
-  detected. `local_only=True` refuses to start with either.
+  before the prompt.
+- A `.env` that only changes proxies, certificates or `PATH` is not detected.
+  `local_only=True` refuses to start with either kind of change.
 - The completed message is the answer. Its snapshot replaces the deltas.
 - Deltas and snapshots count against the same output limit as the answer of a chat.
 - A run on the isolated thread has no shell tool.
