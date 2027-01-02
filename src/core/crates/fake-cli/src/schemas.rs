@@ -21,7 +21,7 @@ macro_rules! embed {
 }
 
 /// Every schema file, by file name.
-pub const SCHEMAS: [(&str, &str); 32] = embed!(
+pub const SCHEMAS: [(&str, &str); 33] = embed!(
     "auth-event.schema.json",
     "auth.schema.json",
     "cancel.schema.json",
