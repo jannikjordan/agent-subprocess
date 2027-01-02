@@ -26,13 +26,18 @@ fn private(user: u32, gid: u32, users: &str, groups: &str) -> bool {
     let Some(own) = users.iter().find(account) else {
         return false;
     };
+    // Two lines for one number or one name leave open who is meant.
+    let same = |fields: &&Vec<&str>| account(fields) || fields.first() == own.first();
+    if users.iter().filter(same).count() != 1 {
+        return false;
+    }
     let primary = |fields: &Vec<&str>| fields.get(3).and_then(|field| number(field)) == Some(gid);
     let others = users.iter().any(|fields| fields.first() != own.first() && primary(fields));
     let mut named = groups.lines().filter_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
         (fields.get(2).and_then(|field| number(field)) == Some(gid)).then_some(fields)
     });
-    let alone = |group: Vec<&str>| group.first() == own.first() && group.get(3).is_none_or(|members| members.is_empty());
+    let alone = |group: Vec<&str>| group.first() == own.first() && group.get(3) == Some(&"");
     primary(own) && !others && named.next().is_some_and(alone) && named.all(alone)
 }
 
@@ -67,5 +72,10 @@ mod tests {
         assert!(!private(1001, 1000, users, groups), "an account the file does not name");
         let shared = format!("{users}bob:x:1001:1000::/home/bob:/bin/sh\n");
         assert!(!private(1000, 1000, &shared, groups), "another account's primary group");
+        let number = format!("{users}bob:x:1000:1000::/home/bob:/bin/sh\n");
+        assert!(!private(1000, 1000, &number, groups), "a second account with the number");
+        let name = format!("{users}ann:x:1002:1002::/home/ann:/bin/sh\n");
+        assert!(!private(1000, 1000, &name, groups), "a second account with the name");
+        assert!(!private(1000, 1000, users, "ann:x:1000\n"), "a group line without its members");
     }
 }
