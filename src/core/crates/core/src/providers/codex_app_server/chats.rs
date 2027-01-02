@@ -217,7 +217,7 @@ impl Session<'_> {
     /// Claim the sub-agents of `chats`, in ID order and without waiting, and
     /// see that the list is still the same under the claims.
     async fn claim(&mut self, chats: &BTreeSet<String>, listed: &BTreeSet<String>) -> Result<()> {
-        let store = self.target.store.taking_marked();
+        let store = self.target.store.clone();
         for id in chats.iter().filter(|id| **id != self.target.id) {
             let claim = store.claim(id, false, self.stop, self.deadline).await?;
             // Refuses a chat that another unfinished delete holds.

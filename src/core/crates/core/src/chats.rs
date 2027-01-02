@@ -166,7 +166,12 @@ async fn carry_out(
             bound.bind(true, false)
         });
         process::before_stop(bind, stop, deadline).await??;
-        let claim = store.taking_marked().claim(&request.session_id, true, stop, deadline).await?;
+        // Only a delete may take a chat whose delete was not finished.
+        let store = match request.action {
+            Action::Delete => store.taking_marked(),
+            Action::Archive => store,
+        };
+        let claim = store.claim(&request.session_id, true, stop, deadline).await?;
         let marker = store.marker(&claim, &request.session_id, &workspace)?;
         let recorded = store.recorded_workspace(&claim, &workspace);
         if local_only.is_on() && recorded != Some(true) {

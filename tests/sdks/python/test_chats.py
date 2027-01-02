@@ -251,7 +251,7 @@ class ChatTest(unittest.IsolatedAsyncioTestCase):
         database.unlink()
         self.assertNotIn("thread/delete", self.requests())
         self.assertEqual((await self.delete()).outcome, "deleted")
-        self.assertEqual(self.stored(), [])
+        self.assertEqual(self.stored(), [OTHER])
         self.assertEqual(len(list(shared.glob("**/*.jsonl"))), 1)
 
     async def test_archive_moves_the_chat_and_its_sub_agents_once(self):
@@ -291,7 +291,8 @@ class ChatTest(unittest.IsolatedAsyncioTestCase):
         other.mkdir()
         self.assert_failed(await self.delete(client=local, cwd=other), "local_only_refused")
         self.assert_failed(await self.delete(cwd=other), "permission_denied")
-        self.assertEqual((await self.delete(client=local)).outcome, "deleted")
+        result = await self.delete(client=local)
+        self.assertEqual(result.outcome, "deleted", result)
         self.assertFalse(entry.exists())
 
     async def test_without_the_mode_a_chat_of_the_mode_is_deleted_with_its_entry(self):
