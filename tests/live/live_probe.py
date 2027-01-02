@@ -20,6 +20,7 @@ LOG_COMMAND = ("/usr/bin/log",)
 LOGGER_IMAGE = "/usr/bin/logger"
 LOG_QUERY_SECONDS = 2
 LOG_REAP_SECONDS = 0.5
+IPC_BEACON_SECONDS = 0.2
 IPC_QUERY_SECONDS = 13
 # Budget reaping separately from interpreter startup and delivering the verdict.
 IPC_PROBE_GRACE_SECONDS = LOG_REAP_SECONDS + 0.5
@@ -328,9 +329,8 @@ def ipc_bounds(events, marker, *, witness_image=None):
                 raise ValueError("Invalid native diagnostic witnesses")
             start = index
         elif message == f"{marker}:end":
-            if end is not None:
-                raise ValueError("Invalid native diagnostic witnesses")
-            end = index
+            # The stream window repeats its closing marker; the first one closes.
+            end = index if end is None else end
     return start, end
 
 
@@ -580,7 +580,7 @@ def stream_ipc_events(marker, deadline, ready, expected):
                 raise IpcStreamError(stage)
             if stage == StreamFailure.BEACON and now >= beacon_at:
                 emit("ready")
-                beacon_at = time.monotonic() + 0.2
+                beacon_at = time.monotonic() + IPC_BEACON_SECONDS
             wake = min(deadline, beacon_at) if stage == StreamFailure.BEACON else deadline
             for fd in select.select(list(streams), [], [], max(0, wake - time.monotonic()))[0]:
                 chunk = os.read(fd, 8192)

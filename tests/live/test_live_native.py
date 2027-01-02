@@ -6,6 +6,7 @@ import os
 import runpy
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1327,6 +1328,35 @@ with os.fdopen(int(fd)) as actions:
                             services = ["com.apple.ocspd", "com.apple.securityd", "com.apple.trustd"]
                         self.assertEqual(verdict, (services, True))
                 self.assertIsNotNone(processes[0].poll())
+
+    @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
+    def test_stream_window_repeats_a_lost_end_witness(self):
+        popen = subprocess.Popen
+        # Answers only after a second closing marker, as if the log lost the first.
+        source = ("import sys, time; print('ready', flush=True); input()\n"
+                  "while open(sys.argv[1]).read().count('end') < 2: time.sleep(0.01)\n"
+                  "print('[[], false]')")
+        with tempfile.TemporaryDirectory() as temporary:
+            markers = Path(temporary) / "markers"
+            markers.write_text("")
+
+            def marker(_marker, edge, _timeout):
+                with markers.open("a") as log:
+                    log.write(edge + "\n")
+
+            def start_process(_command, **kwargs):
+                return popen([sys.executable, "-c", source, str(markers)], **kwargs)
+
+            with (
+                patch.object(native.subprocess, "Popen", side_effect=start_process),
+                patch.object(native, "emit_ipc_marker", side_effect=marker),
+                native.ipc_stream(probe_timeout=5) as window,
+            ):
+                self.assertEqual(window.observe(456), (frozenset(), False))
+
+    def test_the_first_repeated_end_witness_closes_the_window(self):
+        events = [{"eventMessage": f"fixture:{edge}"} for edge in ("start", "end", "end")]
+        self.assertEqual(probe.ipc_bounds(events, "fixture"), (0, 1))
 
     @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
     def test_stream_end_at_deadline_reports_shutdown_instead_of_missing_end(self):

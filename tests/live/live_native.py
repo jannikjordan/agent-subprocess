@@ -26,6 +26,7 @@ from pathlib import Path
 import live_boundary as boundary
 from live_probe import (
     CODEX_TRACE_ENV as CODEX_TRACE_ENV,
+    IPC_BEACON_SECONDS,
     IPC_ERRORS,
     IPC_PROBE_GRACE_SECONDS,
     IPC_PROBE_TIMEOUT,
@@ -246,25 +247,26 @@ class IpcStreamWindow:
     deadline: float
 
     def observe(self, pid):
-        """Emit the closing marker and collect the reduced witness verdict."""
-        remaining = self.deadline - IPC_PROBE_GRACE_SECONDS - time.monotonic()
-        if remaining <= 0:
-            raise Unestablished(f"{IPC_INCOMPLETE} The end witness deadline expired.")
-        try:
-            emit_ipc_marker(self.marker, "end", min(IPC_WITNESS_TIMEOUT, remaining))
-        except subprocess.TimeoutExpired:
-            raise Unestablished(f"{IPC_INCOMPLETE} Emitting the end witness timed out.") from None
-        except (OSError, subprocess.SubprocessError):
-            raise Unestablished(f"{IPC_INCOMPLETE} The end witness could not be emitted.") from None
-        try:
-            output, _ = self.process.communicate(
-                json.dumps({"pid": pid}).encode() + b"\n",
-                timeout=max(0, self.deadline - LOG_REAP_SECONDS - time.monotonic()),
-            )
-        except subprocess.TimeoutExpired:
-            raise Unestablished(f"{IPC_INCOMPLETE} The private stream verdict timed out.") from None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise Unestablished(f"{IPC_INCOMPLETE} The private stream verdict could not be collected.") from None
+        """Collect the verdict, repeating the closing marker until the reader answers."""
+        request, output = json.dumps({"pid": pid}).encode() + b"\n", None
+        while output is None:
+            remaining = self.deadline - IPC_PROBE_GRACE_SECONDS - time.monotonic()
+            if remaining <= 0 and request:
+                raise Unestablished(f"{IPC_INCOMPLETE} The end witness deadline expired.")
+            try:
+                if remaining > 0:
+                    emit_ipc_marker(self.marker, "end", min(IPC_WITNESS_TIMEOUT, remaining))
+            except (OSError, subprocess.SubprocessError):
+                raise Unestablished(f"{IPC_INCOMPLETE} The end witness could not be emitted.") from None
+            wait = self.deadline - LOG_REAP_SECONDS - time.monotonic()
+            try:
+                output, _ = self.process.communicate(request, timeout=max(0, min(IPC_BEACON_SECONDS, wait)))
+            except subprocess.TimeoutExpired:
+                if wait <= IPC_BEACON_SECONDS:
+                    raise Unestablished(f"{IPC_INCOMPLETE} The private stream verdict timed out.") from None
+                request = None  # A repeated call still holds what the first one took.
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise Unestablished(f"{IPC_INCOMPLETE} The private stream verdict could not be collected.") from None
         return ipc_verdict(self.process.returncode, output)
 
 
@@ -307,11 +309,9 @@ def ipc_stream(*, logger_fixture=False, probe_timeout=IPC_PROBE_TIMEOUT):
             if process.poll() is None:
                 # Reserve time for the group kill if the reader cannot reap log.
                 process.terminate()
-                try:
+                with suppress(subprocess.TimeoutExpired):
                     grace = min(LOG_REAP_SECONDS, max(0, deadline - LOG_REAP_SECONDS / 2 - time.monotonic()))
                     process.wait(timeout=grace)
-                except subprocess.TimeoutExpired:
-                    pass
             if process.returncode != 0:
                 # A failed reader may already have exited while log remains in its group.
                 with suppress(ProcessLookupError):
