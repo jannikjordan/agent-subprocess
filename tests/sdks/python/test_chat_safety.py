@@ -130,10 +130,10 @@ class ChatSafetyTest(ChatCase):
             with self.subTest(chat):
                 resumed = await self.client.run(RunRequest(
                     "codex", self.work, Prompt.text("hello"), permissions="prompt_only", session="persistent",
-                    resume_session_id=chat))
+                    resume_session_id=chat, deadline_seconds=30))
                 self.assertEqual(resumed.error.code, "session_busy", resumed.error)
                 self.assertIn("delete", resumed.error.message)
-                compacted = await self.client.compact("codex", chat, cwd=self.work)
+                compacted = await self.client.compact("codex", chat, cwd=self.work, deadline_seconds=30)
                 self.assertEqual(compacted.error.code, "session_busy", compacted.error)
 
     async def test_a_cancelled_delete_keeps_the_record(self):

@@ -63,6 +63,9 @@ def main():
             reported = home.parent / "other" if mode == "foreign_store" else home
             send({"id": request, "result": {"codexHome": str(reported), "userAgent": "fake",
                                             "platformFamily": "unix", "platformOs": "linux"}})
+        elif method == "account/read":
+            send({"id": request, "result": {"requiresOpenaiAuth": True,
+                                            "account": {"type": "chatgpt", "planType": "pro", "email": None}}})
         elif method == "configRequirements/read":
             send({"id": request, "result": {"requirements": {"allowedApprovalPolicies": ["never"]} if mode == "managed" else None}})
         elif method == "config/read":
@@ -170,6 +173,9 @@ def main():
                 if mode == "foreign_archive":
                     notice("thread/archived", "00000000-0000-4000-8000-00000000ffff")
                 notice("thread/archived", member)
+
+        elif request is not None:
+            refuse(f"not faked: {method}", -32601)
 
 
 if __name__ == "__main__":
