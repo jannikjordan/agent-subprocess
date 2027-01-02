@@ -15,6 +15,7 @@ from test_native_sessions import (
     claude_response,
     claude_scenario, codex_command, codex_completed, codex_config, codex_decision, codex_loaded, codex_notification,
     codex_open, codex_opened, codex_preflight, codex_ready, codex_scenario, codex_thread, codex_turn, expected, native,
+    late_stops,
 )
 
 CHILD = "00000000-0000-7000-8000-00000000c41d"
@@ -543,6 +544,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     async def accept_the_card(self, script, then=None):
         """One card, which is accepted; `then` checks it."""
+        late_stops(script)
         async with self.client("codex", script) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
@@ -555,6 +557,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 await self.ended(session, events)
 
     async def no_card(self, script, *notices):
+        late_stops(script)
         async with self.client("codex", script) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
@@ -683,6 +686,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         )
         script["version"] = "codex-cli 0.177.10"
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+        late_stops(script)
         async with self.client("codex", script, **hooks) as client:
             async with await self.open(client, "codex", effort="low", session="ephemeral",
                                        approval_policy="auto_deny") as session:
@@ -838,6 +842,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             child_spawned(), child_turn("started"), asks(100), asks(101), codex_decision(100, "cancel"),
             codex_decision(101, "decline"), codex_completed(), {"touch": "answered"},
         )
+        late_stops(script)
         async with self.client("codex", script) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
@@ -864,6 +869,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             child_turn("started", root=second), codex_decision(100, "decline"),
             codex_completed(turn_id=second), {"touch": "answered"},
         )
+        late_stops(script)
         async with self.client("codex", script) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
@@ -1061,10 +1067,12 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         answers = [(frame["id"], frame["result"]) for frame in frames if "result" in frame]
         return sorted(answers, key=lambda answer: answer[0])
 
-    async def held_send(self, *steps):
+    async def held_send(self, *steps, closes_running=False):
         """A Codex chat whose second send waits at its store check while
         `steps` run, with the gate and the pending send."""
         script = self.codex_script(codex_completed(), {"wait_for_file": "go"}, *steps)
+        if closes_running:
+            late_stops(script)
         gate = self.root / "gate"
         gate.mkdir()
         (gate / "resume").touch()
@@ -1104,7 +1112,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         steps = (child_turn("started", LATE, LATE_TURN), self.child_asks(thread=LATE, turn=LATE_TURN)[0],
                  codex_decision(100, "decline"), *codex_turn(8, "Second", turn_id=LATE_TURN),
                  codex_completed(turn_id=LATE_TURN), {"touch": "answered"})
-        async with asynccontextmanager(self.held_send)(*steps) as (session, events, gate, second):
+        held = asynccontextmanager(self.held_send)(*steps, closes_running=True)
+        async with held as (session, events, gate, second):
             await asyncio.wait_for(
                 self.notice_of(events, "item/commandExecution/requestApproval"), 15)
             (gate / "resume").touch()
@@ -1216,6 +1225,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *claude_child_approval("child", "task-2", **ALLOW),
             native("claude.result", uuid=SECOND_RESULT, user_message_uuid={"$var": "prompt"}),
         )
+        late_stops(script)
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
@@ -1234,6 +1244,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *claude_child_approval("child", **ALLOW)[:1], own_result(),
             *claude_child_approval("child", **ALLOW)[1:],
         )
+        late_stops(script)
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
@@ -1273,6 +1284,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 script = self.claude_turns(
                     *starts, *claude_child_approval("child", agent, **ALLOW), native("claude.result"),
                 )
+                late_stops(script)
                 async with self.client("claude", script) as client:
                     session, events = await self.claude_session(client)
                     async with session:
@@ -1290,6 +1302,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         )
         script["version"] = "2.1.347 (Claude Code)"
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+        late_stops(script)
         async with self.client("claude", script, **hooks) as client:
             session, events = await self.claude_session(
                 client, effort=None, session="ephemeral", approval_policy="auto_deny")
@@ -1483,6 +1496,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     async def refused_by_policy(self, script, second=True):
         """No card ever appears, and every request of the script is refused."""
+        late_stops(script)
         async with self.policy_session(script, "auto_approve") as (session, events):
             turns = 0
             async for event in events:
@@ -1581,6 +1595,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         gate.mkdir()
         (gate / "resume").touch()
         hooks = {sessions.HOOK_PREFIX + "EXIT_GATE": f"claude-store-attest:{gate}"}
+        late_stops(script)
         async with self.client("claude", script, **hooks) as client:
             session, events = await self.claude_session(client)
             async with session:
@@ -1601,6 +1616,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     @needs_debug_core
     async def test_claude_start_without_a_call_after_a_stop_leaves_the_next_turn_alone(self):
         script = self.stopped_turns(*self.second_turn(task("task_started", task_type="local_agent")))
+        late_stops(script)
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
@@ -1720,6 +1736,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *started("toolu-3", run_id="run-3"), card[0], repeated, {"wait_for_file": "reply"},
             card[1], native("claude.result"),
         )
+        late_stops(script)
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:

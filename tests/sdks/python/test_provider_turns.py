@@ -11,7 +11,7 @@ from _scenarios import observations
 from _session_cases import older_sdk_request
 from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, TurnFinished, TurnStarted
 from test_native_sessions import (
-    CLAUDE_ID, CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, claude_scenario, expected, native,
+    CLAUDE_ID, CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, claude_scenario, expected, late_stops, native,
 )
 from test_session_agents import started, task
 
@@ -150,6 +150,7 @@ class ProviderTurnTest(ProviderTurnCase):
             user("Second"), native("claude.system_init"), said("early"),
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
         )
+        late_stops(script)
         async with self.opened(script) as session:
             events = Kept(session.events())
             await self.first_turn(session, events)
@@ -166,6 +167,7 @@ class ProviderTurnTest(ProviderTurnCase):
             user("Second"), native("claude.system_init"), *claude_approval("ask", "Write", WRITE, **allow),
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
         )
+        late_stops(script)
         async with self.opened(script) as session:
             events = Kept(session.events())
             await self.first_turn(session, events)
@@ -287,6 +289,7 @@ class ProviderTurnTest(ProviderTurnCase):
             user("Second"), native("claude.system_init"), said("early"), {"wait_for_file": "go"},
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
         )
+        late_stops(script)
         async with self.opened(script) as session:
             events = Kept(session.events())
             await self.first_turn(session, events)
@@ -309,6 +312,7 @@ class ProviderTurnTest(ProviderTurnCase):
             user("/compact"), native("claude.system_init"), native("claude.command_refused"),
             ended(refusal, 2, num_turns=0, user_message_uuid=MINE),
         )
+        late_stops(script)
         async with self.opened(script) as session:
             events = Kept(session.events())
             await self.first_turn(session, events)
