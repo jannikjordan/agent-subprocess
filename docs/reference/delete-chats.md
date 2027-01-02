@@ -39,8 +39,9 @@ Check `result.outcome`.
 `session_busy` means that someone writes to the chat: this library, another Codex process, a
 transcript of Claude Code that changed during the call, or an unfinished delete.
 
-`Client.self_test()` deletes the chats it stored itself. `SelfTestReport.kept_chats` names one it
-could not delete.
+`Client.self_test()` deletes the chat it started itself. `SelfTestReport.kept_chats` names it where
+that failed, for instance after the deadline. Remove such a chat by hand: `codex delete <id>` for
+Codex, the files and folders [listed below](#claude-code-what-is-removed) for Claude Code.
 
 ## Claude Code: what is removed
 
@@ -48,12 +49,15 @@ Only what carries the full ID, in the one project folder that holds it:
 
 - `projects/<folder>/<id>.jsonl`, the transcript, which goes last
 - `projects/<folder>/<id>/`, with sub-agent transcripts, tool results and the archive mark
-- `projects/<folder>/<id>.jsonl.superseded-*` and `<id>.superseded-*/`
+- files named `projects/<folder>/<id>.jsonl.superseded-*` and folders named
+  `<id>.superseded-<number>/`
 - `file-history/<id>/` and `session-env/<id>/`
 
+Names are compared exactly: another spelling of the ID is another entry and stays.
+
 The records of the transcript must name this ID and the `cwd` of the call. A chat in two project
-folders, a transcript without such a record or a folder of the ID without a transcript is refused
-as `unsupported_setting`, and nothing is touched.
+folders, a transcript without such a record or anything of the ID without a transcript, also only
+in `file-history` or `session-env`, is refused as `unsupported_setting`, and nothing is touched.
 
 Two empty files are written to `state/deleted-transcripts/` of the account folder, named as the
 vendor's `deleteSession` names them. With them a running Claude Code stops saving the chat. A call
@@ -70,7 +74,8 @@ temporary folder on Windows) and entries in `.claude.json`.
 `archiveSession` writes, and leaves the transcript as it is. The Agent SDK lists the chat as
 `archived` until a later prompt. `archive_chat` answers `already_archived` while the transcript
 has no user record or queued command newer than the mark; with one it writes the mark again and
-answers `archived`. The library offers no way back.
+answers `archived`. Where such a record is newer than the time now, a clock is wrong: the call ends
+with `provider_error` and writes nothing. The library offers no way back.
 
 Claude Code's own `/resume` list does not show chats that the library started, archived or not, and
 with telemetry off it has no archive. So for most chats only a program that reads the mark sees it.
@@ -103,8 +108,9 @@ again with the same ID and folder. It finishes the delete.
 Until then the library refuses every other write to the chat and to its sub-agents: resume, `compact()`,
 chats and `archive_chat()`.
 
-For Claude Code a repeat removes only the files that were recorded. A file that was replaced since
-is refused.
+For Claude Code a repeat works in the same folders only. A transcript or another top entry of the
+chat, or one of `projects`, `file-history` and `session-env`, that was replaced since is refused. What
+lies in a folder named by the ID belongs to the chat and goes with it, also when it was added later.
 
 A repeat works on the recorded chats and on nothing new. It asks nothing for a chat that now
 belongs elsewhere, and sends nothing when the named chat is already gone.
@@ -136,7 +142,8 @@ folder and call `delete_chat` again.
 - That holds only where `/etc/group` and `/etc/passwd` name the group and your account, and the entry
   has no access list.
 - Otherwise, and always on macOS, take group write away: `chmod -R g-w` on the `sessions` folder.
-- A folder mounted again inside the same file system is not noticed. Only an administrator can do that.
+- A folder mounted again inside the same file system, below the folders of chats of either provider,
+  is not noticed. Only an administrator can do that.
 - These checks run right before each request. A program of your own account that swaps files in that
   very moment is not held off, as with the writer claims.
 - Codex keeps log rows that name the ID (`logs_2.sqlite`).
