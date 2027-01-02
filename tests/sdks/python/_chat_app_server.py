@@ -44,6 +44,16 @@ def main():
         settings = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag in ("-c", "--config")]
         return tomllib.loads("\n".join(settings))
 
+    def swap_account():
+        """Another account folder under the same name, with the same chat folders."""
+        old = home.parent / "old"
+        if not old.exists():
+            home.rename(old)
+            home.mkdir(mode=0o700)
+            for name in ("sessions", "archived_sessions"):
+                if (old / name).exists():
+                    (old / name).rename(home / name)
+
     def notice(method, chat):
         send({"method": method, "params": {"threadId": chat}})
 
@@ -80,6 +90,8 @@ def main():
                 rows.append({"name": "surprise", "enabled": True, "defaultEnabled": False})
             send({"id": request, "result": {"data": rows, "nextCursor": None}})
         elif method == "thread/read":
+            if mode == "swaps_account_late" and deleted:
+                swap_account()
             if mode == "reappears" and deleted and chat == max(chats.keys() - {"00000000-0000-4000-8000-0000000000b1"}):
                 # A file of an already answered chat comes back during the proof.
                 day = home / "sessions" / "2027" / "01" / "02"
@@ -105,6 +117,8 @@ def main():
                                                        "parentThreadId": parent}}})
         elif method == "thread/list":
             lists += 1
+            if mode == "swaps_account_early":
+                swap_account()
             if mode == "list_fails":
                 refuse("list failed", -32603)
                 continue

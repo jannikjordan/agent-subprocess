@@ -160,11 +160,17 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// The chat folders, the databases and the account folder are still the
+    /// bound ones.
+    fn bound(&mut self) -> std::result::Result<(), Failure> {
+        self.folders.recheck()?;
+        self.target.store.verify_launch_path()
+    }
+
     /// Where the file of each stored chat lies, after checking the bound
     /// folders: in the archive, among the active ones, or `None`.
     fn filed(&mut self, stored: &BTreeMap<String, Thread>) -> Result<BTreeMap<String, Option<bool>>> {
-        self.folders.recheck()?;
-        self.target.store.verify_launch_path()?;
+        self.bound()?;
         let mut filed = BTreeMap::new();
         for (id, thread) in stored {
             self.folders.due()?;
@@ -202,6 +208,7 @@ impl Session<'_> {
             None if self.target.recorded_chats().is_none() => {
                 // Absent before anything was asked: the same proof as after it.
                 let listed = self.sub_agents().await?;
+                self.bound()?;
                 let left = self.folders.matching(std::slice::from_ref(&id), false)?;
                 let gone = listed.is_empty() && left.is_empty();
                 return if gone { Ok(Outcome::NotFound) } else { Err(open_outcome().into()) };
@@ -255,7 +262,7 @@ impl Session<'_> {
                 shown.insert(id);
             }
         }
-        let files = self.folders.recheck().and_then(|()| self.folders.matching(chats, false));
+        let files = self.bound().and_then(|()| self.folders.matching(chats, false));
         let Ok(files) = files else {
             return chats.to_vec();
         };

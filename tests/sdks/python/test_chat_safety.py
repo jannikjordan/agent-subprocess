@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import struct
 import sys
 import unittest
@@ -169,6 +170,17 @@ class ChatSafetyTest(ChatCase):
                     (gate / "resume").touch()
                     self.assert_failed(await running, "timeout")
                 self.assertNotIn(f"thread/{name}", self.requests())
+
+    async def test_no_absence_is_proven_in_another_account_folder(self):
+        for mode, chat in (("swaps_account_early", "00000000-0000-4000-8000-000000000999"),
+                           ("swaps_account_late", ROOT_ID)):
+            with self.subTest(mode):
+                self.family(mode)
+                result = await self.delete(chat)
+                self.assertEqual(result.outcome, "error", result)
+                shutil.rmtree(self.root / "old")
+                for marker in self.markers():
+                    marker.unlink()
 
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
