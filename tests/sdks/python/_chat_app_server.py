@@ -163,6 +163,7 @@ def main():
             else:
                 send({"id": request, "result": {}})
                 deleted = True
+                rows.clear()
                 for member in [chat] if mode == "leaves_members" else reversed(tree(chat)):
                     for path in files(member) if mode != "no_effect" else ():
                         if mode == "row_stays":
