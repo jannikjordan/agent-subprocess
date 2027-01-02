@@ -84,6 +84,10 @@ fn codex(folders: &Folders, cwd: &Path) -> (PathBuf, PathBuf) {
     let script = std::fs::read_to_string(tests.join("sdks/python/_chat_app_server.py")).unwrap();
     let helps = tests.join("conformance/help");
     let executable = folders.work.parent().unwrap().join("codex");
+    // The launch gets a bare environment, whose `python3` may be an older one.
+    let which = ["-c", "import sys; print(sys.executable)"];
+    let python = std::process::Command::new("python3").args(which).output().unwrap().stdout;
+    let script = script.replace("/usr/bin/env python3", String::from_utf8(python).unwrap().trim());
     write(&executable, &script.replace("@HELPS@", helps.to_str().unwrap()), 0o700);
     let rollout = folders.home.join(format!("sessions/2027/01/02/rollout-2027-01-02T00-00-00-{ID}.jsonl"));
     write(&rollout, "{}\n", 0o600);
