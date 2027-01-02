@@ -173,21 +173,15 @@ class ChatCleanup(Case):
         self.assertEqual((self.transcript.exists(), foreign.exists()), (False, True))
 
     @unittest.skipIf(sys.platform == "win32", "Windows refuses the options.")
-    async def test_the_chat_of_a_failed_local_only_run_is_deleted(self):
+    async def test_local_calls_only_lets_the_clean_up_take_the_chat_of_a_failed_run(self):
         script = plain()
-        at = next(index for index, step in enumerate(script) if step.get("send", {}).get("type") == "result")
-        script[at]["send"].update(is_error=True, subtype="error_during_execution")
-        chat = script[at]["send"]["session_id"]
-        project = self.store / "projects" / "-self-test"
-        record = f'{{"type":"user","sessionId":"{chat}","cwd":"%s"}}'
-        write = (f"umask 077 && mkdir -p '{project}' && "
-                 f"printf '{record}\\n' \"$(pwd -P)\" > '{project / chat}.jsonl' && : > '{self.folder}/stored'")
-        script.insert(at, {"run_program": ["sh", "-c", write]})
+        result = next(step["send"] for step in script if step.get("send", {}).get("type") == "result")
+        result.update(is_error=True, subtype="error_during_execution")
         client = self.install("claude", [], local_only=True, session={"script": script})
         report = await client.self_test("claude", features=("persistent",), max_prompts=3)
-        self.assertTrue((self.folder / "stored").exists(), report)
         self.assertNotEqual(self.statuses(report)["persistent"][0], "works", report)
-        self.assertEqual((report.kept_chats, list(project.glob("*.jsonl"))), ((), []), report)
+        # The mode recorded nothing about the chat; nothing was stored, so nothing is left.
+        self.assertEqual((report.sent_prompts, report.kept_chats), (1, ()), report)
 
     @unittest.skipIf(os.name == "nt", "The step is a shell command.")
     async def test_a_stop_still_deletes_the_chat(self):

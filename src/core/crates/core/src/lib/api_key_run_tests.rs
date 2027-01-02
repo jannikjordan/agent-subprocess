@@ -115,7 +115,7 @@ async fn drive_stopping(
     let printed = format!("{:?}", request.auth);
     let run = async {
         let mut outcome =
-            crate::run::operation::run(request, &writer, &stop, deadline, (local_only, &Default::default())).await;
+            crate::run::operation::run(request, &writer, &stop, deadline, (local_only, &Default::default(), &Default::default())).await;
         let cleanup = outcome.settle(&writer, &stop, deadline).await;
         outcome.finish(&writer, &stop, cleanup, deadline);
     };
