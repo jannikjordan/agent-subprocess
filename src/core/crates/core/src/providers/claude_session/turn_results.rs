@@ -150,12 +150,10 @@ impl Connection<'_> {
             } else if let Some(turn) = open {
                 // A late answer must not reach the next message.
                 let request = format!("unassigned-{turn}");
-                self.send(codec::control(&request, "interrupt"))?;
+                self.give_up_stop(turn, &request).await?;
                 self.turns.failing = Some(Failing {
-                    request,
                     by: control_deadline(hook_label!("claude-unassigned")),
                     turn,
-                    answered: false,
                     ended: false,
                 });
             }
@@ -166,30 +164,13 @@ impl Connection<'_> {
         Ok(())
     }
 
-    /// The answer to the interrupt of an unassigned turn.
-    pub(super) async fn unassigned_settled(&mut self, frame: &Value) -> Result<bool> {
-        let Some(failing) = &mut self.turns.failing else {
-            return Ok(false);
-        };
-        if frame["response"]["request_id"].as_str() != Some(&failing.request) {
-            return Ok(false);
-        }
-        if frame["response"]["subtype"] != "success" {
-            return Err(Failure::new("provider_error", "Claude rejected the interrupt.").into());
-        }
-        failing.answered = true;
-        self.release_unassigned().await?;
-        Ok(true)
-    }
-
     /// Fail the user turn once the CLI has both answered and ended it.
     pub(super) async fn release_unassigned(&mut self) -> Result<()> {
-        // The next prompt waits until Claude has answered a stop of this turn.
+        // The next prompt waits until Claude has answered the stop in force.
         if self.turn.as_ref().is_some_and(|turn| !turn.stop_answered()) {
             return Ok(());
         }
-        let Some(failing) = self.turns.failing.take_if(|failing| failing.answered && failing.ended)
-        else {
+        let Some(failing) = self.turns.failing.take_if(|failing| failing.ended) else {
             return Ok(());
         };
         if let Some(turn) = self.turn.take_if(|turn| turn.id == failing.turn) {

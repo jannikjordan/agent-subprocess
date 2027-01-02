@@ -7,7 +7,7 @@
 use crate::account::trust::managed_fixture;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
-use crate::rules::local_only::refused;
+use crate::rules::local_only::refused_for_account;
 use crate::system::claims::Store;
 use crate::system::platform::Environment;
 use crate::system::policy::LocalOnly;
@@ -46,19 +46,14 @@ pub(crate) fn claimed_codex_start(local_only: LocalOnly, claimed: Store, env: &m
 fn no_dotenv(launch: &Spec) -> Result<(), Failure> {
     let folder = Provider::Codex.store(&launch.env, &launch.cwd);
     let none = folder.is_some_and(|folder| absent(&folder.join(".env")));
-    if none { Ok(()) } else { Err(of_the_account(DOTENV)) }
-}
-
-/// A refusal that no other CLI of this account can escape.
-fn of_the_account(rule: &str) -> Failure {
-    refused(START, rule).account_wide()
+    if none { Ok(()) } else { Err(refused_for_account(START, DOTENV)) }
 }
 
 /// No managed configuration, or one that cannot be ruled out.
 fn unmanaged(fixture: Option<&Path>) -> Result<(), Failure> {
     let file = fixture.map_or_else(|| PathBuf::from(SYSTEM_FILE), |root| root.join("codex-managed_config.toml"));
     let none = absent(&file) && no_managed_preferences(fixture);
-    if none { Ok(()) } else { Err(of_the_account(MANAGED)) }
+    if none { Ok(()) } else { Err(refused_for_account(START, MANAGED)) }
 }
 
 fn absent(path: &Path) -> bool {

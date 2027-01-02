@@ -27,7 +27,10 @@ mod features;
 
 use crate::scenario::Observer;
 use crate::stdio::{self, Stream};
-use crate::steps::{StepResult, common_step, count, status, stdout, wait_for_file, write_bytes};
+use crate::steps::{
+    StepResult, common_step, count, hold_lock, lock_held, status, stdout, wait_for_file,
+    write_bytes,
+};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
@@ -304,6 +307,12 @@ impl Session<'_> {
                 .cloned()
                 .unwrap_or(Value::Array(Vec::new()));
             crate::steps::spawn_grandchild(self.base, &steps)?;
+        } else if let Some(name) = step.get("hold_lock").and_then(Value::as_str) {
+            hold_lock(&self.base.join(name))?;
+        } else if let Some(name) = step.get("record_lock").and_then(Value::as_str) {
+            // Whether another process still holds it, so whether that one runs.
+            let held = lock_held(&self.base.join(name))?;
+            self.observer.record(json!({ "lock_held": held }))?;
         } else if step.contains_key("stop_reading") {
             self.stop_reading.store(true, Ordering::SeqCst);
             self.observer.record(json!({ "stopped_reading": true }))?;

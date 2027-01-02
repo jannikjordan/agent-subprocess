@@ -282,6 +282,11 @@ impl ProviderEvents {
         }
     }
 
+    /// Revoke every sub-agent of the turns so far.
+    pub(crate) fn revoke_agents(&self) {
+        self.gate.lock().unwrap().revoke_agents();
+    }
+
     pub(crate) fn grants_stopped(&self, turn: u64) -> bool {
         self.gate.lock().unwrap().turn_closed(turn)
     }

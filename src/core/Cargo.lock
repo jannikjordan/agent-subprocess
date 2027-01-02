@@ -16,7 +16,7 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "agent-subprocess-core"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "fake-cli",
  "flate2",

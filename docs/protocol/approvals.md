@@ -102,6 +102,7 @@ authorizes something it could not show.
 ### Stop
 
 - `interrupt` stops the running turn and every sub-agent. It refuses their open requests at once and also covers executions reported later.
+- A turn the library gives up as [`answer_unassigned`](errors.md) is stopped the same way.
 - A `cancel` on a sub-agent's request stops that Codex execution only. For Claude it stops every sub-agent.
 - The command result of `interrupt` waits until the sub-agents ended. If one still runs 30 s after it was interrupted, the session drains with a provider failure.
 - Claude interrupts the whole tree, so a sub-agent of a stopped turn is interrupted after the running turn. The next turn waits until it ended.
