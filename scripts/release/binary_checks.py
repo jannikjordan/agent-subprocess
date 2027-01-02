@@ -110,4 +110,3 @@ def stage(triple: str, release: Path, messages: Path, out: Path) -> None:
     ):
         shutil.copy2(source, out / spec.executable(name))
     print(f"Staged {triple} in {out}.")
-
