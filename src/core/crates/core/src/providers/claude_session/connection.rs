@@ -67,6 +67,7 @@ impl<'a> Connection<'a> {
             },
             turn: None,
             turns: Default::default(),
+            stop_repeats: 0,
             cleared: Default::default(),
             output: events::Events::default(),
             context: Default::default(),

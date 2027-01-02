@@ -78,15 +78,7 @@ impl<'a> Connection<'a> {
                 return Ok(());
             }
             self.turns.stopped_waiting = self.turns.init_by.is_some();
-            // The interrupt covers the sub-agents too.
-            let withdrawn = self.write_stop(&format!("interrupt-{id}"))?;
-            let awaited = self
-                .events
-                .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
-            self.send_all(withdrawn)?;
-            if awaited {
-                self.events.send(ProviderEvent::AgentsChanged).await?;
-            }
+            self.stop_turn(&format!("interrupt-{id}")).await?;
         } else if self.turns.cli_turn().is_some() {
             // The turn of the CLI's own ends with its result.
             self.send(codec::control(&format!("interrupt-{id}"), "interrupt"))?;
@@ -115,15 +107,55 @@ impl<'a> Connection<'a> {
         {
             return Ok(());
         }
-        let Some((id, sent)) = self.open_turn().and_then(|turn| {
-            Some((turn.id, turn.interrupt.as_deref()?))
-        }) else {
+        let Some(id) = self.open_turn().filter(|turn| turn.interrupt.is_some()).map(|turn| turn.id)
+        else {
             return Ok(());
         };
-        let count = sent.rsplit_once("-again-").and_then(|(_, count)| count.parse::<u64>().ok());
-        let request = format!("interrupt-{id}-again-{}", count.unwrap_or(0) + 1);
+        // Counted per session: a stop's ID is never used again.
+        self.stop_repeats += 1;
+        let request = format!("interrupt-{id}-again-{}", self.stop_repeats);
         let withdrawn = self.write_stop(&request)?;
         self.send_all(withdrawn)
+    }
+
+    /// Stop the open turn for the library itself. The driver takes the grants
+    /// back before a stop of the app; for this one nothing else does.
+    pub(super) async fn give_up_stop(&mut self, id: u64, request: &str) -> Result<()> {
+        self.events.stop_grants(id);
+        if let Some(cli) = self.turns.cli_turn() {
+            self.events.stop_grants(cli);
+        }
+        self.events.revoke_agents();
+        self.drop_held(None)?;
+        self.stop_turn(request).await
+    }
+
+    /// Write the stop of the open turn. It covers the sub-agents too.
+    async fn stop_turn(&mut self, request: &str) -> Result<()> {
+        let withdrawn = self.write_stop(request)?;
+        let awaited = self
+            .events
+            .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
+        self.send_all(withdrawn)?;
+        if awaited {
+            self.events.send(ProviderEvent::AgentsChanged).await?;
+        }
+        Ok(())
+    }
+
+    /// An answer counts only for the stop in force. One to a replaced stop says
+    /// nothing.
+    pub(super) async fn stop_reply(&mut self, frame: &Value) -> Result<()> {
+        if let Some(turn) = &mut self.turn
+            && turn.interrupt.is_some()
+            && turn.interrupt.as_deref() == frame["response"]["request_id"].as_str()
+        {
+            if frame["response"]["subtype"] != "success" {
+                return Err(Failure::new("provider_error", "Claude rejected the interrupt.").into());
+            }
+            turn.interrupt_ack = true;
+        }
+        self.release_unassigned().await
     }
 
     /// Put this request in force for the open turn and write it. Only its answer

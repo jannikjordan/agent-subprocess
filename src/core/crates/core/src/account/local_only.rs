@@ -11,7 +11,7 @@ use crate::account::trust::{
 use crate::install::host_install::{UPDATES_OFF, blocks_updates_value};
 use crate::base::failure::{Failure, Result};
 use crate::providers::{Provider, local_only_switches};
-use crate::rules::local_only::refused;
+use crate::rules::local_only::{refused, refused_for_account};
 use crate::screening::user_cli::screen::Screen;
 use crate::screening::user_cli::screen::claude::parse;
 use crate::system::policy::LocalOnly;
@@ -46,7 +46,7 @@ pub(crate) async fn admit_start(
     }
     let profile = Provider::Claude
         .store(&restricted_environment(), cwd)
-        .ok_or_else(|| refused(function, "the account folder cannot be determined"))?;
+        .ok_or_else(|| refused_for_account(function, "the account folder cannot be determined"))?;
     let fixture = managed_fixture();
     let read = {
         let (profile, fixture): (PathBuf, _) = (profile, fixture.clone());
@@ -65,7 +65,7 @@ pub(crate) async fn admit_start(
 }
 
 fn unread(function: &str, failure: Failure) -> Failure {
-    if failure.code == "timeout" { failure } else { refused(function, UNREADABLE) }
+    if failure.code == "timeout" { failure } else { refused_for_account(function, UNREADABLE) }
 }
 
 /// Judge what was read and keep its witnesses for the start.
@@ -78,20 +78,20 @@ async fn judge_sources(
 ) -> Result<InputGate> {
     let LocalSources { screen, cache, servers, managed, registry } = sources;
     if cache.is_some_and(|cache| !parse(&cache).is_ok_and(|settings| settings.is_empty())) {
-        return Err(refused(function, CACHE).into());
+        return Err(refused_for_account(function, CACHE).into());
     }
     if servers {
-        return Err(refused(function, SERVERS).into());
+        return Err(refused_for_account(function, SERVERS).into());
     }
     let documents = match managed_documents(managed, Budget::default(), stop, deadline).await {
         Ok(documents) => documents,
         Err(error) if matches!(error.code, "cancelled" | "timeout") => return Err(error.into()),
         Err(_) => None,
     };
-    for document in documents.ok_or_else(|| refused(function, UNREADABLE))? {
-        let settings = parse(&document).map_err(|_| refused(function, UNREADABLE))?;
+    for document in documents.ok_or_else(|| refused_for_account(function, UNREADABLE))? {
+        let settings = parse(&document).map_err(|_| refused_for_account(function, UNREADABLE))?;
         if !judged(&settings) {
-            return Err(refused(function, LOOSER).into());
+            return Err(refused_for_account(function, LOOSER).into());
         }
     }
     Ok(unchanged(function, screen, registry, fixture, deadline))

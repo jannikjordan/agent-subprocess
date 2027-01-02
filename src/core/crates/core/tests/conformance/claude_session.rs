@@ -209,6 +209,15 @@ impl Workspace {
     }
 }
 
+/// Whether the fake had time to record what follows the end of its input. A
+/// release core stops a CLI 250 ms after it closes stdin on a failed or
+/// reopening session, which a busy host can spend before the fake has written
+/// those records; a debug core gives it seconds. What the fake received before
+/// that end is on record in every build.
+fn end_records_due() -> bool {
+    !hooks_ignored()
+}
+
 fn output_marker(resume: bool) -> &'static str {
     if resume {
         "reopened-output-sent"
@@ -569,7 +578,20 @@ fn claude_second_check_denies_held_requests_and_interrupts() {
         session(&core, "awaiting_attestation", "ask");
         prompt(&mut core, "hello", "send");
         finish(core, Some("unsupported_setting"), "approval_request");
-        assert!(work.records().iter().any(|r| r["completed"] == true));
+        let records = work.records();
+        // A line that is no frame counts too.
+        let arrived: Vec<_> = records
+            .iter()
+            .filter_map(|r| r.get("received").or_else(|| r.get("received_invalid")))
+            .collect();
+        assert_eq!(arrived.len(), 4, "{records:?}");
+        assert_eq!(*arrived[0], initialize(early)[0]["expect"]);
+        assert_eq!(arrived[1]["message"], user("hello", "default")["expect"]["message"]);
+        assert_eq!(*arrived[2], deny(TOOL)["expect"]);
+        assert_eq!(*arrived[3], interrupt(1)[0]["expect"]);
+        if end_records_due() {
+            assert!(records.iter().any(|r| r["completed"] == true), "{records:?}");
+        }
     }
 }
 
@@ -698,7 +720,16 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         response(TOOL, json!({"behavior":"allow","updatedInput":input})),
         result(),
     ]);
-    let mut core = work.open(&work.script(first, "manual", false), json!({}));
+    // Held until this process ends. It stays a moment after its input closed,
+    // so a second process that does not wait for it finds the lock taken.
+    first.insert(0, json!({"hold_lock":"first.lock"}));
+    let mut script = work.script(first, "manual", false);
+    // After the output marker, which the test waits for while the input is open.
+    script["session"]["script"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"expect_eof":true}), json!({"sleep_ms":200})]);
+    let mut core = work.open(&script, json!({}));
     session(&core, "awaiting_attestation", "ask");
     prompt(&mut core, "one", "first");
     session(&core, "attested", "ask");
@@ -716,6 +747,7 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         deny(TOOL),
         result(),
     ]);
+    reopened.insert(0, json!({"record_lock":"first.lock"}));
     write_scenario(
         &work.root.path.join("claude.scenario.json"),
         &work.script(reopened, "plan", true),
@@ -737,12 +769,16 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
         reported && accepted
     });
     let records = work.records();
-    let first_closed = records.iter().position(|r| r["completed"] == true).unwrap();
+    let first_closed = records.iter().position(|r| r["completed"] == true);
+    assert!(first_closed.is_some() || !end_records_due(), "{records:?}");
     let second_started = records
         .iter()
         .rposition(|r| r["kind"] == "session" && r.get("argv").is_some())
         .unwrap();
-    assert!(first_closed < second_started);
+    assert!(first_closed.is_none_or(|closed| closed < second_started));
+    // Without that record too: it had ended when the second one started.
+    let held: Vec<_> = records.iter().filter_map(|r| r.get("lock_held")).collect();
+    assert_eq!(held, [&json!(false)], "{records:?}");
 
     prompt(&mut core, "two", "second");
     assert_eq!(
@@ -758,13 +794,13 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
     until(&core, |frame| frame["kind"] == "turn_finished");
     work.close_after_output(&mut core, true);
     finish(core, None, "approval_request");
-    assert_eq!(
-        work.records()
-            .iter()
-            .filter(|r| r["completed"] == true)
-            .count(),
-        2
-    );
+    // The close gives the reopened process time in every build.
+    let completed = work
+        .records()
+        .iter()
+        .filter(|r| r["completed"] == true)
+        .count();
+    assert_eq!(completed, 1 + usize::from(first_closed.is_some()));
 }
 
 #[test]

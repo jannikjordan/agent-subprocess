@@ -1780,14 +1780,16 @@ mod claude_configured {
             request.approval_policy = Some(policy.into());
             edit(&case, |v| {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
-                steps.truncate(4);
+                // Up to the answer, which the caller sees once the core has read
+                // the `init`: a stop that crosses the `init` is written twice.
+                steps.truncate(5);
                 steps.extend([
                     json!({"touch":"policy-running"}),
                     json!({"expect":{"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}},"exact":true}),
                     json!({"touch":"policy-interrupted"}), json!({"expect_eof":true}), json!({"touch":"policy-eof"}),
                 ]);
             });
-            stalled_policy_cancel(&case, request, fixture).await;
+            stalled_policy_cancel(&case, request, fixture, Some("answer_snapshot")).await;
             let records = records(&case);
             assert_eq!(
                 records
@@ -2930,27 +2932,45 @@ async fn queued_policy_change(
     fs::write(release.parent().unwrap().join("stale-checked"), "").unwrap();
 }
 
-async fn stalled_policy_cancel(case: &Case, request: RunFrame, fixture: Fixture) {
+/// Stop the run while the CLI stalls. `read` is the event that shows how far
+/// the core has read when the file of the fake alone would not.
+async fn stalled_policy_cancel(case: &Case, request: RunFrame, fixture: Fixture, read: Option<&str>) {
     let (result, _) = case
-        .run_controlled(request, fixture, vec![], |_, stop, _| async move {
+        .run_controlled(request, fixture, vec![], |writer, stop, _| async move {
             wait_file(&case.root.path().join("policy-running"))
                 .await
                 .unwrap();
-            stop.request(StopReason::Cancel);
-            wait_file(&case.root.path().join("policy-interrupted"))
-                .await
-                .unwrap();
-            // Advance to the input cutoff and let the child observe EOF before
-            // the rest of the close grace can expire.
+            if let Some(kind) = read {
+                poll_fixture(|| writer.take_event_for_one_turn_test().filter(|event| event["kind"] == kind))
+                    .await
+                    .unwrap();
+            }
+            // Only `advance` moves the close deadlines from here on, so a slow
+            // child cannot miss the end of its input.
             tokio::time::pause();
-            tokio::time::advance(CLOSE_GRACE / 2).await;
+            stop.request(StopReason::Cancel);
+            wait_on_paused_clock(case.root.path().join("policy-interrupted")).await;
+            // One tick more: a timer fires at the next whole millisecond.
+            tokio::time::advance(CLOSE_GRACE / 2 + Duration::from_millis(1)).await;
+            wait_on_paused_clock(case.root.path().join("policy-eof")).await;
             tokio::time::resume();
-            wait_file(&case.root.path().join("policy-eof"))
-                .await
-                .unwrap();
         })
         .await;
     assert_eq!(result["result"]["status"], "cancelled", "{result}");
+}
+
+/// Await a fixture-owned file while the paused clock stands still: a blocking
+/// task keeps it from advancing on its own, and the give-up is wall time.
+async fn wait_on_paused_clock(path: PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        let give_up = std::time::Instant::now() + FIXTURE_BUDGET;
+        while !path.exists() {
+            assert!(std::time::Instant::now() < give_up, "missing {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 mod auto_approve_claude;
