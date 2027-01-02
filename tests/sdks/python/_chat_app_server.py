@@ -13,7 +13,7 @@ import time
 import tomllib
 from pathlib import Path
 
-HELP = Path("@HELP@")
+HELPS = Path("@HELPS@")
 
 
 def main():
@@ -21,7 +21,8 @@ def main():
         print("codex-cli 0.185.0")
         return
     if "--help" in sys.argv:
-        print(HELP.read_text("utf-8"))
+        name = "app-server" if "app-server" in sys.argv else "exec-resume" if "resume" in sys.argv else "exec"
+        print((HELPS / f"codex-{name}.txt").read_text("utf-8"))
         return
     home = Path(os.environ["CODEX_HOME"])
     state = json.loads((home / "fake.json").read_text("utf-8"))

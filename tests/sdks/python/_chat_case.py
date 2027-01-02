@@ -17,7 +17,7 @@ if sys.platform != "win32":
     import fcntl
 
 HERE = Path(__file__).resolve().parent
-HELP = HERE.parents[1] / "conformance" / "help" / "codex-app-server.txt"
+HELPS = HERE.parents[1] / "conformance" / "help"
 ROOT_ID = "00000000-0000-4000-8000-0000000000a1"
 CHILD = "00000000-0000-4000-8000-0000000000c1"
 GRANDCHILD = "00000000-0000-4000-8000-0000000000c2"
@@ -34,7 +34,7 @@ class ChatCase(unittest.IsolatedAsyncioTestCase):
             folder.mkdir(mode=0o700)
         self.codex = self.root / "codex"
         script = (HERE / "_chat_app_server.py").read_text("utf-8")
-        script = script.replace("#!/usr/bin/env python3", f"#!{sys.executable}").replace("@HELP@", str(HELP))
+        script = script.replace("#!/usr/bin/env python3", f"#!{sys.executable}").replace("@HELPS@", str(HELPS))
         self.codex.write_text(script, "utf-8")
         self.codex.chmod(0o700)
         self.enterContext(patch.dict(os.environ, {
