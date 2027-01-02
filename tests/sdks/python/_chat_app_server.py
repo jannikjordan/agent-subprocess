@@ -36,6 +36,14 @@ def main():
         return [path for folder in ("sessions", "archived_sessions")
                 for path in (home / folder).glob(f"**/rollout-*{chat}.jsonl")]
 
+    def launched():
+        """What the launch set, as Codex reports it."""
+        settings = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag in ("-c", "--config")]
+        return tomllib.loads("\n".join(settings))
+
+    def notice(method, chat):
+        send({"method": method, "params": {"threadId": chat}})
+
     def tree(chat):
         below = [child for child, row in chats.items() if row.get("parent") == chat]
         return [chat, *(found for child in below for found in tree(child))]
@@ -51,15 +59,20 @@ def main():
 
         chat = params.get("threadId")
         if method == "initialize":
-            send({"id": request, "result": {"codexHome": str(home), "userAgent": "fake",
+            reported = home.parent / "other" if mode == "foreign_store" else home
+            send({"id": request, "result": {"codexHome": str(reported), "userAgent": "fake",
                                             "platformFamily": "unix", "platformOs": "linux"}})
         elif method == "configRequirements/read":
-            send({"id": request, "result": {"requirements": None}})
+            send({"id": request, "result": {"requirements": {} if mode == "managed" else None}})
         elif method == "config/read":
-            # As Codex does, report what the launch set.
-            settings = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag in ("-c", "--config")]
-            send({"id": request, "result": {"config": tomllib.loads("\n".join(settings)),
+            send({"id": request, "result": {"config": launched(),
                                             "layers": [{"name": {"type": "sessionFlags"}}]}})
+        elif method == "experimentalFeature/list":
+            rows = [{"name": name, "enabled": on, "defaultEnabled": False}
+                    for name, on in launched().get("features", {}).items()]
+            if mode == "feature_on":
+                rows.append({"name": "surprise", "enabled": True, "defaultEnabled": False})
+            send({"id": request, "result": {"data": rows, "nextCursor": None}})
         elif method == "thread/read":
             found = files(chat)
             if not found and chat not in rows:
@@ -69,8 +82,10 @@ def main():
             path = str(found[0]) if found else rows[chat]
             if mode == "outside":
                 path = str(home / "elsewhere" / found[0].name)
-            send({"id": request, "result": {"thread": {"id": answered, "path": path,
-                                                       "cwd": chats[chat]["cwd"]}}})
+            row = chats[chat]
+            parent = row.get("reports", row.get("parent"))
+            send({"id": request, "result": {"thread": {"id": answered, "path": path, "cwd": row["cwd"],
+                                                       "parentThreadId": parent}}})
         elif method == "thread/list":
             lists += 1
             if mode == "list_fails":
@@ -81,7 +96,15 @@ def main():
                     if any(wanted == path.relative_to(home).parts[0] for path in files(child))]
             if mode == "grows" and lists > 2 and not params["archived"]:
                 listed.append("00000000-0000-4000-8000-0000000000ee")
-            send({"id": request, "result": {"data": [{"id": row} for row in listed], "nextCursor": None}})
+            if mode == "swaps_root" and lists > 2 and not (home / "moved").exists():
+                (home / "sessions").rename(home / "moved")
+                (home / "sessions").symlink_to(home / "moved", target_is_directory=True)
+            if mode == "stale":
+                notice("thread/deleted", params["ancestorThreadId"])
+            result = {"data": [{"id": row} for row in listed], "nextCursor": 5 if mode == "bad_cursor" else None}
+            if mode == "no_cursor":
+                del result["nextCursor"]
+            send({"id": request, "result": result})
         elif method == "thread/delete":
             if mode == "active_writer":
                 refuse(f"thread {chat} already has an active writer")
@@ -100,13 +123,31 @@ def main():
                 time.sleep(120)
             elif mode == "malformed":
                 send({"id": request, "result": "deleted"})
+            elif mode == "other_held":
+                refuse("thread 00000000-0000-4000-8000-00000000ffff already has an active writer")
+            elif mode == "child_held" and chats[chat].get("parent"):
+                refuse(f"thread {chat} already has an active writer")
+            elif mode in ("stale", "no_notice", "bad_notice", "stray_response", "extra_answer"):
+                for path in files(chat):
+                    path.unlink()
+                send({"id": request, "result": {"x": 1} if mode == "extra_answer" else {}})
+                if mode == "bad_notice":
+                    send({"method": "thread/deleted", "params": {}})
+                if mode == "stray_response":
+                    send({"id": 999, "result": {}})
+                if mode in ("bad_notice", "stray_response", "extra_answer"):
+                    notice("thread/deleted", chat)
+                if mode == "no_notice":
+                    return
             else:
                 send({"id": request, "result": {}})
-                for member in reversed(tree(chat)):
+                for member in [chat] if mode == "child_held" else reversed(tree(chat)):
                     for path in files(member) if mode != "no_effect" else ():
                         if mode == "row_stays":
                             rows[member] = str(path)
-                        if mode == "file_stays":
+                        if mode == "renames_upper":
+                            path.rename(path.with_name(path.name.upper() + ".moved"))
+                        elif mode == "file_stays":
                             path.rename(path.with_name(f"{path.name}.moved"))
                         else:
                             path.unlink()
@@ -125,7 +166,9 @@ def main():
                     if path.relative_to(home).parts[0] == "sessions" and mode != "no_effect":
                         (home / "archived_sessions").mkdir(exist_ok=True)
                         path.rename(home / "archived_sessions" / path.name)
-                send({"method": "thread/archived", "params": {"threadId": member}})
+                if mode == "foreign_archive":
+                    notice("thread/archived", "00000000-0000-4000-8000-00000000ffff")
+                notice("thread/archived", member)
 
 
 if __name__ == "__main__":

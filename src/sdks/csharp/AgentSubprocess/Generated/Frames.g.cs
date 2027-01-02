@@ -675,6 +675,8 @@ internal static class Frames
             {
                 ["code"] = new(new("is_str"), Unique: true),
                 ["message"] = new(new("is_str"), Unique: true),
+                ["reason"] = new(new("is_str"), Required: false, Unique: true),
+                ["remedy"] = new(new("is_str"), Required: false, Unique: true),
                 ["remaining"] = new(new("array", new Check("is_str"), 0m, null, false), Required: false, Inner: new Items(null), Unique: true),
             }), Unique: true),
         }), Unique: true),

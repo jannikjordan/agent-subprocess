@@ -218,6 +218,11 @@ mod tests {
         let foreign = store.marker_of(ID, root.path(), &[ID.to_owned()], None).unwrap();
         store.write_marker(&claim, &foreign).unwrap();
         assert!(store.marker(&claim, ID, &home).is_err(), "another workspace");
+        let large = vec![ID.to_owned(); MAX_MARKER_BYTES as usize / ID.len()];
+        let large = store.marker_of(ID, root.path(), &large, None).unwrap();
+        assert_eq!(store.write_marker(&claim, &large).unwrap_err().message, UNWRITTEN);
+        let kept = store.marker(&claim, ID, root.path()).unwrap();
+        assert!(kept == Some(foreign.clone()), "the record before stays whole");
         store.remove_marker(&claim).unwrap();
         std::fs::create_dir(store.marker_path(&claim).unwrap()).unwrap();
         assert_eq!(store.write_marker(&claim, &foreign).unwrap_err().message, UNWRITTEN);

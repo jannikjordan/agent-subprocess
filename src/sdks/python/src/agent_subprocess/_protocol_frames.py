@@ -1038,6 +1038,8 @@ CHAT_CHANGE_FINISHED = {
                 inner={
                     'code': Field(_is_str, unique=True),
                     'message': Field(_is_str, unique=True),
+                    'reason': Field(_is_str, required=False, unique=True),
+                    'remedy': Field(_is_str, required=False, unique=True),
                     'remaining': Field(_array(_is_str), required=False, inner=(None,), unique=True),
                 },
                 unique=True,

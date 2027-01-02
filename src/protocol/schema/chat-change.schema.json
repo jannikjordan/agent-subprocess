@@ -27,7 +27,9 @@
       "properties": {
         "code": {"type": "string"},
         "message": {"type": "string"},
-        "remaining": {"type": "array", "items": {"type": "string"}, "description": "The chats of this call that are still stored, or not archived."}
+        "reason": {"type": "string"},
+        "remedy": {"type": "string"},
+        "remaining": {"type": "array", "items": {"type": "string"}, "description": "The chats of this call not proven deleted, or not archived."}
       }
     },
     "result": {

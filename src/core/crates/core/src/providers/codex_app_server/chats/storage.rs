@@ -164,3 +164,42 @@ fn look(home: &Path, name: &str) -> Result<Option<Root>, Failure> {
     };
     checked().map(Some).map_err(|_| untrusted())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::platform::TemporaryDirectory;
+    use crate::system::process::stop_channel;
+    use std::time::Duration;
+
+    const ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    #[test]
+    fn a_chat_file_is_taken_as_codex_reports_it_and_nothing_else_is() {
+        let root = TemporaryDirectory::for_test();
+        let home = platform::resolve(root.path()).unwrap().join("home");
+        let day = home.join("sessions").join("2027");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = day.join(format!("rollout-2027-01-02T00-00-00-{ID}.jsonl"));
+        std::fs::write(&file, "{}").unwrap();
+        let (_cancel, stop) = stop_channel();
+        let until = (&stop, Instant::now() + Duration::from_secs(30));
+        let mut folders = Folders::check(&home, None, until).unwrap();
+
+        // Windows reports canonical paths with a verbatim prefix.
+        for path in [file.clone(), std::fs::canonicalize(&file).unwrap()] {
+            assert_eq!(folders.archived(&path, ID), Ok(false));
+        }
+        assert!(folders.archived(&file, "00000000-0000-4000-8000-0000000000b1").is_err());
+        assert!(folders.archived(&day.join("missing-rollout.jsonl"), ID).is_err());
+        assert_eq!(folders.matching(&[ID.to_owned()], false), Ok(vec![ID.to_owned()]));
+        std::fs::hard_link(&file, root.path().join("second")).unwrap();
+        assert!(folders.archived(&file, ID).is_err(), "a shared file");
+
+        folders.recheck().unwrap();
+        std::fs::rename(home.join("sessions"), home.join("moved")).unwrap();
+        std::fs::create_dir(home.join("sessions")).unwrap();
+        assert!(folders.recheck().is_err(), "another folder under the same name");
+        assert!(folders.matching(&[ID.to_owned()], false).is_err());
+    }
+}

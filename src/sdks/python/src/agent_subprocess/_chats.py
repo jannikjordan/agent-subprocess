@@ -1,6 +1,6 @@
 """`Client.delete_chat()` and `Client.archive_chat()`: one core operation on one saved chat."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,13 +8,13 @@ from . import _protocol_frames as frames
 from ._install import accept_operation
 from ._models import Provider, RunError
 from ._codec.outbound import _argv, _encode, _provider
-from ._codec.results import Finished, OperationFacts
+from ._codec.results import Finished, OperationFacts, _run_error
 
 
 @dataclass(frozen=True, slots=True)
 class ChatError(RunError):
     """Why a chat was not changed. `remaining` names the chats of the call, the
-    chat and its sub-agents, that are still stored or not archived, where known.
+    chat and its sub-agents, not proven deleted or not archived, where known.
     """
 
     remaining: tuple[str, ...] = ()
@@ -67,12 +67,14 @@ class ChatOperation(OperationFacts):
         return self
 
     def accept(self, line):
-        hello, data = accept_operation(self, line, "chat_change", _FRAMES)
+        hello, data = accept_operation(self, line, "chat_change", _FRAMES, label="chat change")
         if hello is not None:
             return hello
         error = data.get("error")
         if error is not None:
-            error = ChatError(error["code"], error["message"], remaining=tuple(error.get("remaining", ())))
+            told = _run_error(error)
+            error = ChatError(**{member.name: getattr(told, member.name) for member in fields(told)},
+                              remaining=tuple(error.get("remaining", ())))
         self.terminal = True
         return Finished(_RESULTS[self.action](self.provider, data["outcome"], error))
 

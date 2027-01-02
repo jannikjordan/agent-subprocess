@@ -1,0 +1,178 @@
+"""What `delete_chat()` and `archive_chat()` refuse, and what they never claim."""
+
+import asyncio
+import json
+import os
+import sys
+import unittest
+import unittest.mock
+
+from _binaries import needs_debug_core
+from _chat_case import CHILD, GRANDCHILD, OTHER, ROOT_ID, ChatCase
+from agent_subprocess import Client, RunRequest
+
+SET = sorted([ROOT_ID, CHILD, GRANDCHILD])
+
+
+@needs_debug_core
+@unittest.skipIf(sys.platform == "win32", "the fake Codex is a script")
+class ChatSafetyTest(ChatCase):
+    def rollout(self, chat):
+        return next(self.home.glob(f"sessions/**/*{chat}.jsonl"))
+
+    async def assert_untouched(self, code="unsupported_setting", words="", **more):
+        self.assert_failed(await self.delete(**more), code, words)
+        self.assertNotIn("thread/delete", self.requests())
+        self.assertEqual(self.markers(), [])
+
+    async def test_a_chat_file_that_others_share_or_replace_is_refused(self):
+        outside = self.root / "outside"
+        for name, spoil in (
+            ("link", lambda path: (path.rename(outside), path.symlink_to(outside))),
+            ("hard link", lambda path: os.link(path, outside)),
+            ("file mode", lambda path: path.chmod(0o666)),
+            ("folder mode", lambda path: path.parent.chmod(0o777)),
+        ):
+            with self.subTest(name):
+                self.family()
+                path = self.rollout(CHILD)
+                spoil(path)
+                await self.assert_untouched(words="vouch")
+                path.parent.chmod(0o700)
+                path.unlink()
+                outside.unlink(missing_ok=True)
+
+    async def test_a_database_that_is_not_a_plain_own_file_is_refused(self):
+        self.family()
+        (self.home / "elsewhere").write_bytes(b"")
+        inside = self.home / "databases"
+        inside.mkdir(mode=0o700)
+        for database in (self.home / "state_5.sqlite", inside / "state_5.sqlite"):
+            with self.subTest(database.parent.name):
+                database.symlink_to(self.home / "elsewhere")
+                with unittest.mock.patch.dict(os.environ, {"CODEX_SQLITE_HOME": str(database.parent)}):
+                    await self.assert_untouched(words="vouch")
+                database.unlink()
+
+    async def test_a_root_that_moves_during_the_call_stops_it(self):
+        self.family("swaps_root")
+        await self.assert_untouched(words="vouch")
+
+    async def test_the_app_server_has_to_report_the_bound_account_folder(self):
+        (self.root / "other").mkdir(mode=0o700)
+        self.family("foreign_store")
+        self.assert_failed(await self.delete(), "unsupported_setting")
+        self.assertEqual(self.requests(), ["initialize"])
+
+    async def test_a_sub_agent_under_another_chat_is_refused_and_named(self):
+        self.family()
+        self.chats[CHILD]["reports"] = OTHER
+        self.mode(None)
+        await self.assert_untouched("session_busy", CHILD)
+
+    async def test_a_repeat_sends_nothing_for_a_chat_that_moved_away(self):
+        self.family("dies")
+        await self.delete()
+        self.chats[GRANDCHILD].update(parent=None, reports=OTHER)
+        self.mode(None)
+        before = self.requests().count("thread/delete")
+        self.assert_failed(await self.delete(), "session_busy", GRANDCHILD)
+        self.assertEqual(self.requests().count("thread/delete"), before)
+        self.assertEqual(len(self.stored()), 4)
+
+    async def test_a_list_without_a_clear_end_is_not_complete(self):
+        for mode in ("bad_cursor", "no_cursor"):
+            with self.subTest(mode):
+                self.family(mode)
+                await self.assert_untouched(words="listed completely")
+
+    async def test_only_a_confirmation_of_this_request_counts(self):
+        for mode in ("stale", "no_notice", "bad_notice", "stray_response", "extra_answer",
+                     "renames_upper", "other_held"):
+            with self.subTest(mode):
+                self.family(mode)
+                self.assert_failed(await self.delete(), "provider_error", "outcome is open")
+                self.assertTrue(self.markers(), mode)
+                for left in self.home.glob("sessions/**/*.MOVED"):
+                    left.unlink()
+                for left in self.home.glob("sessions/**/*.moved"):
+                    left.unlink()
+                self.mode(None)
+                for marker in self.markers():
+                    marker.unlink()
+                for path in self.home.glob("sessions/**/rollout-*"):
+                    path.unlink()
+
+    async def test_a_refusal_after_a_change_keeps_the_record_and_names_the_rest(self):
+        self.family("child_held")
+        result = await self.delete()
+        self.assert_failed(result, "session_busy")
+        self.assertEqual(sorted(result.error.remaining), sorted([CHILD, GRANDCHILD]))
+        self.assertEqual(len(self.markers()), 3)
+
+    async def test_a_record_that_disagrees_is_not_used(self):
+        self.family("dies")
+        await self.delete()
+        marker = self.claim_file(CHILD, "deleting")
+        record = json.loads(marker.read_text("utf-8"))
+        for chats in ([ROOT_ID, CHILD], [*record["chats"], CHILD]):
+            with self.subTest(len(chats)):
+                marker.write_text(json.dumps({**record, "chats": chats}), "utf-8")
+                self.assert_failed(await self.delete(), "core_error", marker.name)
+        self.assertEqual(len(self.stored()), 4)
+
+    async def test_an_open_record_holds_every_run_that_would_write(self):
+        self.family("dies")
+        await self.delete()
+        self.mode(None)
+        for chat in (ROOT_ID, GRANDCHILD):
+            with self.subTest(chat):
+                resumed = await self.client.run(RunRequest(
+                    "codex", self.work, "hello", permissions="prompt_only", session="persistent",
+                    resume_session_id=chat))
+                self.assertEqual(resumed.error.code, "session_busy", resumed.error)
+                self.assertIn("delete", resumed.error.message)
+                compacted = await self.client.compact("codex", chat, cwd=self.work)
+                self.assertEqual(compacted.error.code, "session_busy", compacted.error)
+
+    async def test_a_cancelled_delete_keeps_the_record(self):
+        self.family("hangs")
+        running = asyncio.create_task(self.delete())
+        while "thread/delete" not in self.requests():
+            await asyncio.sleep(0.1)
+        running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await running
+        self.assertEqual(len(self.markers()), 3)
+        self.mode(None)
+        self.assertEqual((await self.delete()).outcome, "deleted")
+
+    async def test_archive_takes_no_notice_of_another_chat(self):
+        self.family("foreign_archive")
+        self.assert_failed(await self.archive(), "provider_error", "outcome is open")
+
+    async def test_local_calls_only_proves_the_setup_and_the_entry(self):
+        self.chat(ROOT_ID, cwd=self.root / "private")
+        local = Client(executables={"codex": self.codex}, local_only=True)
+        entry = self.entry(ROOT_ID, mode="everything")
+        self.assert_failed(await self.delete(client=local), "local_only_refused")
+        entry = self.entry(ROOT_ID)
+        for mode in ("feature_on", "managed"):
+            with self.subTest(mode):
+                self.mode(mode)
+                await self.assert_untouched("local_only_refused", client=local)
+                self.assertTrue(entry.exists())
+
+    async def test_an_interrupted_delete_of_a_chat_of_the_mode_can_be_finished(self):
+        self.chat(ROOT_ID, cwd=self.root / "private")
+        local = Client(executables={"codex": self.codex}, local_only=True)
+        entry = self.entry(ROOT_ID)
+        self.mode("active_writer")
+        self.assert_failed(await self.delete(client=local), "session_busy")
+        self.assertTrue(entry.exists(), "nothing was changed")
+        self.mode("dies")
+        self.assert_failed(await self.delete(client=local), "provider_error")
+        self.assertFalse(entry.exists(), "nothing resumes a chat that is half deleted")
+        self.mode(None)
+        self.assertEqual((await self.delete(client=local)).outcome, "deleted")
+        self.assertEqual(self.markers(), [])
