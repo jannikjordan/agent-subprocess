@@ -8,7 +8,7 @@ use crate::system::platform::{self, Identity, schema_file};
 use crate::system::process::{Stop, check_deadline};
 use std::collections::HashSet;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 const NAMES: [&str; 2] = ["sessions", "archived_sessions"];
