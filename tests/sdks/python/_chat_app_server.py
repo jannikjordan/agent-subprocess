@@ -84,6 +84,8 @@ def main():
                 day = home / "sessions" / "2027" / "01" / "02"
                 (day / f"rollout-2027-01-03T00-00-00-{min(chats)}.jsonl").write_text("{}\n", "utf-8")
             found = files(chat)
+            if not found and not deleted and "row" in chats.get(chat, {}):
+                rows[chat] = chats[chat]["row"]  # the database still names a file that is gone
             if not found and chat not in rows:
                 refuse(f"thread not loaded: {chat}")
                 continue
@@ -181,7 +183,7 @@ def main():
                               "params": {"threadId": "00000000-0000-4000-8000-00000000ffff"}})
         elif method == "thread/archive":
             if mode == "archive_fails":
-                refuse("failed to move the rollout", -32603)
+                refuse("failed to move the rollout")
                 continue
             active = [path for path in files(chat) if path.relative_to(home).parts[0] == "sessions"]
             if not active:

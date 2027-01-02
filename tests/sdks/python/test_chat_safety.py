@@ -121,6 +121,14 @@ class ChatSafetyTest(ChatCase):
         self.assertEqual(self.requests().count("thread/delete"), before)
         self.assertEqual(len(self.stored()), 4)
 
+    async def test_a_chat_whose_file_is_already_gone_can_still_be_deleted(self):
+        self.family()
+        path = self.rollout(ROOT_ID)
+        self.chats[ROOT_ID]["row"] = str(path)
+        path.unlink()
+        self.mode(None)
+        self.assertEqual((await self.delete()).outcome, "deleted")
+
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
         await self.delete()
