@@ -2196,7 +2196,7 @@ mod tests {
         for (before, during, expected) in [
             (Ok(()), pipe(), None),
             (Ok(()), other(), Some(other())),
-            (Err(other().into()), pipe(), Some(other())),
+            (Err(other()), pipe(), Some(other())),
         ] {
             with_turn(|mut session, _controls, provider, mut events, _| {
                 runtime().block_on(async {
@@ -2208,7 +2208,7 @@ mod tests {
                     let outcome = session
                         .drain(before, &mut frames, &close, &mut events, session.stop, until)
                         .await;
-                    assert_eq!(outcome.err().map(crate::base::failure::Error::into_failure), expected);
+                    assert_eq!(outcome.err(), expected);
                 });
             });
         }
