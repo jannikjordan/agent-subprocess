@@ -178,7 +178,8 @@ class ChatTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("thread/delete", self.requests())
 
     async def test_without_proof_the_outcome_stays_open_and_a_repeat_finishes(self):
-        for mode in ("no_right", "dies", "dies_after", "malformed", "no_effect", "foreign_notice"):
+        for mode in ("no_right", "dies", "dies_after", "malformed", "no_effect", "foreign_notice",
+                     "row_stays", "file_stays"):
             with self.subTest(mode):
                 self.family(mode)
                 result = await self.delete()
@@ -186,6 +187,8 @@ class ChatTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.markers()), 3, mode)
                 self.assertTrue(set(result.error.remaining) <= {ROOT_ID, CHILD, GRANDCHILD})
                 self.mode(None)
+                for left in self.home.glob("sessions/**/*.moved"):
+                    left.unlink()
                 again = await self.delete()
                 self.assertEqual(again.outcome, "deleted", again)
                 self.assertEqual((self.stored(), self.markers()), ([OTHER], []))

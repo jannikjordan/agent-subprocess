@@ -27,6 +27,7 @@ def main():
     state = json.loads((home / "fake.json").read_text("utf-8"))
     chats, mode = state["chats"], state.get("mode")
     lists = 0
+    rows = {}  # what the state database still answers for a deleted chat
 
     def send(frame):
         print(json.dumps(frame), flush=True)
@@ -61,11 +62,11 @@ def main():
                                             "layers": [{"name": {"type": "sessionFlags"}}]}})
         elif method == "thread/read":
             found = files(chat)
-            if not found:
+            if not found and chat not in rows:
                 refuse(f"thread not loaded: {chat}")
                 continue
             answered = "00000000-0000-4000-8000-00000000ffff" if mode == "wrong_id" else chat
-            path = str(found[0])
+            path = str(found[0]) if found else rows[chat]
             if mode == "outside":
                 path = str(home / "elsewhere" / found[0].name)
             send({"id": request, "result": {"thread": {"id": answered, "path": path,
@@ -76,11 +77,11 @@ def main():
                 refuse("list failed", -32603)
                 continue
             wanted = "archived_sessions" if params["archived"] else "sessions"
-            rows = [child for child in tree(params["ancestorThreadId"])[1:]
+            listed = [child for child in tree(params["ancestorThreadId"])[1:]
                     if any(wanted == path.relative_to(home).parts[0] for path in files(child))]
             if mode == "grows" and lists > 2 and not params["archived"]:
-                rows.append("00000000-0000-4000-8000-0000000000ee")
-            send({"id": request, "result": {"data": [{"id": row} for row in rows], "nextCursor": None}})
+                listed.append("00000000-0000-4000-8000-0000000000ee")
+            send({"id": request, "result": {"data": [{"id": row} for row in listed], "nextCursor": None}})
         elif method == "thread/delete":
             if mode == "active_writer":
                 refuse(f"thread {chat} already has an active writer")
@@ -102,8 +103,12 @@ def main():
             else:
                 send({"id": request, "result": {}})
                 for member in reversed(tree(chat)):
-                    if mode != "no_effect":
-                        for path in files(member):
+                    for path in files(member) if mode != "no_effect" else ():
+                        if mode == "row_stays":
+                            rows[member] = str(path)
+                        if mode == "file_stays":
+                            path.rename(path.with_name(f"{path.name}.moved"))
+                        else:
                             path.unlink()
                     send({"method": "thread/deleted", "params": {"threadId": member}})
                     if mode == "foreign_notice":
