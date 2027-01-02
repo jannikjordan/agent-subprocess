@@ -980,6 +980,77 @@ async fn a_reset_whose_refusals_cannot_be_queued_fails_the_session() {
 }
 
 #[tokio::test]
+async fn a_failed_clean_up_does_not_replace_the_first_error() {
+    let settings = settings();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (input, _peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.turn = Some(Turn {
+        id: 1,
+        prompt_id: "prompt-1".into(),
+        interrupt: None,
+        interrupt_ack: false,
+        outcome: None,
+        pending_usage: None,
+        initialized: false,
+        refused: false,
+        answered: false,
+        slash: false,
+        compaction: Default::default(),
+        requested: None,
+    });
+    // Nothing can be written any more, so the stop of the clean-up fails.
+    connection.writer.finish().await.unwrap();
+    let first = Failure::new("protocol_error", "Synthetic.");
+    let error = connection.fail(first.clone().into()).await.unwrap_err();
+    assert_eq!(error.into_failure(), first);
+    assert!(matches!(received.try_recv(), Ok(ProviderEvent::Failed(error)) if error == first));
+}
+
+/// The clean-up waits for room to report a withdrawn rename. The grants have
+/// to be gone by then.
+#[tokio::test]
+async fn a_failure_ends_the_grants_before_anything_is_awaited() {
+    let mut settings = settings();
+    settings.configured = None;
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    events.ledger(|ledger| ledger.turn_opened(1));
+    let (input, _peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.rename_builtin = true;
+    connection.queue_input(Input::Rename("Synthetic".into()), "test", "test");
+    connection.dispatch_prompt().await.unwrap();
+    // The writer drops the prompt of a failed attestation unwritten.
+    connection.prompt_gate.attest(transport::Attestation::Failed, None);
+    let write = connection.prompt.as_mut().and_then(|prompt| prompt.write.as_mut()).unwrap();
+    let started = std::future::poll_fn(|cx| write.receipt.started(cx));
+    assert!(!tokio::time::timeout(std::time::Duration::from_secs(10), started).await.unwrap());
+    connection.rename_builtin = false;
+    let short = std::time::Duration::from_millis(50);
+    while tokio::time::timeout(short, events.send(ProviderEvent::AgentsChanged)).await.is_ok() {}
+    assert!(!events.grants_stopped(1));
+    let failing = connection.fail(Failure::timeout().into());
+    tokio::time::timeout(short, failing).await.unwrap_err();
+    assert!(events.grants_stopped(1));
+}
+
+#[tokio::test]
 async fn a_configured_run_follows_no_reset() {
     let settings = settings();
     let (events, _received) = ProviderEvents::for_test();

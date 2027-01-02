@@ -552,7 +552,9 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 binary = root / ('codex.exe' if os.name == 'nt' else 'codex')
                 scenario = codex_scenario()
                 if failure != 'cli_missing':
-                    scenario['help'] = {'nested_before': [{'sleep_ms': 2500 if failure == 'slow_help' else 60000}]}
+                    # Slow is above the 750 ms reserved for clean-up, and far enough
+                    # below the deadline for a loaded computer.
+                    scenario['help'] = {'nested_before': [{'sleep_ms': 1000 if failure == 'slow_help' else 60000}]}
                 else:
                     scenario['account']['before'] = [{'remove_executable': True}]
                 install_sidecar(fake_cli(), binary, scenario, 'codex.observations.jsonl')

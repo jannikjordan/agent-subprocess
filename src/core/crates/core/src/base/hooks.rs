@@ -104,6 +104,15 @@ pub(crate) fn writer_gate(directory: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Append one written message to the [`WRITTEN_FRAMES`] file. A failure is
+/// left to the test, which then misses the line.
+pub(crate) fn written_frame(line: &[u8]) {
+    if let Some(path) = get(WRITTEN_FRAMES) {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        let _ = file.and_then(|mut file| std::io::Write::write_all(&mut file, line));
+    }
+}
+
 /// Create a new marker without overwriting an existing file or symlink.
 pub(crate) fn touch(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new()

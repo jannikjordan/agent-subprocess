@@ -215,6 +215,8 @@ impl Writer {
                     Outbound::Frame(line, flushed) => {
                         output.write_all(&line).await?;
                         output.flush().await?;
+                        #[cfg(debug_assertions)]
+                        crate::base::hooks::written_frame(&line);
                         // On Unix the flush never yields and the runtime has
                         // one thread: no reader runs before this confirmation.
                         if let Some(flushed) = flushed {
@@ -536,6 +538,10 @@ async fn write_approval(
         // A CLI can read a final unterminated line at EOF. Delimit the committed
         // object before sending another frame on this byte stream.
         output.write_all(&line[end..]).await?;
+    }
+    #[cfg(debug_assertions)]
+    if offset != 0 {
+        crate::base::hooks::written_frame(&line);
     }
     Ok(())
 }

@@ -25,18 +25,20 @@ impl<'a> Connection<'a> {
             .attest(transport::Attestation::Failed, None);
         // Before any await: no queued allow may be written from here on.
         self.events.stop_grants(u64::MAX);
-        self.observe_prompt_start().await?;
+        // The first error wins: a clean-up step that fails stops no later one.
+        let observed = self.observe_prompt_start().await;
         #[cfg(debug_assertions)]
         if let Some(directory) = crate::base::hooks::exit_gate_directory("claude-prompt-write") {
             let _ = crate::base::hooks::touch(&directory.join("prompt-revoked"));
         }
+        let mut interrupted = Ok(());
         if self.settings.configured.is_some() && !self.failed {
             self.deferred.clear();
             if let Some(turn) = &self.turn {
-                self.interrupt(turn.id).await?;
+                interrupted = self.interrupt(turn.id).await;
             }
         }
-        self.close_app().await?;
+        let closed = self.close_app().await;
         self.failed = true;
         self.verification = None;
         self.prompt = None;
@@ -45,10 +47,15 @@ impl<'a> Connection<'a> {
         // Also what a sweep that stopped half way left behind. A closed pipe
         // leaves nothing to answer.
         let _ = self.refuse_asked();
+        let failure = error.into_failure();
         self.events
-            .send(ProviderEvent::Failed(error.into_failure()))
+            .send(ProviderEvent::Failed(failure.clone()))
             .await?;
-        refusals
+        observed
+            .and(interrupted)
+            .and(closed)
+            .and(refusals)
+            .map_err(|_| failure.into())
     }
 
     pub(super) async fn interrupt(&mut self, id: u64) -> Result<()> {

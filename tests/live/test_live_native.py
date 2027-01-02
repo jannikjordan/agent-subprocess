@@ -6,6 +6,7 @@ import os
 import runpy
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1198,7 +1199,7 @@ def emit(message, pid=456, image="/usr/bin/logger", timestamp=None):
                       separators=(",", ":"))
     os.write(1, (line + "\\n").encode())
 
-def stop(*_):
+def stop():
     if case == "stdout drop":
         print("=== Messages dropped during live streaming (use `log show` to see what they were)", flush=True)
     if case == "stderr drop":
@@ -1229,7 +1230,10 @@ def stop(*_):
         print(json.dumps(footer, separators=(",", ":")), flush=True)
     sys.exit(7 if case == "bad exit" else 0)
 
-signal.signal(signal.SIGINT, stop)
+# Taken with sigwait: a Python handler does not run when the signal arrives just
+# before a blocking read, so a child reading its next action would never stop.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
 print('Filtering the log data using "process == "logger""', flush=True)
 with os.fdopen(int(fd)) as actions:
     for action in actions:
@@ -1256,6 +1260,9 @@ with os.fdopen(int(fd)) as actions:
                 emit("refresh token requested", timestamp=140)
             if case == "early EOF":
                 sys.exit(0)
+            if case != "no end":
+                signal.sigwait({signal.SIGINT})
+                stop()
 """
         cases = {
             "success": None, "late evidence": None, "wrong PID": probe.StreamFailure.REFRESH,
@@ -1321,6 +1328,38 @@ with os.fdopen(int(fd)) as actions:
                             services = ["com.apple.ocspd", "com.apple.securityd", "com.apple.trustd"]
                         self.assertEqual(verdict, (services, True))
                 self.assertIsNotNone(processes[0].poll())
+
+    @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
+    def test_stream_window_repeats_a_lost_end_witness(self):
+        popen = subprocess.Popen
+        # Answers only after a second closing marker, as if the log lost the first.
+        source = ("import sys, time; print('ready', flush=True); input()\n"
+                  "while open(sys.argv[1]).read().count('end') < 2: time.sleep(0.01)\n"
+                  "print('[[], false]')")
+        with tempfile.TemporaryDirectory() as temporary:
+            markers = Path(temporary) / "markers"
+            markers.write_text("")
+
+            def marker(_marker, edge, _timeout):
+                with markers.open("a") as log:
+                    log.write(edge + "\n")
+
+            def start_process(_command, **kwargs):
+                return popen([sys.executable, "-c", source, str(markers)], **kwargs)
+
+            with (
+                patch.object(native.subprocess, "Popen", side_effect=start_process),
+                patch.object(native, "emit_ipc_marker", side_effect=marker),
+                native.ipc_stream(probe_timeout=5) as window,
+            ):
+                self.assertEqual(window.observe(456), (frozenset(), False))
+
+    def test_the_first_repeated_end_witness_closes_the_window(self):
+        events = [{"eventMessage": f"fixture:{edge}", "processImagePath": probe.LOGGER_IMAGE}
+                  for edge in ("start", "end", "end")]
+        self.assertEqual(probe.ipc_bounds(events, "fixture", witness_image=probe.LOGGER_IMAGE), (0, 1))
+        with self.assertRaisesRegex(ValueError, "witnesses"):
+            probe.ipc_bounds(events, "fixture")
 
     @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
     def test_stream_end_at_deadline_reports_shutdown_instead_of_missing_end(self):

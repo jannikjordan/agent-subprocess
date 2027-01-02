@@ -24,6 +24,11 @@ Check workspace consent, approval modes and runtime attestation.
 | `auto_review` (0.5.1+) | Use Claude's `auto` mode. | `workspace-write` with `on-request` and the `auto_review` reviewer. |
 | `full_access` (0.5.1+) | Use Claude's `bypassPermissions`. | `danger-full-access` with `never` and the `user` reviewer. |
 
+With the `haiku` model, Claude Code itself uses Sonnet while it plans, so a
+`plan` turn is answered by Sonnet
+([Claude Code model configuration](https://code.claude.com/docs/en/model-config)).
+The library passes the mode and the model on unchanged.
+
 Observed on 2026-12-18 with Codex 0.178.0 and Claude Code 2.1.351:
 
 - Codex's `workspace-write` may permit writes to `/tmp`. The SDK excludes
