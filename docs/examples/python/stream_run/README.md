@@ -127,7 +127,7 @@ If you add `output_schema` or `reports`, handle errors by phase:
 | --- | --- |
 | Default | Accept snapshots too |
 | `--answer-deltas` | Require native live text via `RunRequest.answer_deltas=True` |
-| Clean Codex with delta requirement | Refused |
+| Clean Codex with delta requirement | `prompt_only` needs Codex CLI 0.180.0 or newer; `workspace_read` is refused |
 
 Use the error's explanation to choose an eligible selection.
 Do not silently widen access.

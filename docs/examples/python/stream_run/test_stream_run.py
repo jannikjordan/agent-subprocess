@@ -223,7 +223,8 @@ class StreamRunTest(unittest.TestCase):
         for provider, update in updates.items():
             with self.subTest(provider=provider), TemporaryDirectory() as directory:
                 command = [sys.executable, str(script), "--provider", provider]
-                if next(
+                # The fake Codex speaks `codex exec` only; its live text needs the App Server.
+                if provider == "claude" and next(
                     s.available
                     for s in ProviderInfo(provider).feature_status()
                     if s.name == "answer_deltas"

@@ -1,5 +1,6 @@
 //! `compact()` of a restricted chat: a `run` frame that asks for it instead of
-//! a prompt. The core writes the command and owns every rule and text of it.
+//! a prompt. The core owns every rule and text of it. It writes Claude's
+//! command; Codex is asked by a request of its own.
 
 use crate::base::failure::Failure;
 use crate::providers::Provider;
@@ -13,9 +14,9 @@ pub(crate) const MEMBER: &str = "compact";
 /// What the CLI is sent, and nothing else.
 pub(crate) const COMMAND: &str = "/compact";
 
-const NOT_YET: &str = "compact() is not offered for Codex yet.";
-const OTHER_SETTINGS: &str = "compact() takes a persistent prompt_only Claude chat and no other run option.";
+const OTHER_SETTINGS: &str = "compact() takes a persistent prompt_only chat and no other run option.";
 const NOT_COMPACTED: &str = "Claude did not compact the chat.";
+const CODEX_NOT_COMPACTED: &str = "Codex did not compact the chat.";
 const TAKEN_AS_TEXT: &str = "Claude did not compact the chat: it took the command as a prompt, \
     which cost a model request and now stands in the chat.";
 const UNPROVEN: &str = "Claude did not prove that only its own compact command can run";
@@ -37,9 +38,6 @@ pub(crate) fn prompt(frame: &Map<String, Value>, compact: bool) -> Option<String
 
 /// Refuse what `compact()` cannot be combined with, before anything starts.
 pub(crate) fn check(request: &RunFrame) -> Result<(), Failure> {
-    if request.provider == Provider::Codex {
-        return Err(Failure::unsupported(NOT_YET));
-    }
     let plain = request.permissions == "prompt_only"
         && request.persistent
         && request.resume_session_id.is_some()
@@ -72,6 +70,12 @@ pub(crate) fn unproven() -> Failure {
 
 /// Nothing proves a compaction of this chat. `as_text` says that the model
 /// answered the command, which the app has to know about its chat and budget.
-pub(crate) fn not_compacted(as_text: bool) -> Failure {
-    Failure::new("provider_error", if as_text { TAKEN_AS_TEXT } else { NOT_COMPACTED })
+/// Codex is sent no command, so only Claude can do that.
+pub(crate) fn not_compacted(provider: Provider, as_text: bool) -> Failure {
+    let text = match provider {
+        Provider::Claude if as_text => TAKEN_AS_TEXT,
+        Provider::Claude => NOT_COMPACTED,
+        Provider::Codex => CODEX_NOT_COMPACTED,
+    };
+    Failure::new("provider_error", text)
 }

@@ -94,6 +94,7 @@
     "guard_minimum": "The usage guard requires {label} CLI {version} or newer.",
     "guard_unverified": "The usage guard has no live verification for this provider and system.",
     "image_minimum": "Image input requires {label} CLI {version} or newer.",
+    "isolated_minimum": "Live text of a restricted {label} run requires {label} CLI {version} or newer.",
     "guard_partial": "Only the {window} window is live-verified.",
     "template_minimum": "Template images require {label} CLI {version} or newer.",
     "template_pending": "Requestable. Templates with image generation have no live test.",
@@ -126,8 +127,8 @@
        "reason": "{provider} {features} require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas."},
       {"id": "combined", "when": {"min_features": 2}, "code": "unsupported_setting",
        "reason": "{provider} cannot combine {features} in one run."},
-      {"id": "codex_answer_deltas", "when": {"provider": ["codex"], "permissions": ["prompt_only", "workspace_read"], "features": ["answer_deltas"]}, "code": "unsupported_setting",
-       "reason": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches."},
+      {"id": "codex_answer_deltas", "when": {"provider": ["codex"], "permissions": ["workspace_read"], "features": ["answer_deltas"]}, "code": "unsupported_setting",
+       "reason": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". A restricted Codex run streams on a thread without a shell tool, which Codex needs to read the workspace."},
       {"id": "codex_reports_retention", "when": {"provider": ["codex"], "features": ["reports"], "retention": ["persistent", "resume"]}, "code": "unsupported_setting",
        "reason": "Codex task reports (reports) require fresh ephemeral exec instructions."},
       {"id": "workspace_read_os", "when": {"permissions": ["workspace_read"], "os": ["linux", "win32"]}, "code": "unsupported_setting",
@@ -228,7 +229,7 @@
       "description": "The caller's working directory. The core checks that it exists.",
       "type": "string"
     },
-    "compact": {"const": true, "description": "Shorten the resumed chat instead of answering a prompt. The frame names no prompt: the core writes the command itself. Requires run_compact in hello.features: an older core refuses a frame without a prompt."},
+    "compact": {"const": true, "description": "Shorten the resumed chat instead of answering a prompt. The frame names no prompt: the core asks the provider itself. Requires run_compact in hello.features: an older core refuses a frame without a prompt."},
     "prompt": {
       "description": "Prompt text, at most 1 MiB as UTF-8. The SDK reads prompt files; the core never opens them.",
       "type": "string"
@@ -308,7 +309,7 @@
       "if": {"required": ["compact"]},
       "then": {
         "required": ["session", "resume_session_id"],
-        "properties": {"session": {"const": "persistent"}, "permissions": {"const": "prompt_only"}, "provider": {"const": "claude"}},
+        "properties": {"session": {"const": "persistent"}, "permissions": {"const": "prompt_only"}},
         "not": {"anyOf": [{"required": ["prompt"]}, {"required": ["images"]}, {"required": ["app_tools"]}, {"required": ["output_schema"]}, {"required": ["reports"]}, {"required": ["max_turns"]}, {"required": ["auth"]}]}
       },
       "else": {"required": ["prompt"]}

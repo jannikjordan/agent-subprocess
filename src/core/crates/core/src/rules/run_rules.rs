@@ -367,28 +367,13 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
 
 /// One eligible fresh ephemeral selection for `feature` alone: the current
 /// profile if it qualifies, else the fallback profile. Without evidence for
-/// either, the text names the build it needs instead of a local switch.
+/// either, the provider's own alternative, or else the build it needs.
 fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> String {
-    if let Some((_, text)) = wording(feature)
-        .future
-        .iter()
-        .find(|(provider, _)| *provider == mode.provider)
+    // A configured run keeps its provider's own configured alternative.
+    if mode.permissions == "user_cli"
+        && let Some(own) = configured_alternative(feature, mode, eligible)
     {
-        let only = [feature];
-        let target = RunMode {
-            permissions: "user_cli",
-            retention: "ephemeral",
-            features: &only,
-            ..mode
-        };
-        if reasons(target, eligible).is_empty() {
-            return text
-                .split_once(". ")
-                .expect("future build prerequisite")
-                .1
-                .to_owned();
-        }
-        return (*text).to_owned();
+        return own;
     }
     let only = [feature];
     let fresh = |permissions| RunMode {
@@ -428,6 +413,9 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
     if reasons(target, eligible).is_empty() {
         return text;
     }
+    if let Some(own) = configured_alternative(feature, mode, eligible) {
+        return own;
+    }
     let build = table::MISSING_BUILD
         .replace("{provider}", label(table::PROVIDER_LABELS, mode.provider))
         .replace("{capability}", feature)
@@ -437,6 +425,26 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
             label(table::RETENTION_LABELS, target.retention),
         );
     format!("{build} {text}")
+}
+
+/// The provider's own alternative in the configured mode, if it has one,
+/// without its build prerequisite where a configured run is eligible.
+fn configured_alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Option<String> {
+    let (_, text) = wording(feature)
+        .future
+        .iter()
+        .find(|(provider, _)| *provider == mode.provider)?;
+    let only = [feature];
+    let target = RunMode {
+        permissions: "user_cli",
+        retention: "ephemeral",
+        features: &only,
+        ..mode
+    };
+    if !reasons(target, eligible).is_empty() {
+        return Some((*text).to_owned());
+    }
+    Some(text.split_once(". ").expect("future build prerequisite").1.to_owned())
 }
 
 fn render(template: &str, mode: RunMode<'_>, features: &[&str]) -> String {
@@ -665,31 +673,31 @@ mod tests {
     }
 
     #[test]
-    fn clean_codex_d_is_static_for_every_profile_retention_and_os() {
-        let remedy = "Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).";
+    fn codex_d_cannot_read_the_workspace_and_names_the_fresh_route() {
+        let d = "For live answer deltas (answer_deltas=True), use permissions=\"prompt_only\", workspace_trusted=False, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds.";
         for (os, label) in [
             ("darwin", "macOS"),
             ("linux", "Linux"),
             ("win32", "Windows"),
         ] {
-            for profile in ["prompt_only", "workspace_read"] {
-                for retention in ["ephemeral", "persistent", "resume"] {
-                    let selection = mode("codex", os, profile, retention, &["answer_deltas"]);
-                    let mut expected = format!(
-                        "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{profile}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches. "
-                    );
-                    if profile == "workspace_read" && os != "darwin" {
-                        expected.push_str(&format!("Codex live answer deltas (answer_deltas=True) cannot use permissions=\"workspace_read\" on {label}. Workspace reads require macOS. "));
-                    }
-                    expected.push_str(remedy.split_once(". ").unwrap().1);
-                    // Even arbitrary test evidence cannot lift an inherent exclusion.
-                    assert_eq!(
-                        check(selection, &|_, _| true),
-                        Some(("unsupported_setting", expected))
-                    );
+            for retention in ["ephemeral", "persistent", "resume"] {
+                let selection = mode("codex", os, "workspace_read", retention, &["answer_deltas"]);
+                let mut expected = "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"workspace_read\". A restricted Codex run streams on a thread without a shell tool, which Codex needs to read the workspace. ".to_owned();
+                if os != "darwin" {
+                    expected.push_str(&format!("Codex live answer deltas (answer_deltas=True) cannot use permissions=\"workspace_read\" on {label}. Workspace reads require macOS. "));
                 }
+                expected.push_str(d);
+                // Even arbitrary test evidence cannot lift an inherent exclusion.
+                assert_eq!(
+                    check(selection, &|_, _| true),
+                    Some(("unsupported_setting", expected))
+                );
             }
         }
+        // Without evidence for the restricted route the configured one is named.
+        let prompt = mode("codex", "win32", "prompt_only", "ephemeral", &["answer_deltas"]);
+        let (_, message) = check(prompt, &|_, _| false).unwrap();
+        assert!(message.contains("run_user_cli_answer_deltas"), "{message}");
     }
 
     #[test]
@@ -778,13 +786,19 @@ mod tests {
                     .iter()
                     .filter(|sentence| sentence.starts_with("For "))
                     .count();
+                // A provider's own alternative stands where no restricted run qualifies.
                 let current: Vec<_> = requested
                     .iter()
                     .filter(|feature| {
-                        !wording(feature)
-                            .future
-                            .iter()
-                            .any(|(provider, _)| *provider == selection.provider)
+                        let only = [**feature];
+                        let restricted = mode(
+                            selection.provider, selection.os, table::FALLBACK_PERMISSIONS, "ephemeral", &only,
+                        );
+                        (selection.permissions != "user_cli" && check(restricted, eligible).is_none())
+                            || !wording(feature)
+                                .future
+                                .iter()
+                                .any(|(provider, _)| *provider == selection.provider)
                     })
                     .copied()
                     .collect();

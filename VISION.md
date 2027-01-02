@@ -150,6 +150,7 @@ MCP servers and plugins.
 | 0.28.0 | An app can update Claude Code and sign in through the browser or a terminal with local calls only, and check for Codex updates |
 | 0.29.0 | An app can update Codex with local calls only, and the new version has to show that it is closed |
 | 0.30.0 | An app can test which features work with the installed CLI and account, with a number of prompts known beforehand |
+| 0.31.0 | Restricted Codex runs show the answer word by word, and restricted Codex chats can be compacted |
 
 ### Verification goals and limits
 
@@ -169,7 +170,7 @@ Persistent Claude terminal handoff passed in both directions with a pre-trusted 
 [Handoff evidence](docs/evidence/interactive.md#claude-code-terminal-handoff)
 
 - Claude task reports were still unqualified in 0.6.0 (#142).
-- Clean Codex deltas remain deferred.
+- Codex deltas without user CLI setup come only from restricted runs, on the isolated thread.
 - Claude reports are supported on macOS for fresh ephemeral, fresh persistent and resumed `prompt_only` runs.
 - Both providers support schemas on those routes on macOS, Linux x64 and Windows 11.
   [Schema support](docs/reference/structured-output.md#provider-schema-support)

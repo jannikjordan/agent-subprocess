@@ -7,6 +7,15 @@ use crate::providers::session_events::{deltas, emit};
 use crate::session::ProviderEvents;
 use serde_json::{Value, json};
 
+/// Note that `item` streams now. True where another message's text is shown,
+/// which a new message replaces instead of extending it.
+pub(super) fn starts_another(shown: &mut Option<String>, item: &str) -> bool {
+    if shown.as_deref() == Some(item) {
+        return false;
+    }
+    shown.replace(item.to_owned()).is_some()
+}
+
 pub(super) struct Answer {
     items: CodexTurnAnswer,
     deltas: bool,
@@ -39,12 +48,8 @@ impl Answer {
                 if let Some((item, text)) = self.items.delta(params, terminal)?
                     && self.deltas
                 {
-                    if self.shown.as_deref() != Some(item) {
-                        // A new message replaces the display instead of extending the last one.
-                        if self.shown.is_some() {
-                            emit(events, turn, "answer_snapshot", json!({"text":""})).await?;
-                        }
-                        self.shown = Some(item.to_owned());
+                    if starts_another(&mut self.shown, item) {
+                        emit(events, turn, "answer_snapshot", json!({"text":""})).await?;
                     }
                     deltas(events, turn, text).await?;
                 }

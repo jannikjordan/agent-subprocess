@@ -120,7 +120,7 @@ class OperationDiscoveryTest(unittest.TestCase):
 
     def test_static_exclusions_precede_hello_and_all_configured_options_stay_off(self):
         a = entry(bits=())
-        self.assertEqual(statuses(a)['answer_deltas'].code, 'unsupported_setting')
+        self.assertEqual(statuses(a, permissions='workspace_read')['answer_deltas'].code, 'unsupported_setting')
         self.assertTrue(all(not x.available for x in statuses(a, permissions='user_cli').values()))
         self.assertEqual(statuses(a, selected=('output_schema',))['reports'].code, 'unsupported_setting')
 
@@ -506,7 +506,7 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(search.available)
                     self.assertEqual(search.code, "unsupported_setting")
                     self.assertEqual(search.reason, "unverified")
-                    self.assertIn("verify that the local exec tool is absent", search.message)
+                    self.assertIn("Restricted Codex runs offer no web search", search.message)
             self.assertNotIn("run", {call["kind"] for call in launches(root, "codex")})
 
     async def test_missing_workspace_switch_is_unavailable(self):

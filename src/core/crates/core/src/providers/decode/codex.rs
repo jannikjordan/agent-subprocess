@@ -33,6 +33,8 @@ impl Decoder {
             TurnUpdate::Started => return Ok(Some((EventKind::Activity, "turn_started".to_owned()))),
             TurnUpdate::Usage(usage) if self.collect_usage => self.usage_summary = Some(usage),
             TurnUpdate::Usage(_) => {}
+            TurnUpdate::Delta(text) => return Ok(Some((EventKind::AnswerDelta, text))),
+            TurnUpdate::Restart => return Ok(Some((EventKind::AnswerSnapshot, String::new()))),
             TurnUpdate::ApiStatus(status) => self.note_api_status(status),
             TurnUpdate::Answered(text) => {
                 self.complete()?;

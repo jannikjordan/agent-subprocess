@@ -80,7 +80,6 @@ fn route(request: &RunFrame) -> Route {
         api_key: request.auth.key().is_some(),
         output_schema: request.output_schema.is_some(),
         reports: request.reports.is_some(),
-        answer_deltas: request.answer_deltas,
         turn_limit: request.max_turns.is_some(),
     }
 }

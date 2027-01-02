@@ -11,7 +11,9 @@ Native tool eligibility, restrictions and candidate behavior.
 - Persistent runs, resume, configured runs and combinations with structured output, task
   reports or explicit answer deltas are closed.
 
-- Restricted Codex runs refuse `web_search` before launch.
+- Restricted Codex runs offer no web search and refuse `web_search` before launch. Codex's
+  web tool also opens and clicks pages, a domain limit holds only for the search, its
+  events are incomplete and Codex does not report which tools it offers.
 - Restricted Codex runs offer no [sub-agent tools](codex.md#restricted-profiles).
 - The `features.shell_tool=false` setting can remove the shell command tools.
 - Model metadata can still select Code Mode and expose its separate `exec` tool.

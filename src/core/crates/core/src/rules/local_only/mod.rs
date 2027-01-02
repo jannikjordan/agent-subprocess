@@ -23,12 +23,24 @@ pub(crate) fn check_plan(local_only: LocalOnly, plan: &str) -> std::result::Resu
     Err(refused_for_account("Claude", "only a Pro or Max subscription is offered"))
 }
 
+const NOT_OFFERED: &str = " is not available with local calls only: ";
+
 /// A function that "local only" does not offer, and the rule that says so.
 pub(crate) fn refused(function: &str, rule: &str) -> Failure {
-    Failure::new(
-        "local_only_refused",
-        format!("{function} is not available with local calls only: {rule}."),
-    )
+    Failure::new("local_only_refused", format!("{function}{NOT_OFFERED}{rule}."))
+}
+
+/// A refusal of the mode's isolated thread as a run without the mode gets it,
+/// which took that thread for `function`. Every other failure stays.
+pub(crate) fn without_the_mode(mut failure: Failure, function: &str) -> Failure {
+    let rule = failure.message.split_once(NOT_OFFERED).map(|(_, rule)| rule);
+    if let Some(rule) = rule.filter(|_| failure.code == "local_only_refused") {
+        failure.message = format!(
+            "{function} was refused, because it runs on the isolated thread of local calls only: {rule}"
+        );
+        failure.code = "unsupported_setting";
+    }
+    failure
 }
 
 /// A refusal that no other CLI of this account can escape.
