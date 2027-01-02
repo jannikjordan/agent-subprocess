@@ -63,9 +63,9 @@ def main():
             send({"id": request, "result": {"codexHome": str(reported), "userAgent": "fake",
                                             "platformFamily": "unix", "platformOs": "linux"}})
         elif method == "configRequirements/read":
-            send({"id": request, "result": {"requirements": {} if mode == "managed" else None}})
+            send({"id": request, "result": {"requirements": {"allowedApprovalPolicies": ["never"]} if mode == "managed" else None}})
         elif method == "config/read":
-            send({"id": request, "result": {"config": launched(),
+            send({"id": request, "result": {"config": {**launched(), **state.get("config", {})},
                                             "layers": [{"name": {"type": "sessionFlags"}}]}})
         elif method == "experimentalFeature/list":
             rows = [{"name": name, "enabled": on, "defaultEnabled": False}
@@ -137,7 +137,7 @@ def main():
                     send({"id": 999, "result": {}})
                 if mode in ("bad_notice", "stray_response", "extra_answer"):
                     notice("thread/deleted", chat)
-                if mode == "no_notice":
+                if mode in ("no_notice", "stale"):
                     return
             else:
                 send({"id": request, "result": {}})

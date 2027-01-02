@@ -53,9 +53,9 @@ class ChatCase(unittest.IsolatedAsyncioTestCase):
         self.chats[chat] = {"cwd": str(cwd or self.work), "parent": parent}
         self.mode(mode, home)
 
-    def mode(self, mode, home=None):
+    def mode(self, mode, home=None, config=None):
         (home or self.home).joinpath("fake.json").write_text(
-            json.dumps({"chats": self.chats, "mode": mode}), "utf-8")
+            json.dumps({"chats": self.chats, "mode": mode, "config": config or {}}), "utf-8")
 
     def family(self, mode=None):
         self.chat(ROOT_ID)

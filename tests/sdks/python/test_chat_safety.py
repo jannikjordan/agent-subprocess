@@ -9,7 +9,7 @@ import unittest.mock
 
 from _binaries import needs_debug_core
 from _chat_case import CHILD, GRANDCHILD, OTHER, ROOT_ID, ChatCase
-from agent_subprocess import Client, RunRequest
+from agent_subprocess import Client, Prompt, RunRequest
 
 SET = sorted([ROOT_ID, CHILD, GRANDCHILD])
 
@@ -50,8 +50,9 @@ class ChatSafetyTest(ChatCase):
         for database in (self.home / "state_5.sqlite", inside / "state_5.sqlite"):
             with self.subTest(database.parent.name):
                 database.symlink_to(self.home / "elsewhere")
-                with unittest.mock.patch.dict(os.environ, {"CODEX_SQLITE_HOME": str(database.parent)}):
-                    await self.assert_untouched(words="vouch")
+                if database.parent == inside:
+                    self.mode(None, config={"sqlite_home": str(inside)})
+                await self.assert_untouched(words="vouch")
                 database.unlink()
 
     async def test_a_root_that_moves_during_the_call_stops_it(self):
@@ -61,7 +62,7 @@ class ChatSafetyTest(ChatCase):
     async def test_the_app_server_has_to_report_the_bound_account_folder(self):
         (self.root / "other").mkdir(mode=0o700)
         self.family("foreign_store")
-        self.assert_failed(await self.delete(), "unsupported_setting")
+        self.assert_failed(await self.delete(), "core_error", "different session store")
         self.assertEqual(self.requests(), ["initialize"])
 
     async def test_a_sub_agent_under_another_chat_is_refused_and_named(self):
@@ -128,7 +129,7 @@ class ChatSafetyTest(ChatCase):
         for chat in (ROOT_ID, GRANDCHILD):
             with self.subTest(chat):
                 resumed = await self.client.run(RunRequest(
-                    "codex", self.work, "hello", permissions="prompt_only", session="persistent",
+                    "codex", self.work, Prompt.text("hello"), permissions="prompt_only", session="persistent",
                     resume_session_id=chat))
                 self.assertEqual(resumed.error.code, "session_busy", resumed.error)
                 self.assertIn("delete", resumed.error.message)
