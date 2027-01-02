@@ -55,6 +55,7 @@ fn write(path: &Path, text: &str, mode: u32) {
 }
 
 async fn clean_up(provider: Provider, folders: &Folders, executable: &Path, wait: Duration) -> Option<&'static str> {
+    crate::system::process::start_test_spawner();
     let (_cancel, stop) = stop_channel();
     let executable = [executable.to_str().unwrap().to_owned()];
     let made = (folders.work.to_str().unwrap(), &executable[..], Some(folders.private.as_path()));
