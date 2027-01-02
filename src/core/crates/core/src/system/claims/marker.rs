@@ -85,7 +85,15 @@ impl Store {
             }
             Ok(serde_json::from_slice(&bytes)?)
         };
-        read().map(Some).map_err(|_| unusable(&path))
+        let found = read().map_err(|_| unusable(&path))?;
+        // A broken record is none of a former root either.
+        let own = self.marker_of(&found.root, Path::new(""), &found.chats, found.mode.clone())?;
+        let chats: BTreeSet<&str> = found.chats.iter().map(String::as_str).filter(|id| is_session_id(id)).collect();
+        let whole = chats.len() == found.chats.len() && chats.contains(found.root.as_str()) && chats.contains(claim.id.as_str());
+        let mode = found.mode.as_deref();
+        let kept = mode.is_none_or(|mode| admitted(self.provider, mode));
+        let bound = found.provider == own.provider && found.store == own.store;
+        if whole && kept && bound { Ok(Some(found)) } else { Err(unusable(&path)) }
     }
 
     /// The record on the chat whose claim is held, for a delete of `root`. A
@@ -101,14 +109,7 @@ impl Store {
             let former = found.chats.iter().any(|chat| chat == root);
             return if former { Ok(None) } else { Err(Failure::new("session_busy", PART_OF)) };
         }
-        let mode = found.mode.as_deref();
-        if mode.is_some_and(|mode| !admitted(self.provider, mode)) {
-            return Err(unusable(&path));
-        }
-        let expected = self.marker_of(root, workspace, &found.chats, found.mode.clone())?;
-        let chats: BTreeSet<&str> = found.chats.iter().map(String::as_str).filter(|id| is_session_id(id)).collect();
-        let whole = chats.len() == found.chats.len() && chats.contains(root) && chats.contains(claim.id.as_str());
-        if whole && found == expected { Ok(Some(found)) } else { Err(unusable(&path)) }
+        if found.workspace == path_hash(workspace) { Ok(Some(found)) } else { Err(unusable(&path)) }
     }
 
     /// A sub-agent's record has to be the named chat's, or none.

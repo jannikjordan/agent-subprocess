@@ -143,6 +143,15 @@ class ChatSafetyTest(ChatCase):
         self.assert_failed(await self.delete(CHILD), "session_busy")
         self.assertEqual({path: path.read_bytes() for path in self.markers()}, kept)
 
+    async def test_a_broken_record_of_a_former_root_is_not_taken_over(self):
+        self.family("leaves_members")
+        await self.delete()
+        self.mode(None)
+        marker = self.claim_file(CHILD, "deleting")
+        record = json.loads(marker.read_text("utf-8"))
+        marker.write_text(json.dumps({**record, "store": [0, 0]}), "utf-8")
+        self.assert_failed(await self.delete(CHILD), "core_error", "cannot be used")
+
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
         await self.delete()
