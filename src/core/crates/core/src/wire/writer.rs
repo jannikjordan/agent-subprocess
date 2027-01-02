@@ -282,6 +282,22 @@ impl Writer {
         });
     }
 
+    /// What a run left on a writer that nothing reads: its result, and whether
+    /// it reported a tool at work.
+    pub(crate) fn take_run(&self) -> (Option<Box<RunResult>>, bool) {
+        let mut left = (None, false);
+        self.with_queue(|queue| {
+            left.1 = queue.frames.iter().any(|frame| {
+                matches!(frame, Pending::Event(RunEvent::Plain(EventKind::Activity, Some(activity)))
+                    if activity == "tool_started")
+            });
+            if let Some(Finished::Run { result, .. }) = queue.finished.take() {
+                left.0 = Some(result);
+            }
+        });
+        left
+    }
+
     /// Queue the run's `finished` frame. `truncated` is added on write.
     pub fn finish_run(&self, result: RunResult) {
         #[cfg(test)]
@@ -475,6 +491,10 @@ impl Writer {
 
     pub(crate) fn finish_update(&self, result: Value) {
         self.finish_with("cli_update", result);
+    }
+
+    pub(crate) fn finish_self_test(&self, result: Value) {
+        self.finish_with("self_test", result);
     }
 
     pub(crate) fn finish_install(&self, result: Value) {

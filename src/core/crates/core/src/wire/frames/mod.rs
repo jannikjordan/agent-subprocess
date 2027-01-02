@@ -80,6 +80,7 @@ pub enum Inbound {
     InstallCli(RunIdentity, Option<crate::install::host_install::Request>),
     CliUpdate(RunIdentity, Option<crate::install::host_install::update::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
+    SelfTest(RunIdentity, Option<crate::run::self_test::Request>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
     SessionOverflow,
@@ -178,6 +179,7 @@ pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> 
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
         (Some("install_cli"), true) => host_operation(text, Inbound::InstallCli),
         (Some("cli_update"), true) => host_operation(text, Inbound::CliUpdate),
+        (Some("self_test"), true) => host_operation(text, Inbound::SelfTest),
         (Some("workspace_trust"), true) => host_operation(text, Inbound::WorkspaceTrust),
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
             .and_then(|header| identity(&header, "session_ref"))

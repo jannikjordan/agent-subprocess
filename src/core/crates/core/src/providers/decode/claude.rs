@@ -76,11 +76,23 @@ impl Decoder {
         if held {
             return Ok(());
         }
-        let other = crate::system::claims::other_session();
+        let reported = event.get("session_id").and_then(Value::as_str).filter(|id| is_session_id(id));
+        let other = crate::system::claims::other_session().differing_chat(reported, expected);
         Err(if self.closed { other.contradicting() } else { other })
     }
 
+    /// A tool or work the CLI showed that the run did not allow.
     pub(super) fn restricted_tool_failure(
+        &self,
+        message: &'static str,
+        name: Option<&str>,
+        reason: &'static str,
+    ) -> Failure {
+        self.restricted_failure(message, name, reason).defect()
+    }
+
+    /// The refusal where only the evidence for the restriction is missing or unreadable.
+    pub(super) fn restricted_failure(
         &self,
         message: &'static str,
         name: Option<&str>,
@@ -93,7 +105,8 @@ impl Decoder {
             return Failure::new("permission_denied", message);
         }
         let tool = tool_label(name);
-        Failure::new("permission_denied", format!("{message} Tool: {tool}.")).with_native_tool(
+        let failure = Failure::new("permission_denied", format!("{message} Tool: {tool}."));
+        failure.with_native_tool(
             tool,
             reason,
             "Review the CLI's effective tools and permissions before retrying.",
@@ -305,7 +318,7 @@ impl Decoder {
         let servers = event.get("mcp_servers").and_then(Value::as_array);
         let invalid_capabilities = || {
             if self.native_web_search {
-                self.restricted_tool_failure(
+                self.restricted_failure(
                     "Claude sent invalid tool capability metadata.",
                     Some(CLAUDE_WEB_SEARCH),
                     "capability_mismatch",

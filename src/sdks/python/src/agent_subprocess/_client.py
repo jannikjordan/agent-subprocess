@@ -13,7 +13,7 @@ import time
 import uuid
 from dataclasses import replace
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -29,6 +29,7 @@ from ._transport.locate import CoreLocation, configured_core
 from ._transport.handshake import missing_for
 from ._api_key import ApiKeyAuth
 from ._compact import CompactOperation, CompactResult, compact_request, settle_compact
+from ._self_test import SelfTestFeature, SelfTestOperation, SelfTestReport
 from ._models import (
     AppToolEvent,
     ToolInventory,
@@ -482,8 +483,20 @@ class Client:
         """Run the official CLI's own update after the user has opted in."""
         return await self._maintain(UpdateOperation(provider, "update", deadline_seconds, provider in self._executables))
 
-    async def _maintain(self, operation: InstallOperation | UpdateOperation):
-        """Run one installer or update operation and settle its core when cancelled."""
+    async def self_test(
+        self, provider: Provider, *, features: Iterable[SelfTestFeature], max_prompts: int,
+        model: str | None = None, model_literal: bool = False, effort: str | None = None,
+        deadline_seconds: float = 180,
+    ) -> SelfTestReport:
+        """Test with short fixed prompts whether `features` work here. They cost usage of
+        the plan; none is sent if more than `max_prompts` are needed."""
+        return await self._maintain(SelfTestOperation(
+            provider, features, max_prompts, deadline_seconds, model, model_literal, effort,
+            self._executables.get(provider),
+        ))
+
+    async def _maintain(self, operation: InstallOperation | UpdateOperation | SelfTestOperation):
+        """Run one operation without events and settle its core when cancelled."""
         transport = self._carry(operation)
         try:
             return (await transport.result()).result

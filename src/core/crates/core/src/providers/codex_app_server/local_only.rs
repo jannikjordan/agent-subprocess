@@ -221,12 +221,16 @@ fn among_sessions(path: &Value, account_folder: &Path) -> bool {
     plain && resolved.is_some_and(|path| path.starts_with(sessions))
 }
 
+/// A tool the model used, which the mode has none of.
+fn used_tool() -> Failure {
+    contradicted("Codex used a tool").defect()
+}
+
 /// What the model or a hook did, in any message about it.
 fn activity(message: &Message) -> Option<Failure> {
-    const TOOL: &str = "Codex used a tool";
     match message {
         Message::Request { method, .. } => {
-            (method.starts_with("item/") || method.starts_with("mcpServer/")).then(|| contradicted(TOOL))
+            (method.starts_with("item/") || method.starts_with("mcpServer/")).then(used_tool)
         }
         Message::Notification { method, params } => match method.as_str() {
             "hook/started" => Some(contradicted("Codex ran a hook")),
@@ -234,12 +238,12 @@ fn activity(message: &Message) -> Option<Failure> {
                 match params.as_ref().and_then(|params| params["item"]["type"].as_str()) {
                     Some("userMessage" | "reasoning" | "agentMessage" | "contextCompaction") => None,
                     Some("hookPrompt") => Some(contradicted("Codex ran a hook")),
-                    _ => Some(contradicted(TOOL)),
+                    _ => Some(used_tool()),
                 }
             }
             method => {
                 let answer = method.starts_with("item/agentMessage/") || method.starts_with("item/reasoning/");
-                (method.starts_with("item/") && !answer).then(|| contradicted(TOOL))
+                (method.starts_with("item/") && !answer).then(used_tool)
             }
         },
         _ => None,
@@ -251,6 +255,13 @@ impl LocalText {
     /// the evidence. A run refuses both as a contradiction.
     fn failed(&self, contradiction: bool, rule: &str) -> Failure {
         if contradiction || !self.qualifies { contradicted(rule) } else { unproven() }
+    }
+
+    /// An MCP server that is not off. `shown` where the report says so itself,
+    /// which makes its tools offered ones.
+    fn server_on(&self, shown: bool) -> Failure {
+        let failure = self.failed(shown, "an MCP server is not disabled");
+        if shown { failure.defect() } else { failure }
     }
 
     /// A refusal for what the computer or the account set up.
@@ -456,6 +467,10 @@ impl Route for LocalText {
         }
     }
 
+    fn resumed_chat(&self) -> Option<&str> {
+        self.resumed()
+    }
+
     fn kept_as_requested(&self, thread: &Value) -> bool {
         match &self.chat {
             Chat::Ephemeral => thread["ephemeral"] == true && thread["path"].is_null(),
@@ -516,7 +531,7 @@ impl Route for LocalText {
                     Page::Disabled(next) => next,
                     page => {
                         let running = matches!(page, Page::Running);
-                        return Err(self.failed(running, "an MCP server is not disabled"));
+                        return Err(self.server_on(running));
                     }
                 };
                 match next {
@@ -544,7 +559,7 @@ impl Route for LocalText {
     ) -> Result<(), Failure> {
         match method {
             "mcpServer/startupStatus/updated" if params["status"] != "disabled" => {
-                Err(self.failed(params["status"].is_string(), "an MCP server is not disabled"))
+                Err(self.server_on(params["status"].is_string()))
             }
             "remoteControl/status/changed" if params["status"] != "disabled" => {
                 Err(self.failed(params["status"].is_string(), "Codex reports remote control"))

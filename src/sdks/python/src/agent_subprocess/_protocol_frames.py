@@ -350,6 +350,7 @@ AUTH_FINISHED = _ClosedMembers({
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 })
 RUN_FINISHED = {
     'result': Field(
@@ -505,6 +506,7 @@ RUN_FINISHED = {
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 }
 INVENTORY_FINISHED = {
     'providers': Field(_is_list, inner=(PROVIDER_INFO,)),
@@ -514,6 +516,7 @@ INVENTORY_FINISHED = {
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 }
 SESSION_FINISHED = {
     'session': Field(
@@ -598,6 +601,7 @@ SESSION_FINISHED = {
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 }
 TRUST_FINISHED = {
     'workspace_trust': Field(
@@ -704,6 +708,7 @@ TRUST_FINISHED = {
     'session': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 }
 INSTALL_FINISHED = {
     'install_cli': Field(
@@ -786,6 +791,7 @@ INSTALL_FINISHED = {
     'session': _FORBIDDEN,
     'workspace_trust': _FORBIDDEN,
     'cli_update': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
 }
 UPDATE_FINISHED = {
     'cli_update': Field(
@@ -907,6 +913,109 @@ UPDATE_FINISHED = {
     'session': _FORBIDDEN,
     'workspace_trust': _FORBIDDEN,
     'install_cli': _FORBIDDEN,
+    'self_test': _FORBIDDEN,
+}
+SELF_TEST_FINISHED = {
+    'self_test': Field(
+        _is_object,
+        inner={
+            'operation_id': Field(_text(1, 256), unique=True),
+            'provider': Field(_one_of('codex', 'claude'), unique=True),
+            'outcome': Field(_one_of('tested', 'error'), unique=True),
+            'local_only': Field(_is_bool, unique=True),
+            'system': Field(_is_str, required=False, unique=True),
+            'model': Field(_is_str, required=False, unique=True),
+            'version': Field(_is_str, required=False, unique=True),
+            'check': Field(
+                _is_object,
+                required=False,
+                inner={
+                    'status': Field(_one_of('ok', 'unfit', 'unproven'), unique=True),
+                    'code': Field(_is_str, required=False, unique=True),
+                    'message': Field(_text(1, 256), required=False, unique=True),
+                },
+                unique=True,
+            ),
+            'planned_prompts': Field(_whole(0, 2147483647), unique=True),
+            'sent_prompts': Field(_whole(0, 2147483647), unique=True),
+            'results': Field(
+                _is_list,
+                inner=(
+                    {
+                        'feature': Field(
+                            _one_of('prompt_only', 'output_schema', 'persistent', 'app_tools', 'image_input'),
+                            unique=True,
+                        ),
+                        'status': Field(_one_of('works', 'broken', 'not_tested'), unique=True),
+                        'code': Field(_is_str, required=False, unique=True),
+                        'message': Field(_is_str, required=False, unique=True),
+                    },
+                ),
+                unique=True,
+            ),
+            'error': Field(
+                _is_object,
+                required=False,
+                inner={
+                    'code': Field(
+                        _one_of(
+                            'cli_missing',
+                            'invalid_request',
+                            'unsupported_setting',
+                            'permission_denied',
+                            'auth_required',
+                            'subscription_required',
+                            'auth_check_failed',
+                            'quota_exceeded',
+                            'provider_error',
+                            'protocol_error',
+                            'timeout',
+                            'cancelled',
+                            'core_error',
+                            'session_not_found',
+                            'session_busy',
+                            'agent_limit',
+                            'local_only_required',
+                            'local_only_refused',
+                            'policy_invalid',
+                            'auth_mismatch',
+                            'credentials_refused',
+                            'credit_exhausted',
+                            'output_invalid',
+                            'limit_turns',
+                            'usage_headroom',
+                            'usage_unavailable',
+                            'usage_probe_failed',
+                            'unsupported_input',
+                            'image_validation_failed',
+                            'image_cleanup_failed',
+                            'image_generation_failed',
+                            'limit_unsupported',
+                            'model_catalog_unavailable',
+                            'unknown_model_family',
+                            'model_family_unverifiable',
+                            'model_effort_unsupported',
+                            'model_selection_mismatch',
+                        ),
+                    ),
+                    'tool': Field(_matches(re.compile('[A-Za-z][A-Za-z0-9_]{0,63}')), required=False),
+                    'reason': Field(_is_nonempty_str, required=False),
+                    'remedy': Field(_is_nonempty_str, required=False),
+                    'resets_at': Field(_is_nonempty_str, required=False),
+                    'message': Field(_is_nonempty_str),
+                },
+                unique=True,
+            ),
+        },
+        unique=True,
+    ),
+    'auth': _FORBIDDEN,
+    'result': _FORBIDDEN,
+    'providers': _FORBIDDEN,
+    'session': _FORBIDDEN,
+    'workspace_trust': _FORBIDDEN,
+    'install_cli': _FORBIDDEN,
+    'cli_update': _FORBIDDEN,
 }
 WINDOW = {
     'kind': Field(_one_of('session', 'weekly')),

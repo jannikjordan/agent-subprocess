@@ -128,7 +128,7 @@ impl Decoder {
         if !self.claude_initialized {
             let message = "Claude did not report its tool capabilities.";
             return Err(if self.native_web_search {
-                self.restricted_tool_failure(message, Some(CLAUDE_WEB_SEARCH), "capability_missing")
+                self.restricted_failure(message, Some(CLAUDE_WEB_SEARCH), "capability_missing")
             } else {
                 Failure::protocol(message)
             });

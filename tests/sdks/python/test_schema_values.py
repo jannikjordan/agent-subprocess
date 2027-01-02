@@ -34,6 +34,7 @@ LITERALS = {
     "_auth.AuthState": ("auth", "$defs/state"),
     "_auth.AuthOutcome": ("auth", "$defs/outcome"),
     "_auth.AuthCancellation": ("auth", "$defs/cancellation"),
+    "_self_test.SelfTestFeature": ("self-test", "$defs/feature"),
     "_local_only.LocalOnlyFunction.state": ("local-only", "properties/functions/items/properties/state"),
     "_local_only.LocalOnlyStatus.source": ("local-only", "properties/source"),
     "_client.Client.list_providers.operation": ("list-providers", "properties/operation"),

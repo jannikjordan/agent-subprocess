@@ -54,7 +54,7 @@ async fn expired_admission_refuses_to_deliver_a_queued_trigger() {
     } else {
         Ok(())
     };
-    let delivery = write_guarded(&mut output, b"{\"type\":\"user\"}\n", &mut gate);
+    let delivery = write_guarded(&mut output, b"{\"type\":\"user\"}\n", &mut gate, None);
     let unblock = async {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(peer.read_u8().await.unwrap(), b'x');
