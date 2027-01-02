@@ -197,6 +197,10 @@ mod tests {
         let home = platform::resolve(root.path()).unwrap().join("home");
         let day = home.join("sessions").join("2027");
         std::fs::create_dir_all(&day).unwrap();
+        // The account folder holds the databases, which no group may write,
+        // whatever umask the tests run with.
+        #[cfg(unix)]
+        std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let file = day.join(format!("rollout-2027-01-02T00-00-00-{ID}.jsonl"));
         std::fs::write(&file, "{}").unwrap();
         let (_cancel, stop) = stop_channel();

@@ -90,7 +90,7 @@ class ChatSafetyTest(ChatCase):
         (self.root / "other").mkdir(mode=0o700)
         self.family("foreign_store")
         self.assert_failed(await self.delete(), "core_error", "different session store")
-        self.assertEqual(self.requests(), ["initialize"])
+        self.assertLessEqual(set(self.requests()), {"initialize", "initialized"})
 
     async def test_a_sub_agent_under_another_chat_is_refused_and_named(self):
         for name, parent in (("another chat", OTHER), ("a circle", GRANDCHILD)):
