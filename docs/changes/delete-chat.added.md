@@ -1,1 +1,1 @@
-**Delete and archive chats:** `delete_chat()` removes one saved Codex or Claude Code chat with its sub-agents, `archive_chat()` archives it, and `self_test()` deletes the chats it stores. [Delete and archive](docs/reference/delete-chats.md)
+**Chats:** `delete_chat()` and `archive_chat()` work for Codex and Claude Code, and `self_test()` deletes its own chat. [Guide](docs/reference/delete-chats.md)
