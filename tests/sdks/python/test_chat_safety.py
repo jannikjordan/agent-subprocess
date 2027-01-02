@@ -129,6 +129,12 @@ class ChatSafetyTest(ChatCase):
         self.mode(None)
         self.assertEqual((await self.delete()).outcome, "deleted")
 
+    async def test_a_chat_that_codex_lists_but_cannot_show_stops_the_change(self):
+        for mode in ("leaf_unreadable", "named_vanishes"):
+            with self.subTest(mode):
+                self.family(mode)
+                await self.assert_untouched("session_busy", "changed during the call")
+
     async def test_a_chain_with_a_missing_middle_is_refused(self):
         self.family("dies")
         await self.delete()

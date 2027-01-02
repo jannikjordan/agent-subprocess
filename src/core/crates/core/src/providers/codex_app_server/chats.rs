@@ -181,10 +181,11 @@ impl Session<'_> {
             return Err(Failure::new("session_busy", CHANGED).into());
         }
         let stored = self.stored(chats).await?;
+        // What Codex lists but cannot show was never checked.
+        let named = stored.get(&self.target.id).filter(|_| listed.iter().all(|id| stored.contains_key(id)));
+        let named = named.ok_or_else(|| Failure::new("session_busy", CHANGED))?;
+        self.own_workspace(named)?;
         self.below(&stored)?;
-        if let Some(named) = stored.get(&self.target.id) {
-            self.own_workspace(named)?;
-        }
         self.filed(&stored)
     }
 

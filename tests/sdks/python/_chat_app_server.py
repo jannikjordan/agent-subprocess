@@ -28,6 +28,7 @@ def main():
     state = json.loads((home / "fake.json").read_text("utf-8"))
     chats, mode = state["chats"], state.get("mode")
     lists = 0
+    reads = 0
     deleted = False
     rows = {}  # what the state database still answers for a deleted chat
 
@@ -84,6 +85,11 @@ def main():
                 day = home / "sessions" / "2027" / "01" / "02"
                 (day / f"rollout-2027-01-03T00-00-00-{min(chats)}.jsonl").write_text("{}\n", "utf-8")
             found = files(chat)
+            reads += chat == min(chats)
+            if mode == "leaf_unreadable" and chat == "00000000-0000-4000-8000-0000000000c2" and lists:
+                found = []
+            if mode == "named_vanishes" and chat == min(chats) and reads > 1:
+                found = []
             if not found and not deleted and "row" in chats.get(chat, {}):
                 rows[chat] = chats[chat]["row"]  # the database still names a file that is gone
             if not found and chat not in rows:
