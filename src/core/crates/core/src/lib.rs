@@ -23,6 +23,7 @@ macro_rules! hook_label {
 
 mod account;
 mod base;
+mod chats;
 #[cfg(debug_assertions)]
 pub use base::hooks;
 mod install;
@@ -351,6 +352,9 @@ async fn dispatch(
         }
         Inbound::SelfTest(id, request) => {
             writer.finish_self_test(run::self_test::run(id, request, &stop, start, local_only).await)
+        }
+        Inbound::ChatChange(id, request) => {
+            writer.finish_chat(chats::run(id, request, &stop, start, local_only).await)
         }
         Inbound::Inventory(request) => run_inventory(request, writer, &stop, start, local_only).await,
         Inbound::InvalidRun {

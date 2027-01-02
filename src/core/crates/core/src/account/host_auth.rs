@@ -356,7 +356,7 @@ pub(crate) fn minimum(provider: Provider) -> [u32; 3] {
 }
 
 #[derive(Default)]
-struct Detection {
+pub(crate) struct Detection {
     executable: Option<String>,
     version: Option<String>,
 }
@@ -371,7 +371,7 @@ impl Detection {
 
 /// Keep trying discovery candidates until one passes the version and operation probes.
 /// Retain the first detected candidate's facts if every candidate fails.
-async fn select<'a, T>(
+pub(crate) async fn select<'a, T>(
     provider: Provider,
     executable: Option<&[String]>,
     cwd: &'a Path,

@@ -181,6 +181,15 @@ fn known_layers(reply: &Value) -> Result<(), Failure> {
     }
 }
 
+/// What the mode needs of the configuration before a request that opens no
+/// thread: nothing managed and every switch of the launch in effect.
+pub(super) fn closed_setup(requirements: &Value, config: &Value, private: &str) -> Result<(), Failure> {
+    no_requirements(requirements, FUNCTION)?;
+    known_layers(config)?;
+    let pinned = expected_config(&codex_local_only_settings(private));
+    if echoes(&config["config"], &pinned) { Ok(()) } else { Err(unproven()) }
+}
+
 /// Whether `source` names one of the person's own instruction files: the file
 /// directly in the account folder, or the file that such a link points to.
 fn personal(source: &Path, account_folder: &Path) -> bool {

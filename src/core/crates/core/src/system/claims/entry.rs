@@ -195,10 +195,26 @@ impl StartedChat {
 }
 
 impl Store {
+    /// Whether the entry of the chat whose writer claim is held names this
+    /// workspace; `None` where the chat has no entry.
+    pub(crate) fn recorded_workspace(&self, claim: &Claim, workspace: &Path) -> Option<bool> {
+        let directory = self.claim_directory().ok()?;
+        let entry: Entry = serde_json::from_slice(&read(&directory.join(&claim.entry)).ok()?).ok()?;
+        let store = self.binding.get()?;
+        let same = entry.provider == self.provider.name()
+            && entry.store == (store.identity.0, store.identity.1)
+            && entry.id == claim.id;
+        let identity = Identity::of(workspace).ok()?;
+        same.then(|| {
+            entry.workspace == (identity.0, identity.1)
+                && entry.path == sha256::hex(workspace.as_os_str().as_encoded_bytes().to_vec())
+        })
+    }
+
     /// Remove the entry of the chat whose writer claim is held. Where there is
     /// none, nothing is written.
     #[cfg(unix)]
-    pub(super) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
+    pub(crate) fn forget(&self, claim: &Claim) -> Result<(), Failure> {
         // Without the folder the entry can be neither removed nor emptied.
         let directory = self.claim_directory().map_err(|_| left(UNTAKEN))?;
         let path = directory.join(&claim.entry);
@@ -218,12 +234,12 @@ impl Store {
 
     // Windows keeps no entries.
     #[cfg(not(unix))]
-    pub(super) fn forget(&self, _: &Claim) -> Result<(), Failure> {
+    pub(crate) fn forget(&self, _: &Claim) -> Result<(), Failure> {
         Ok(())
     }
 
     /// The verified directory of the claims of this store's account.
-    fn claim_directory(&self) -> io::Result<PathBuf> {
+    pub(super) fn claim_directory(&self) -> io::Result<PathBuf> {
         #[cfg(test)]
         if let Some(base) = &self.test_namespace {
             return claim_directory_in(base.clone(), base);

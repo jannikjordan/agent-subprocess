@@ -53,6 +53,17 @@ pub(crate) fn policy_mount_accepted(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Check that `path`, resolved once, is a folder that nobody but this account
+/// and the administrator can write, as are all folders above it.
+pub(crate) fn verify_trusted_folder(path: &Path) -> io::Result<()> {
+    let namespace = Namespace::new()?;
+    let location = os::location(path)?;
+    let trusted = |file: &File, _, profile_container| {
+        os::verify(&namespace, file, Kind::Directory, Access::Ancestor, profile_container)
+    };
+    Base::walk_checked(&location, |_, _| Ok(()), trusted).map(drop)
+}
+
 /// What a private file holds. The messages name neither its content nor its path.
 pub(crate) struct Purpose {
     directory_prefix: &'static str,

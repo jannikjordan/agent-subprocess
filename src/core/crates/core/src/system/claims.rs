@@ -1,6 +1,7 @@
 //! Exclusive writer claims shared by persistent runs and interactive sessions.
 
 mod entry;
+mod marker;
 mod namespace;
 pub(crate) mod sha256;
 #[cfg(unix)]
@@ -9,11 +10,11 @@ mod unix;
 mod windows;
 
 pub(crate) use entry::StartedChat;
+pub(crate) use marker::Marker;
 #[cfg(test)]
 pub(crate) use entry::TEST_REMOVAL_FAILS;
 pub(crate) use namespace::open_claim;
 use namespace::{claim_directory_in, namespace_paths};
-#[cfg(test)]
 use namespace::open_claim_in;
 #[cfg(unix)]
 pub(crate) use unix::Namespace;
@@ -115,6 +116,8 @@ pub(crate) struct Store {
     provider: Provider,
     path: Option<PathBuf>,
     binding: Arc<OnceLock<Binding>>,
+    /// Set for the one operation that finishes an unfinished delete.
+    takes_marked: bool,
     #[cfg(test)]
     test_namespace: Option<PathBuf>,
 }
@@ -154,6 +157,7 @@ impl Store {
             provider,
             path,
             binding: Arc::new(OnceLock::new()),
+            takes_marked: false,
             #[cfg(test)]
             test_namespace: TEST_NAMESPACE.try_with(Clone::clone).ok(),
         }
@@ -413,6 +417,10 @@ impl Store {
         crate::base::hooks::exit_gate("session-claim-file-open");
         let mut claim = try_claim(file, id, check)?;
         claim.entry = entry::name(self.provider, &binding.identity, id);
+        // The one place where a chat with an unfinished delete is refused.
+        if !self.takes_marked {
+            self.refuse_marked(&claim)?;
+        }
         Ok(claim)
     }
 }
