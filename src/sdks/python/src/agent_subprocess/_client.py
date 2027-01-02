@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from . import _protocol_tables
+from . import _chats, _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
 from ._settings import snapshot
@@ -29,11 +29,9 @@ from ._transport.locate import CoreLocation, configured_core
 from ._transport.handshake import missing_for
 from ._api_key import ApiKeyAuth
 from ._compact import CompactOperation, CompactResult, compact_request, settle_compact
-from . import _chats
 from ._self_test import SelfTestFeature, SelfTestOperation, SelfTestReport
 from ._models import (
-    AppToolEvent,
-    ToolInventory,
+    AppToolEvent, ToolInventory,
     EventKind, Prompt, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunSettingError, RunUsage,
     SessionRequest, TaskReport,
 )
@@ -404,8 +402,7 @@ class Client:
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
 
-    delete_chat = _chats.delete_chat
-    archive_chat = _chats.archive_chat
+    delete_chat, archive_chat = _chats.delete_chat, _chats.archive_chat
 
     async def compact(
         self, provider: Provider, session_id: str, *, cwd: str | Path, model: str | None = None,
