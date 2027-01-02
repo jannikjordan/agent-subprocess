@@ -36,8 +36,15 @@ Check `result.outcome`.
 
 ## Sub-agents
 
-A delete or archive covers the chat's sub-agents as far as Codex knows them, and only those Codex
-shows under this chat. One that hangs under another chat is refused and named.
+A call asks Codex once, for the chat you name. Codex takes the chat's sub-agents with it. Each one the
+library covers has to hang below this chat through chats that still exist. Otherwise nothing is sent,
+and the error names the sub-agent.
+
+A sub-agent that Codex starts between the last check and the request goes with the chat.
+
+Where a sub-agent is still stored afterwards, the call ends with an error and
+`result.error.remaining` names it. Call `delete_chat` with that ID. With
+[local calls only](local-only.md), such a sub-agent can only be deleted without the mode.
 
 The chat itself is certainly gone after `deleted`. Codex lists sub-agents from its own database,
 and one whose record and file it can no longer read is not listed and stays.
@@ -54,7 +61,7 @@ Until then the library refuses every other write to the chat and to its sub-agen
 chats and `archive_chat()`.
 
 A repeat works on the recorded chats and on nothing new. It asks nothing for a chat that now
-belongs elsewhere.
+belongs elsewhere, and sends nothing when the named chat is already gone.
 
 Older versions of the library do not read the record. **Use one version for all apps of one user
 before the first delete.**
@@ -73,8 +80,11 @@ folder and call `delete_chat` again.
   there is gone for every account that shares it.
 - Each chat file, its folders and the databases have to be plain files and folders of your own that no
   other account can write. Any other link below the two folders is refused.
-- The chat folders and files may be group-writable only for your own private group, as a umask of 002
-  leaves them on Linux. Otherwise take group write away: `chmod -R g-w` on the `sessions` folder.
+- On Linux the chat folders and files may be group-writable for your own private group, as a umask of
+  002 leaves them. The group and your account have to be in `/etc/group` and `/etc/passwd`, and the
+  entry may have no access list.
+- Otherwise, and always on macOS, take group write away: `chmod -R g-w` on the `sessions` folder.
+- A folder mounted again inside the same file system is not noticed. Only an administrator can do that.
 - These checks run right before each request. A program of your own account that swaps files in that
   very moment is not held off, as with the writer claims.
 - Codex keeps log rows that name the ID (`logs_2.sqlite`).
