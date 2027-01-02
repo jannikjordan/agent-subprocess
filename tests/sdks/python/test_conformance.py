@@ -55,7 +55,7 @@ from agent_subprocess._transport.locate import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
 sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
-from package import check_features, evidence_allows, is_rust_only_case  # noqa: E402
+from package_smoke import check_features, evidence_allows, is_rust_only_case  # noqa: E402
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
 DEFAULT_INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]

@@ -34,6 +34,8 @@ TABLE = (
     ("scripts/release/package.py", {**SDKS, "packaging": True}),
     ("scripts/release/process_tree.py", {**SDKS, "packaging": True}),
     ("scripts/release/release.py", {**SDKS, "packaging": True}),
+    ("scripts/release/argument_gate.py", {**SDKS, "packaging": True}),
+    ("scripts/release/helpers/module.py", {**SDKS, "packaging": True}),
     (".github/workflows/release-checks.yml", {**SDKS, "packaging": True}),
     (".github/workflows/build-artifacts.yml", {**SDKS, "packaging": True}),
     (".github/workflows/publish-release.yml", {**SDKS, "packaging": True}),

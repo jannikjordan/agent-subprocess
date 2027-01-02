@@ -497,8 +497,13 @@ class StatusTest(ScratchTest):
         shutil.copy(SCRIPT.parent / "live_boundary.py", copy / "live_boundary.py")
         shutil.copy(SCRIPT.parent / "live_native.py", copy / "live_native.py")
         shutil.copy(SCRIPT.parent / "live_probe.py", copy / "live_probe.py")
-        shutil.copy(SCRIPT.parents[2] / "scripts/release/package.py", copy / "package.py")
-        shutil.copy(SCRIPT.parents[2] / "scripts/release/process_tree.py", copy / "process_tree.py")
+        modules = sorted((SCRIPT.parents[2] / "scripts/release").glob("*.py"))
+        for module in modules:
+            shutil.copy(module, copy / module.name)
+        copied = sorted([
+            "live-run", "live_boundary.py", "live_native.py", "live_probe.py",
+            *(module.name for module in modules),
+        ])
         self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = subprocess.run(
             [sys.executable, str(copy / "live-run"), "status", "--dry-run"],
@@ -511,7 +516,7 @@ class StatusTest(ScratchTest):
         self.assertFalse(self.calls.exists())
         self.assertEqual(
             sorted(path.name for path in copy.iterdir()),
-            ["live-run", "live_boundary.py", "live_native.py", "live_probe.py", "package.py", "process_tree.py"],
+            copied,
         )
 
     def test_status_reports_the_holder_and_budget_use(self):

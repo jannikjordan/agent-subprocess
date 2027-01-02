@@ -1,7 +1,6 @@
 """The core that platform wheels bundle, as the installed package sees it."""
 
 import asyncio
-import importlib.util
 import io
 import json
 import os
@@ -24,9 +23,8 @@ from agent_subprocess._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _deadline
 from agent_subprocess._codec.errors import WireError
 
 # The release scripts check a launched core the same way.
-SPEC = importlib.util.spec_from_file_location("package_script", PACKAGE_SCRIPT)
-package = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(package)
+sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
+from install_checks import launch  # noqa: E402
 
 
 class CorePathTest(unittest.TestCase):
@@ -52,7 +50,7 @@ class CorePathTest(unittest.TestCase):
         if _core_path() is None:
             self.skipTest("no bundled core in this install")
         with redirect_stdout(io.StringIO()):
-            package.launch()
+            launch()
 
 
 class ResolveCoreTest(unittest.TestCase):
