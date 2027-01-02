@@ -81,23 +81,21 @@ class ChatOperation(OperationFacts):
         return Finished(_RESULTS[self.action](self.provider, "error", failed))
 
 
-class ChatMethods:
-    """The methods of `Client` that change a saved chat."""
+# Methods of `Client`, kept here and bound in its class body: a base class would
+# change the recorded bases of `Client`.
+async def delete_chat(
+    self, provider: Provider, session_id: str, *, cwd: str | Path, deadline_seconds: float = 60,
+) -> DeleteChatResult:
+    """Delete one saved chat and its sub-agents. This cannot be undone."""
+    return await self._maintain(ChatOperation(
+        provider, "delete", session_id, cwd, deadline_seconds, self._executables.get(provider),
+    ))
 
-    __slots__ = ()
 
-    async def delete_chat(
-        self, provider: Provider, session_id: str, *, cwd: str | Path, deadline_seconds: float = 60,
-    ) -> DeleteChatResult:
-        """Delete one saved chat and its sub-agents. This cannot be undone."""
-        return await self._maintain(ChatOperation(
-            provider, "delete", session_id, cwd, deadline_seconds, self._executables.get(provider),
-        ))
-
-    async def archive_chat(
-        self, provider: Provider, session_id: str, *, cwd: str | Path, deadline_seconds: float = 60,
-    ) -> ArchiveChatResult:
-        """Move one saved chat and its sub-agents to the archive of the CLI."""
-        return await self._maintain(ChatOperation(
-            provider, "archive", session_id, cwd, deadline_seconds, self._executables.get(provider),
-        ))
+async def archive_chat(
+    self, provider: Provider, session_id: str, *, cwd: str | Path, deadline_seconds: float = 60,
+) -> ArchiveChatResult:
+    """Move one saved chat and its sub-agents to the archive of the CLI."""
+    return await self._maintain(ChatOperation(
+        provider, "archive", session_id, cwd, deadline_seconds, self._executables.get(provider),
+    ))

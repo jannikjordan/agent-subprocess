@@ -29,7 +29,7 @@ from ._transport.locate import CoreLocation, configured_core
 from ._transport.handshake import missing_for
 from ._api_key import ApiKeyAuth
 from ._compact import CompactOperation, CompactResult, compact_request, settle_compact
-from ._chats import ChatMethods
+from . import _chats
 from ._self_test import SelfTestFeature, SelfTestOperation, SelfTestReport
 from ._models import (
     AppToolEvent,
@@ -343,7 +343,7 @@ class Session:
         self._result.set_result(finished)
 
 
-class Client(ChatMethods):
+class Client:
     """Launch local official provider CLIs with a shared session API."""
 
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None,
@@ -403,6 +403,9 @@ class Client(ChatMethods):
         finished = await transport.settled_result()
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
+
+    delete_chat = _chats.delete_chat
+    archive_chat = _chats.archive_chat
 
     async def compact(
         self, provider: Provider, session_id: str, *, cwd: str | Path, model: str | None = None,
