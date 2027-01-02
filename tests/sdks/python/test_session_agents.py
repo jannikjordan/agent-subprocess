@@ -1,6 +1,7 @@
 """Approvals and stops of sub-agents, with the real adapters and native fakes."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
@@ -1010,10 +1011,9 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *(ask(number, LATE, LATE_TURN) for number in range(240, 270)),
             codex_notification("item/started", turnId=CODEX_TURN, item=named),
             # 257 cards are the limit: the 18th of the late child fails.
-            *({**expected({"result": {"decision": "decline"}}), "timeout_ms": 60_000} for _ in range(13)),
             NEVER,
         )
-        async with self.client("codex", script) as client:
+        async with self.client("codex", script, **self.log_writes()) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
@@ -1022,9 +1022,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 (self.root / "read").touch()
                 result = await self.terminal(events, "failed")
                 self.assertEqual(result.error.code, "protocol_error")
-        answered = {entry["received"]["id"] for entry in observations(self.root)
-                    if "result" in entry.get("received", {})}
-        self.assertEqual(answered, set(range(257, 270)))
+        self.assertEqual(self.written_answers(), {number: {"decision": "decline"} for number in range(257, 270)})
 
     @needs_debug_core
     async def test_codex_failing_session_never_writes_a_queued_allow(self):
@@ -1038,7 +1036,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         )
         gate = self.root / "gate"
         gate.mkdir()
-        async with self.client("codex", script, **{WRITE_GATE: f"codex-approval-write:{gate}"}) as client:
+        hooks = {WRITE_GATE: f"codex-approval-write:{gate}", **self.log_writes()}
+        async with self.client("codex", script, **hooks) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
@@ -1050,9 +1049,16 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 (gate / "resume").touch()
                 await self.terminal(events, "failed")
                 await reply
-        answers = {entry["received"]["id"]: entry["received"]["result"]
-                   for entry in observations(self.root) if "result" in entry.get("received", {})}
-        self.assertEqual(answers, {100: {"decision": "decline"}, 101: {"decision": "decline"}})
+        self.assertEqual(self.written_answers(), {100: {"decision": "decline"}, 101: {"decision": "decline"}})
+
+    def log_writes(self):
+        """The core logs what it writes: a CLI it ends right after may not have recorded it."""
+        return {sessions.HOOK_PREFIX + "WRITTEN_FRAMES": str(self.root / "written")}
+
+    def written_answers(self):
+        """The answers the core wrote to the CLI, by request ID."""
+        frames = map(json.loads, (self.root / "written").read_text("utf-8").splitlines())
+        return {frame["id"]: frame["result"] for frame in frames if "result" in frame}
 
     async def held_send(self, *steps):
         """A Codex chat whose second send waits at its store check while
