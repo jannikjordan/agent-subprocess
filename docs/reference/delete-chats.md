@@ -36,9 +36,10 @@ Check `result.outcome`.
 
 ## Sub-agents
 
-A call asks Codex once, for the chat you name. Codex takes the chat's sub-agents with it. Each one the
-library covers has to hang below this chat through chats that still exist. Otherwise nothing is sent,
-and the error names the sub-agent.
+A call asks Codex once, for the chat you name. Codex takes the chat's sub-agents with it.
+
+Each sub-agent has to hang below this chat through chats that still exist. Otherwise nothing is sent,
+and the error names it.
 
 A sub-agent that Codex starts between the last check and the request goes with the chat.
 
